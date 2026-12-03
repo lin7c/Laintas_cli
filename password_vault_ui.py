@@ -19,12 +19,114 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import hashlib
 import os
+import shutil
+import subprocess
 import termios
+import threading
 import time
 
 import password_vault as pv
 import resource_ui
+
+CLIPBOARD_CLEAR_SECONDS = 30
+_clipboard_lock = threading.Lock()
+_clipboard_timer: threading.Timer | None = None
+_clipboard_digest: bytes | None = None
+
+_POLICY_LABELS = {
+    "auto": ("L1", "L1 Auto fill (verified origin)"),
+    "approve": ("L2", "L2 Approve to fill (default)"),
+    "manual": ("L3", "L3 Manual only (high-sensitivity)"),
+}
+
+
+def _clipboard_commands():
+    """Return (write_cmd, read_cmd) for the local OS clipboard, or (None, None)."""
+    if shutil.which("pbcopy"):
+        return (["pbcopy"], ["pbpaste"] if shutil.which("pbpaste") else None)
+    if os.environ.get("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        return (["wl-copy"], ["wl-paste", "--no-newline"] if shutil.which("wl-paste") else None)
+    if os.environ.get("DISPLAY"):
+        if shutil.which("xclip"):
+            return (["xclip", "-selection", "clipboard"], ["xclip", "-selection", "clipboard", "-o"])
+        if shutil.which("xsel"):
+            return (["xsel", "--clipboard", "--input"], ["xsel", "--clipboard", "--output"])
+    if shutil.which("clip.exe"):
+        return (["clip.exe"], None)
+    return (None, None)
+
+
+def _clear_clipboard_if_matching(expected_digest: bytes) -> None:
+    write_cmd, read_cmd = _clipboard_commands()
+    if not write_cmd:
+        return
+    try:
+        if read_cmd:
+            cur = subprocess.run(read_cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3)
+            if cur.returncode == 0 and hashlib.sha256(cur.stdout).digest() != expected_digest:
+                return
+        subprocess.run(write_cmd, input=b"", stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def _flush_clipboard_now() -> None:
+    """Immediately clear clipboard if it still holds a secret copied in this session."""
+    global _clipboard_timer, _clipboard_digest
+    with _clipboard_lock:
+        if _clipboard_timer is not None:
+            _clipboard_timer.cancel()
+            _clipboard_timer = None
+        digest = _clipboard_digest
+        _clipboard_digest = None
+    if digest is not None:
+        _clear_clipboard_if_matching(digest)
+
+
+def _copy_secret_with_autoclear(secret: str, timeout_s: float = CLIPBOARD_CLEAR_SECONDS) -> bool:
+    """Copy a secret straight to the OS clipboard and schedule hash-verified auto-clear."""
+    global _clipboard_timer, _clipboard_digest
+    write_cmd, _ = _clipboard_commands()
+    if not write_cmd:
+        return False
+    payload = secret.encode("utf-8")
+    digest = hashlib.sha256(payload).digest()
+    try:
+        proc = subprocess.run(
+            write_cmd, input=payload, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=4,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if proc.returncode != 0:
+        return False
+
+    def _expire():
+        global _clipboard_timer, _clipboard_digest
+        with _clipboard_lock:
+            if _clipboard_digest != digest:
+                return
+            _clipboard_timer = None
+            _clipboard_digest = None
+        _clear_clipboard_if_matching(digest)
+
+    with _clipboard_lock:
+        if _clipboard_timer is not None:
+            _clipboard_timer.cancel()
+        _clipboard_digest = digest
+        timer = threading.Timer(timeout_s, _expire)
+        timer.daemon = True
+        timer.name = "password-vault-clipboard-clear"
+        _clipboard_timer = timer
+        timer.start()
+    return True
+
+
+def _format_countdown(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    mins, rem = divmod(secs, 60)
+    return f"{mins}m {rem:02d}s" if mins else f"{rem}s"
 
 
 def _select_dialog(*args, **kwargs):
@@ -187,6 +289,7 @@ def _run() -> None:
     try:
         _run_session(vault)
     finally:
+        _flush_clipboard_now()
         vault.lock()
         atexit.unregister(vault.lock)
 
@@ -249,9 +352,17 @@ def _choose_entry(vault, title: str):
 
 
 def _lock_flow(vault) -> str:
+    _flush_clipboard_now()
     vault.lock()
     print("  vault locked.")
     return "Vault locked."
+
+
+def _vault_title(vault) -> str:
+    if vault.is_unlocked():
+        rem = vault.remaining_unlock_seconds() if hasattr(vault, "remaining_unlock_seconds") else 0.0
+        return f"Password vault · unlocked ({_format_countdown(rem)})" if rem > 0 else "Password vault · unlocked"
+    return "Password vault · locked"
 
 
 class _VaultBrowser(resource_ui.ResourceBrowser):
@@ -269,8 +380,7 @@ class _VaultBrowser(resource_ui.ResourceBrowser):
 
     def _refresh_live(self):
         super()._refresh_live()
-        self.title = "Password vault · " + (
-            "unlocked" if self.vault.is_unlocked() else "locked")
+        self.title = _vault_title(self.vault)
         if self.feedback and time.monotonic() >= self._feedback_until:
             if self.status == self.feedback:
                 self.status = ""
@@ -284,24 +394,35 @@ def _make_browser(vault, **io_options):
         except pv.VaultError:
             # A missing/disposable cache must still leave Unlock available.
             return []
-        return [resource_ui.UIItem(
-            key=e["id"], title=e["description"],
-            subtitle=", ".join(e["origins"]) or "No related site",
-            badge=e["kind"], payload=e,
-            search_text=e["id"],
-        ) for e in entries]
+        out = []
+        for e in entries:
+            policy = e.get("policy") or pv.DEFAULT_POLICY
+            tier_code = _POLICY_LABELS.get(policy, ("L2", policy))[0]
+            out.append(resource_ui.UIItem(
+                key=e["id"], title=e["description"],
+                subtitle=", ".join(e["origins"]) or "No related site",
+                badge=f"{e['kind']} · {tier_code}", payload=e,
+                search_text=f"{e['id']} {policy} {tier_code}",
+            ))
+        return out
 
     def detail(item):
         e = item.payload
+        policy = e.get("policy") or pv.DEFAULT_POLICY
+        policy_desc = _POLICY_LABELS.get(policy, ("L2", policy))[1]
         return resource_ui.UIDetail.text(item.title, "\n".join([
-            f"Type       {e['kind']}",
-            f"ID         {e['id']}",
-            "Sites      " + (", ".join(e["origins"]) or "None"),
-            f"Created    {e['created']}",
-            f"Updated    {e['updated']}", "",
+            f"Type        {e['kind']}",
+            f"Trust tier  {policy_desc}",
+            f"ID          {e['id']}",
+            "Sites       " + (", ".join(e["origins"]) or "None"),
+            f"Created     {e['created']}",
+            f"Updated     {e['updated']}", "",
             "Descriptions and sites are visible to the AI.",
-            "Secret fields stay private. Press v to reveal locally.",
-            "e Edit · d Delete · a Add · u Unlock · l Lock · c Passphrase",
+            "Secret fields stay private (never enter chat or mirror logs).",
+            "",
+            "y Copy secret (30s auto-clear) · n Copy username · v Reveal locally",
+            "e Edit · d Delete · a Add · g Gen pw · i Import CSV · x Backup",
+            "u Unlock · l Lock · c Passphrase",
         ]))
 
     return _VaultBrowser(
@@ -309,15 +430,20 @@ def _make_browser(vault, **io_options):
         primary_action="view", primary_label="Details",
         actions=[
             resource_ui.UIAction("a", "add", "Add", allow_empty=True),
+            resource_ui.UIAction("y", "copy_secret", "Copy"),
+            resource_ui.UIAction("n", "copy_user", "Copy user"),
             resource_ui.UIAction("v", "reveal", "Reveal"),
             resource_ui.UIAction("e", "edit", "Edit"),
             resource_ui.UIAction("d", "delete", "Delete", style="class:error"),
+            resource_ui.UIAction("g", "generate", "Gen pw", allow_empty=True),
+            resource_ui.UIAction("i", "import_csv", "Import", allow_empty=True),
+            resource_ui.UIAction("x", "backup", "Backup", allow_empty=True),
             resource_ui.UIAction("u", "unlock", "Unlock", allow_empty=True),
             resource_ui.UIAction("l", "lock", "Lock", allow_empty=True),
             resource_ui.UIAction("c", "passphrase", "Passphrase", allow_empty=True),
         ],
         pane_labels=("ENTRIES", "DETAILS"), refresh_interval=1.0,
-        empty_message="No entries available. a Add · u Unlock / rebuild list",
+        empty_message="No entries yet. Press a to add · i to import CSV · u to unlock",
         **io_options)
 
 
@@ -325,23 +451,35 @@ def _run_session(vault) -> None:
     if not vault.exists() and not _create_flow(vault):
         return
     browser = _make_browser(vault)
-    handlers = {"add": _add_flow, "reveal": _view_flow, "edit": _edit_flow,
-                "delete": _delete_flow, "unlock": _unlock_flow,
-                "lock": _lock_flow, "passphrase": _passphrase_flow}
+    handlers = {
+        "add": _add_flow,
+        "copy_secret": _copy_secret_flow,
+        "copy_user": _copy_username_flow,
+        "reveal": _view_flow,
+        "edit": _edit_flow,
+        "delete": _delete_flow,
+        "generate": _generate_flow,
+        "import_csv": _import_csv_flow,
+        "backup": _backup_flow,
+        "unlock": _unlock_flow,
+        "lock": _lock_flow,
+        "passphrase": _passphrase_flow,
+    }
     while True:
-        browser.title = "Password vault · " + (
-            "unlocked" if vault.is_unlocked() else "locked")
+        browser.title = _vault_title(vault)
         try:
             outcome = browser.run()
         except Exception:
             # If the renderer fails, retain a small usable local fallback.
-            choice = _ask("[vault] a add · v view · e edit · d delete · "
-                          "u unlock · l lock · c passphrase · q quit: ")
+            choice = _ask("[vault] a add · y copy · v view · e edit · d delete · "
+                          "g gen · i import · x backup · u unlock · l lock · c passphrase · q quit: ")
             if choice is None or choice.strip().lower() == "q":
                 break
-            action = {"a": "add", "v": "reveal", "e": "edit", "d": "delete",
-                      "u": "unlock", "l": "lock", "c": "passphrase"}.get(
-                          choice.strip().lower())
+            action = {
+                "a": "add", "y": "copy_secret", "n": "copy_user", "v": "reveal",
+                "e": "edit", "d": "delete", "g": "generate", "i": "import_csv",
+                "x": "backup", "u": "unlock", "l": "lock", "c": "passphrase",
+            }.get(choice.strip().lower())
             outcome = resource_ui.UIOutcome(action or "unknown")
         if outcome.action == "cancel":
             break
@@ -351,7 +489,7 @@ def _run_session(vault) -> None:
         if handler is None:
             continue
         try:
-            if outcome.action in ("reveal", "edit", "delete"):
+            if outcome.action in ("reveal", "edit", "delete", "copy_secret", "copy_user"):
                 result = handler(vault, outcome.item.key if outcome.item else None)
             else:
                 result = handler(vault)
@@ -370,11 +508,26 @@ def _run_session(vault) -> None:
         browser.detail_cache.clear()
         browser.detail = None
         browser.detail_key = ""
+    _flush_clipboard_now()
     vault.lock()
     print("Vault closed — locked.")
 
 
 def _create_flow(vault) -> bool:
+    if hasattr(vault, "has_legacy_vault") and vault.has_legacy_vault():
+        print("A legacy shared password vault exists on this machine.")
+        if _confirm("Migrate the legacy vault into this account's isolated vault?"):
+            while True:
+                passphrase = _secret("Legacy vault passphrase (hidden; Esc cancels): ")
+                if passphrase is None:
+                    break
+                try:
+                    count = vault.migrate_legacy_vault(passphrase)
+                except pv.VaultAuthError:
+                    print("  wrong passphrase — try again.")
+                    continue
+                print(f"  Migrated {count} entry(s) into this account's vault and unlocked.")
+                return True
     print("No password vault exists yet for this account.")
     if not _confirm("Create a password vault now?"):
         print("Cancelled — no vault was created.")
@@ -449,13 +602,31 @@ def _origins_input(*, optional=False):
                      + ("; Enter for none: " if optional else ": "))
         if value is None:
             return None
-        origins = [p.strip() for p in value.split(",") if p.strip()]
-        if not origins and optional:
+        raw_items = [p.strip() for p in value.split(",") if p.strip()]
+        if not raw_items and optional:
             return []
+        cleaned = []
+        coerced_any = False
+        bad = False
+        for item in raw_items:
+            origin = pv.coerce_origin(item)
+            if origin is None:
+                bad = True
+                break
+            if origin != item.strip():
+                coerced_any = True
+            cleaned.append(origin)
+        if bad or not cleaned:
+            print("  Enter an HTTPS site origin (https://...), without wildcards or userinfo.")
+            continue
         try:
-            return pv._clean_origins(origins)
+            canon = pv._clean_origins(cleaned)
         except pv.VaultError:
             print("  Enter an HTTPS site origin, without a path, query or wildcard.")
+            continue
+        if coerced_any:
+            print("  normalized origins -> " + ", ".join(canon))
+        return canon
 
 
 def _password_input(prompt):
@@ -463,12 +634,153 @@ def _password_input(prompt):
         first = _secret(prompt)
         if not first:
             return None
+        if first.strip().lower() == "!gen":
+            generated = pv.generate_password(20)
+            copied = _copy_secret_with_autoclear(generated)
+            strength = pv.password_strength(generated)
+            suffix = (f" (copied to clipboard; clears in {CLIPBOARD_CLEAR_SECONDS}s)"
+                      if copied else "")
+            print(f"  Generated {len(generated)}-char {strength['label']} password (~{strength['bits']} bits){suffix}.")
+            return generated
         second = _secret("Repeat password: ")
         if second is None:
             return None
         if first == second:
+            strength = pv.password_strength(first)
+            if strength["score"] <= 1:
+                print(f"  Note: password strength is {strength['label']} (~{strength['bits']} bits).")
             return first
         print("  Passwords do not match — try again.")
+
+
+def _policy_input(current: str = pv.DEFAULT_POLICY) -> str | None:
+    rows = [
+        ("auto", "L1 Auto fill — automatic blind fill on verified origins"),
+        ("approve", "L2 Approve — one-click confirm before fill (default)"),
+        ("manual", "L3 Manual only — high-sensitivity; never auto-injected"),
+    ]
+    idx = next((i for i, r in enumerate(rows) if r[0] == current), 1)
+    try:
+        chosen = _select_dialog(
+            rows,
+            title="Agent trust tier",
+            full_screen=True,
+            selected_index=idx,
+            hint="↑↓ choose tier · Enter apply · Esc cancel",
+        )
+        return str(chosen[0]) if chosen is not None else None
+    except Exception:
+        raw = _ask("Trust tier: (1) auto/L1  (2) approve/L2 [default]  (3) manual/L3: ")
+        if raw is None:
+            return None
+        return {"1": "auto", "2": "approve", "3": "manual", "": current}.get(raw.strip())
+
+
+def _copy_secret_flow(vault, entry_id=None) -> str | None:
+    if not _ensure_unlocked(vault):
+        return None
+    entry_id = entry_id or _choose_entry(vault, "Copy secret from which entry?")
+    if not entry_id:
+        return None
+    secret = vault.get_secret(entry_id)
+    try:
+        value = secret["password"] if secret["kind"] == "login" else secret["secret"]
+        label = "Password" if secret["kind"] == "login" else "Secret"
+        if not value:
+            return f"{label} is empty."
+        if not _copy_secret_with_autoclear(value):
+            return "No local clipboard tool found (install xclip/wl-copy/pbcopy); press v to reveal locally."
+        return f"{label} copied to clipboard (auto-clears in {CLIPBOARD_CLEAR_SECONDS}s)."
+    finally:
+        secret.clear()
+
+
+def _copy_username_flow(vault, entry_id=None) -> str | None:
+    if not _ensure_unlocked(vault):
+        return None
+    entry_id = entry_id or _choose_entry(vault, "Copy username from which entry?")
+    if not entry_id:
+        return None
+    secret = vault.get_secret(entry_id)
+    try:
+        if secret["kind"] != "login":
+            return "Secret entries do not have a username."
+        username = secret.get("username") or ""
+        if not username:
+            return "This login has no username."
+        if not _copy_secret_with_autoclear(username):
+            return "No local clipboard tool found (install xclip/wl-copy/pbcopy); press v to reveal locally."
+        return f"Username copied to clipboard (auto-clears in {CLIPBOARD_CLEAR_SECONDS}s)."
+    finally:
+        secret.clear()
+
+
+def _generate_flow(_vault) -> str:
+    generated = pv.generate_password(20)
+    strength = pv.password_strength(generated)
+    if _copy_secret_with_autoclear(generated):
+        return (f"Generated {len(generated)}-char {strength['label']} password "
+                f"(~{strength['bits']} bits) — copied to clipboard ({CLIPBOARD_CLEAR_SECONDS}s auto-clear).")
+    return "Clipboard unavailable — type `!gen` at the Password prompt when adding/editing an entry."
+
+
+def _import_csv_flow(vault) -> str | None:
+    if not _ensure_unlocked(vault):
+        return None
+    path = _ask("Path to Chrome / Bitwarden / 1Password CSV file (empty cancels): ")
+    if not path or not path.strip():
+        return "Import cancelled."
+    src = os.path.abspath(os.path.expanduser(path.strip()))
+    try:
+        with open(src, "r", encoding="utf-8-sig") as fh:
+            csv_text = fh.read()
+    except OSError:
+        return "Could not read CSV file."
+    if not _ensure_unlocked(vault):
+        return None
+    stats = vault.import_csv(csv_text)
+    print(f"  Imported {stats['imported']} login(s), skipped {stats['skipped']}. "
+          "Remember to delete the plaintext CSV file.")
+    return f"Imported {stats['imported']} login(s) ({stats['skipped']} skipped)."
+
+
+def _backup_flow(vault) -> str | None:
+    try:
+        chosen = _select_dialog(
+            [
+                ("export", "Export encrypted vault.bin backup (0600, ciphertext only)"),
+                ("restore", "Import & merge entries from an encrypted backup file"),
+            ],
+            title="Encrypted vault backup",
+            full_screen=True,
+            letter_shortcuts=True,
+            hint="e export · r restore · Esc cancel",
+        )
+        mode = str(chosen[0]) if chosen is not None else None
+    except Exception:
+        raw = _ask("Backup: (1) export  (2) restore [empty cancels]: ")
+        mode = {"1": "export", "2": "restore"}.get((raw or "").strip())
+    if mode == "export":
+        dest = _ask("Backup destination file path (e.g. ~/vault-backup.bin): ")
+        if not dest or not dest.strip():
+            return "Export cancelled."
+        saved = vault.export_backup(dest.strip())
+        return f"Encrypted backup written to {saved} (0600)."
+    if mode == "restore":
+        if not _ensure_unlocked(vault):
+            return None
+        src = _ask("Encrypted backup file path to merge: ")
+        if not src or not src.strip():
+            return "Restore cancelled."
+        passphrase = _secret("Backup vault passphrase (hidden; Esc cancels): ")
+        if passphrase is None:
+            return "Restore cancelled."
+        if not _ensure_unlocked(vault):
+            return None
+        stats = vault.import_backup(src.strip(), passphrase)
+        return (f"Merged backup: {stats['imported']} imported, "
+                f"{stats['skipped']} already present.")
+    return "Backup cancelled."
 
 
 def _add_login_flow(vault, description: str) -> str | None:
@@ -618,18 +930,23 @@ def _edit_flow(vault, entry_id=None) -> str | None:
     if current is None:
         return "Entry disappeared — not updated."
     changes = {}
-    fields = [("Description", "description"), ("Origins", "origins")]
+    fields = [("Description", "description"), ("Trust tier", "policy"), ("Origins", "origins")]
     fields += ([("Username", "username"), ("Password", "password")]
                if current["kind"] == "login" else [("Secret", "secret")])
     fields.append(("Notes", "notes"))
 
     def field_status(field):
         if field not in changes:
+            if field == "policy":
+                cur_p = current.get("policy") or pv.DEFAULT_POLICY
+                return _POLICY_LABELS.get(cur_p, ("L2", cur_p))[1]
             return "Keep current"
         if not changes[field]:
             return "Clear on save"
         if field == "description":
             return changes[field]
+        if field == "policy":
+            return _POLICY_LABELS.get(changes[field], ("L2", changes[field]))[1]
         if field == "origins":
             return ", ".join(changes[field])
         return "Changed (hidden)"
@@ -661,10 +978,12 @@ def _edit_flow(vault, entry_id=None) -> str | None:
         field = dict(fields)[chosen[0]]
         if field == "description":
             value = _description_input()
+        elif field == "policy":
+            value = _policy_input(changes.get("policy") or current.get("policy") or pv.DEFAULT_POLICY)
         elif field == "origins":
             value = _origins_input(optional=current["kind"] == "secret")
         elif field == "password":
-            value = _password_input("New password (hidden, empty cancels): ")
+            value = _password_input("New password (hidden, `!gen` generates, empty cancels): ")
         elif field == "secret":
             value = _secret_lines("New secret (hidden; Ctrl+D saves, Esc cancels): ")
             if value == "":

@@ -3940,8 +3940,17 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         subcommands=("list", "add", "switch", "alias", "legacy", "adopt"),
         help_text="Accounts keep separate tasks and credentials. Switching saves the current task and restarts into the selected account. Legacy tasks require explicit adoption."),
     CommandSpec("/private", "Manage private file permissions", "Account & Session",
-        "/private [list|set <path> hidden|no-read|no-write [...]|remove <path>]",
-        subcommands=("list", "set", "remove")),
+        "/private [list|set <path> hidden|no-read|no-write [...]|remove <path>|check <path>|scan [dir]|status|clean]",
+        subcommands=("list", "set", "remove", "check", "scan", "status", "clean"),
+        completion_descriptions=(
+            ("list", "List active private file rules"),
+            ("set", "Set hidden / no-read / no-write rule on a path"),
+            ("remove", "Remove rule from a path"),
+            ("check", "Explain effective AI permissions for a path"),
+            ("scan", "Scan workspace for unprotected sensitive files"),
+            ("status", "Show rule summary, stale rules, and gate status"),
+            ("clean", "Prune stale rules whose target no longer exists"),
+        )),
     CommandSpec(
         "/password", "Open the local password vault", "Account & Session",
         "/password",
@@ -10940,8 +10949,14 @@ def _call_backend_stream_impl(
         payload["promptBudget"] = dict(prompt_budget)
     if task_kind:
         payload["taskKind"] = str(task_kind)[:40]
-    if trajectory_id:
-        payload["trajectoryId"] = str(trajectory_id)[:64]
+    capture_context = usage_tracker.current_context()
+    capture_run = trajectory_id or capture_context.get("run_id")
+    if capture_run:
+        payload["trajectoryId"] = str(capture_run)[:64]
+    if capture_context.get("session_id"):
+        payload["captureSessionId"] = capture_context["session_id"][:64]
+    if capture_context.get("agent_id"):
+        payload["captureAgentId"] = capture_context["agent_id"][:64]
     if messages:
         payload["messages"] = messages
     # An HWO `#name@model#` pin (model_override) overrides the globally-selected
@@ -14448,9 +14463,13 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     # documented form. `set` takes a path and up to three permission words;
     # private_files.handle_command validates the words themselves.
     ("/private",): _arg_rule(
-        5, "/private [list|set <path> hidden|no-read|no-write [...]|remove <path>]"),
+        5, "/private [list|set <path> hidden|no-read|no-write [...]|remove <path>|check <path>|scan [dir]|status|clean]"),
     ("/private", "list"): _arg_rule(1, "/private list"),
     ("/private", "remove"): _arg_rule(2, "/private remove <path>"),
+    ("/private", "check"): _arg_rule(2, "/private check <path>"),
+    ("/private", "scan"): _arg_rule(2, "/private scan [dir]"),
+    ("/private", "status"): _arg_rule(1, "/private status"),
+    ("/private", "clean"): _arg_rule(1, "/private clean"),
     # /prop takes `sys` and/or a conversation number; prop_ui.parse_target
     # validates the words themselves. It used to sit in the zero-argument set
     # above, which made both documented forms unreachable.
@@ -18244,27 +18263,44 @@ def _shared_print_usage(usage) -> None:
             f"billed at month end.[/yellow]")
 
 
-def _shared_print_listing(entries, prefix: str) -> None:
+def _shared_print_listing(entries, prefix: str, *, recursive: bool = False) -> None:
     import shared_storage as ss
 
-    if not entries:
+    shown = entries if recursive else ss.index_folder(entries, prefix)
+    if not shown:
         console.print(f"[dim]Nothing stored{f' under {prefix}' if prefix else ''} yet. "
                       f"Use /shared push <file> to put something here.[/dim]")
         return
-    table = Table(title=f"Laintas Storage{f' {symbols.BULLET} {prefix}' if prefix else ''}"
-                        f" ({len(entries)})")
+    title = f"Laintas Storage{f' {symbols.BULLET} {prefix}' if prefix else ''} ({len(shown)})"
+    table = Table(title=title)
     table.add_column("", width=1)
     table.add_column("Path", style="cyan")
     table.add_column("Size", justify="right", style="dim")
     table.add_column("Modified", style="dim")
-    for entry in entries:
+    has_folders = False
+    for entry in shown:
+        if entry.is_dir:
+            has_folders = True
+            count = getattr(entry, "item_count", 0)
+            size_col = (
+                f"{count} {'file' if count == 1 else 'files'} · {ss.human_bytes(entry.size)}"
+                if count else "empty"
+            )
+            display_path = f"{entry.name}/" if not recursive else f"{entry.path}/"
+        else:
+            size_col = ss.human_bytes(entry.size)
+            display_path = entry.name if not recursive else entry.path
         table.add_row(
             "[blue]/[/blue]" if entry.is_dir else "",
-            entry.path,
-            "" if entry.is_dir else ss.human_bytes(entry.size),
+            display_path,
+            size_col,
             (entry.modified or "")[:19].replace("T", " "),
         )
     console.print(table)
+    if not recursive and has_folders:
+        next_hint = f"/shared ls {prefix}/<folder>" if prefix else "/shared ls <folder>"
+        console.print(
+            f"[dim]Browse a folder with {next_hint} — or pass -r / --all to list every nested file.[/dim]")
 
 
 def _cmd_shared(parts: list, session: dict) -> None:
@@ -18281,29 +18317,61 @@ def _cmd_shared(parts: list, session: dict) -> None:
 
     if sub in ("help", "-h", "--help"):
         console.print(
-            "Usage: [bold]/shared[/bold] [list \\[path]|push <local> \\[remote]|"
+            "Usage: [bold]/shared[/bold] [browse \\[path]|list \\[-r] \\[path]|push <local> \\[remote]|"
             "pull <remote> \\[local]|rm <path>|mkdir <path>|mv <from> <to>|"
             "cp <from> <to>|usage]\n"
-            "[dim]Files land in the same storage Helpwow mounts as "
-            "\"Laintas Storage\" — push here, open it there.[/dim]")
+            "[dim]Running /shared opens the interactive folder TUI (falls back to a folder-indexed "
+            "table in non-interactive shells). Use /shared ls -r for every nested file.[/dim]")
         return
 
     try:
         client = _shared_storage_client(session)
 
-        if sub in ("", "usage"):
+        if sub in ("", "browse", "ui"):
+            initial_prefix = ss.clean_remote_path(args[0]) if (sub in ("browse", "ui") and args) else ""
+            with _safe_status("[dim]Reading storage…[/dim]"):
+                usage = client.usage()
+                entries = client.list()
+            is_tty = bool(sys.stdin.isatty() and sys.stdout.isatty())
+            if is_tty:
+                import shared_tui
+                _clear_stale_running_loop()
+                def _run_with_arbiter(fn):
+                    try:
+                        with terminal_arbiter.hold("shared_tui", TermMode.EXTERNAL, timeout=10.0):
+                            return fn()
+                    except (KeyboardInterrupt, EOFError):
+                        return None
+                shared_tui.run_shared_tui(
+                    client,
+                    initial_prefix=initial_prefix,
+                    entries=entries,
+                    usage=usage,
+                    run_wrapper=_run_with_arbiter,
+                )
+            else:
+                _shared_print_usage(usage)
+                _shared_print_listing(entries, initial_prefix)
+            return
+
+        if sub == "usage":
             with _safe_status("[dim]Reading storage…[/dim]"):
                 usage = client.usage()
             _shared_print_usage(usage)
-            if sub == "":
-                _shared_print_listing(client.list(), "")
             return
 
         if sub in ("list", "ls"):
-            prefix = ss.clean_remote_path(args[0]) if args else ""
+            recursive = False
+            path_args = []
+            for arg in args:
+                if arg in ("-r", "--recursive", "--all", "-a"):
+                    recursive = True
+                else:
+                    path_args.append(arg)
+            prefix = ss.clean_remote_path(path_args[0]) if path_args else ""
             with _safe_status("[dim]Listing…[/dim]"):
                 entries = client.list(prefix)
-            _shared_print_listing(entries, prefix)
+            _shared_print_listing(entries, prefix, recursive=recursive)
             return
 
         if sub == "push":
@@ -27023,7 +27091,11 @@ def _handle_meta_command_impl(cmd: str, agent_registry: AgentRegistry, session: 
 
     elif action == "/private":
         import private_files
-        private_files.handle_command(parts[1:])
+        if len(parts) == 1:
+            with terminal_arbiter.hold("private-files", TermMode.EXTERNAL, timeout=10.0):
+                private_files.handle_command(parts[1:])
+        else:
+            private_files.handle_command(parts[1:])
 
     elif action == "/password":
         # Local interactive vault UI. Never takes secret arguments; all

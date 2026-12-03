@@ -42,10 +42,85 @@ class Entry:
     type: str          # 'file' | 'folder'
     size: int
     modified: str
+    item_count: int = 0
 
     @property
     def is_dir(self) -> bool:
         return self.type == "folder"
+
+
+def index_folder(entries: list[Entry], prefix: str = "") -> list[Entry]:
+    """Group a flat recursive storage listing into one directory level.
+
+    Direct files under ``prefix`` stay as file entries; any nested paths are
+    collapsed into immediate child folder entries with aggregated file count,
+    total byte size, and latest modified timestamp. Folders sort before files.
+    """
+    clean_prefix = (prefix or "").replace("\\", "/").strip("/")
+    base = f"{clean_prefix}/" if clean_prefix else ""
+
+    folders: dict[str, dict] = {}
+    files: dict[str, Entry] = {}
+
+    for entry in entries:
+        path = (entry.path or "").replace("\\", "/").strip("/")
+        if not path:
+            continue
+        if base:
+            if not path.startswith(base):
+                continue
+            rel = path[len(base):]
+        else:
+            rel = path
+        if not rel:
+            continue
+
+        is_dir = entry.type == "folder"
+        if "/" in rel or is_dir:
+            folder_name = rel.split("/", 1)[0]
+            folder_path = f"{base}{folder_name}"
+            bucket = folders.get(folder_path)
+            if bucket is None:
+                bucket = {
+                    "path": folder_path,
+                    "name": folder_name,
+                    "size": 0,
+                    "modified": "",
+                    "item_count": 0,
+                }
+                folders[folder_path] = bucket
+            if not is_dir:
+                bucket["item_count"] += 1
+                bucket["size"] += int(entry.size or 0)
+            mod = entry.modified or ""
+            if mod > bucket["modified"]:
+                bucket["modified"] = mod
+        else:
+            files[path] = Entry(
+                path=path,
+                name=rel,
+                type="file",
+                size=int(entry.size or 0),
+                modified=entry.modified or "",
+            )
+
+    folder_entries = [
+        Entry(
+            path=b["path"],
+            name=b["name"],
+            type="folder",
+            size=b["size"],
+            modified=b["modified"],
+            item_count=b["item_count"],
+        )
+        for b in sorted(folders.values(), key=lambda x: x["name"].lower())
+    ]
+    # If a folder and a file somehow share a path, keep the folder view.
+    file_entries = [
+        e for p, e in sorted(files.items(), key=lambda kv: kv[1].name.lower())
+        if p not in folders
+    ]
+    return folder_entries + file_entries
 
 
 @dataclass(frozen=True)

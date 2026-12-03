@@ -108,6 +108,36 @@ class StorageToolTests(unittest.TestCase):
         self.assertEqual(out["result"]["path"], "reports")
         self.assertEqual(out["result"]["entries"][0]["name"], "a.md")
 
+    def test_list_indexes_by_folder_by_default_and_supports_recursive(self):
+        nested = [
+            _FakeEntry("helpwo-workspaces/bot-1/.backup/manifest.json", "manifest.json", size=100, modified="2026-11-28T01:00:00Z"),
+            _FakeEntry("helpwo-workspaces/cloud/notes.md", "notes.md", size=200, modified="2026-11-28T02:00:00Z"),
+            _FakeEntry("reports/2026/q4.md", "q4.md", size=50, modified="2026-11-28T03:00:00Z"),
+            _FakeEntry("readme.txt", "readme.txt", size=12, modified="2026-11-28T00:00:00Z"),
+        ]
+        self.client.list = lambda prefix="": nested
+
+        # Root lists immediate folders + top-level files only (no sprawling bot backups or cloud files).
+        root = self.call("storage.list")
+        self.assertTrue(root["ok"], root)
+        self.assertEqual([e["name"] for e in root["result"]["entries"]],
+                         ["helpwo-workspaces", "reports", "readme.txt"])
+        ws = root["result"]["entries"][0]
+        self.assertEqual(ws["type"], "folder")
+        self.assertEqual(ws["item_count"], 2)
+        self.assertEqual(ws["size"], 300)
+
+        # Drilling into helpwo-workspaces shows only its immediate child folders (bot-1, cloud).
+        sub = self.call("storage.list", path="helpwo-workspaces")
+        self.assertTrue(sub["ok"], sub)
+        self.assertEqual([(e["name"], e["type"], e.get("item_count")) for e in sub["result"]["entries"]],
+                         [("bot-1", "folder", 1), ("cloud", "folder", 1)])
+
+        # Passing recursive=True returns the full flat list.
+        flat = self.call("storage.list", recursive=True)
+        self.assertTrue(flat["ok"], flat)
+        self.assertEqual(len(flat["result"]["entries"]), 4)
+
     def _writable(self):
         """A download lands a file on this disk, so it asks like fs.write."""
         return types.SimpleNamespace(

@@ -175,3 +175,100 @@ def test_automatic_memory_migration_cannot_write_readonly_files(workspace, monke
     assert legacy.read_text() == original
     with pytest.raises(pf.PrivateFileError):
         memory_system._atomic_write_text(legacy, 'bypass')
+
+
+def test_tilde_expansion_cannot_bypass_private_rules(tmp_path, monkeypatch):
+    fake_home = tmp_path / 'home'
+    fake_home.mkdir()
+    secret_img = fake_home / 'secret.png'
+    secret_img.write_bytes(b'fake-png')
+    other_cwd = tmp_path / 'work'
+    other_cwd.mkdir()
+    monkeypatch.setenv('HOME', str(fake_home))
+    monkeypatch.setattr(pf, 'store_path', lambda: tmp_path / 'policy.json')
+    pf.set_rule(secret_img, hidden=True)
+    assert pf.canonical('~/secret.png', str(other_cwd)) == pf.canonical(secret_img)
+    with pytest.raises(pf.PrivateFileError):
+        pf.check_tool('image.describe', {'path': '~/secret.png'}, str(other_cwd))
+
+
+def test_system_auth_and_key_stores_always_protected(tmp_path, monkeypatch):
+    fake_laintas = tmp_path / '.laintas'
+    fake_laintas.mkdir()
+    monkeypatch.setenv('LAINTAS_HOME', str(fake_laintas))
+    monkeypatch.setattr(pf, 'store_path', lambda: fake_laintas / 'private-files.json')
+    for rel in (
+        'session.json',
+        'model_keys.json',
+        'cookies.json',
+        'password-vault/vault.bin',
+        'accounts/abc123/session.json',
+        'accounts/abc123/model_keys.json',
+        'accounts/abc123/cookies.json',
+        'accounts/abc123/password-vault/vault.bin',
+    ):
+        target = fake_laintas / rel
+        assert not pf.allowed(target, 'visible'), rel
+        assert not pf.allowed(target, 'read'), rel
+        assert not pf.allowed(target, 'write'), rel
+    # Non-secret files in .laintas remain unaffected when no custom rules exist
+    assert pf.allowed(fake_laintas / 'plans' / 'demo.md', 'read')
+
+
+def test_fs_glob_and_default_cwd_cannot_bypass_no_read(workspace):
+    root, folder, file, ctx = workspace
+    pf.set_rule(folder, noRead=True)
+    # Explicit prefix pattern targeting a noRead folder must not enumerate its files.
+    glob = tools._bi_fs_glob({'path': '.', 'pattern': 'private/**/*'}, ctx)
+    assert glob['ok']
+    assert 'token.txt' not in json.dumps(glob.get('result'))
+    # Omitted path must still check cwd when cwd itself is noRead.
+    sub_ctx = tools.ToolCtx(cwd=str(folder))
+    assert not tools._bi_fs_ls({}, sub_ctx)['ok']
+    assert not tools._bi_fs_glob({'pattern': '**/*'}, sub_ctx)['ok']
+
+
+def test_retask_and_storage_get_enforce_write_protection(workspace):
+    root, folder, file, ctx = workspace
+    pf.set_rule(folder, noWrite=True)
+    with pytest.raises(pf.PrivateFileError):
+        pf.check_tool('retask.create', {'path': str(folder / 'plan.retask.md')}, str(root))
+    with pytest.raises(pf.PrivateFileError):
+        pf.check_tool('retask.update', {'path': str(folder / 'plan.retask.md')}, str(root))
+    with pytest.raises(pf.PrivateFileError):
+        pf.check_tool('storage.get', {'path': 'remote.txt', 'local_path': str(folder / 'out.txt')}, str(root))
+    assert not tools._bi_storage_get({'path': 'remote.txt', 'local_path': str(folder / 'out.txt')}, ctx)['ok']
+
+
+def test_explain_scan_sensitive_and_prune_stale(workspace):
+    root, folder, file, ctx = workspace
+    env_file = root / '.env'
+    env_file.write_text('API_KEY=dummy')
+    (root / '.env.example').write_text('API_KEY=changeme')
+    key_file = root / 'deploy.pem'
+    key_file.write_text('dummy-key')
+
+    found = pf.scan_sensitive(root)
+    rels = {item['rel'] for item in found}
+    assert '.env' in rels
+    assert 'deploy.pem' in rels
+    assert '.env.example' not in rels
+
+    pf.set_rule(env_file, hidden=True)
+    info = pf.explain(env_file)
+    assert not info['allowed']['visible']
+    assert not info['allowed']['read']
+    assert len(info['matched_rules']) == 1
+
+    # Already-protected file is omitted from scan results.
+    assert '.env' not in {item['rel'] for item in pf.scan_sensitive(root)}
+
+    # Deleting a file makes its rule stale, and prune_stale cleans it up.
+    ghost = root / 'moved.secret'
+    ghost.write_text('temp')
+    pf.set_rule(ghost, noRead=True)
+    ghost.unlink()
+    assert any(r['path'] == pf.canonical(ghost) for r in pf.stale_rules())
+    removed = pf.prune_stale()
+    assert any(r['path'] == pf.canonical(ghost) for r in removed)
+    assert not any(r['path'] == pf.canonical(ghost) for r in pf.rules())

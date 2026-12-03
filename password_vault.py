@@ -28,13 +28,17 @@ never be wired to a model-facing tool.
 from __future__ import annotations
 
 import base64
+import csv
 import fcntl
 import functools
+import io
 import ipaddress
 import json
+import math
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
 import time
@@ -54,6 +58,8 @@ _MAGIC = b"LPV1\n"
 # payload versions.
 _AAD = b"password-vault:1"
 _KINDS = ("login", "secret")
+POLICIES = ("auto", "approve", "manual")
+DEFAULT_POLICY = "approve"
 NONCE_BYTES = 12
 SALT_BYTES = 32
 AUTOLOCK_SECONDS = 600
@@ -93,8 +99,128 @@ class VaultLocked(RuntimeError):
     """A secret operation was requested while the vault is locked."""
 
 
+def _root_laintas_dir() -> str:
+    env_home = os.environ.get("LAINTAS_HOME", "").strip()
+    if env_home:
+        return os.path.abspath(os.path.expanduser(env_home))
+    return os.path.join(os.path.expanduser("~"), ".laintas")
+
+
+def legacy_vault_dir() -> str:
+    """Shared root vault location used before per-account isolation."""
+    return os.path.join(_root_laintas_dir(), "password-vault")
+
+
 def default_vault_dir() -> str:
-    return os.path.join(os.path.expanduser("~"), ".laintas", "password-vault")
+    """Resolve the active account's password vault directory.
+
+    When signed into an account profile (paths.ACCOUNT_USER_ID configured and
+    HOME not overridden outside ROOT_HOME), isolate the vault inside that
+    account's directory (~/.laintas/accounts/<sha256(userId)>/password-vault)
+    so switching accounts never exposes another account's metadata cache.
+    """
+    env_home = os.environ.get("LAINTAS_HOME", "").strip()
+    if env_home:
+        base = os.path.abspath(os.path.expanduser(env_home))
+        paths_mod = sys.modules.get("paths")
+        if (paths_mod is not None and getattr(paths_mod, "_ACCOUNT_CONFIGURED", False)
+                and getattr(paths_mod, "ACCOUNT_USER_ID", "")
+                and os.path.abspath(str(paths_mod.ROOT_HOME)) == base):
+            return os.path.join(str(paths_mod.LAINTAS_HOME), "password-vault")
+        return os.path.join(base, "password-vault")
+
+    paths_mod = sys.modules.get("paths")
+    user_home = os.path.abspath(os.path.expanduser("~"))
+    if (paths_mod is not None and getattr(paths_mod, "_ACCOUNT_CONFIGURED", False)
+            and getattr(paths_mod, "ACCOUNT_USER_ID", "")
+            and os.path.abspath(str(paths_mod.ROOT_HOME)) == os.path.join(user_home, ".laintas")):
+        return os.path.join(str(paths_mod.LAINTAS_HOME), "password-vault")
+    return os.path.join(user_home, ".laintas", "password-vault")
+
+
+def normalize_policy(policy=None) -> str:
+    if policy is None or policy == "":
+        return DEFAULT_POLICY
+    if isinstance(policy, str) and policy in POLICIES:
+        return policy
+    raise VaultError(f"unsupported credential policy: {policy!r} (expected one of {', '.join(POLICIES)})")
+
+
+def coerce_origin(origin: str):
+    """Extract an exact HTTPS origin from a pasted HTTPS URL (stripping path/query/fragment).
+
+    Unlike normalize_origin(), this accepts a pasted full HTTPS URL such as
+    'https://github.com/login?return_to=%2F' and returns 'https://github.com'.
+    Still strictly rejects http://, bare hostnames without https://, wildcards,
+    userinfo, control chars, or invalid ports.
+    """
+    if not isinstance(origin, str):
+        return None
+    text = origin.strip()
+    if not text or any(ord(ch) <= 32 or ord(ch) == 127 for ch in text):
+        return None
+    direct = normalize_origin(text)
+    if direct is not None:
+        return direct
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme != "https" or "@" in parsed.netloc or not parsed.hostname:
+        return None
+    if parsed.netloc.endswith(":"):
+        return None
+    host = parsed.hostname.lower()
+    if ":" in host:
+        candidate = f"https://[{host}]" + (f":{port}" if port is not None else "")
+    else:
+        candidate = f"https://{host}" + (f":{port}" if port is not None else "")
+    return normalize_origin(candidate)
+
+
+_PW_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+_PW_LOWER = "abcdefghijkmnopqrstuvwxyz"
+_PW_DIGITS = "23456789"
+_PW_SYMBOLS = "!@#$%^&*-_=+?"
+_PW_ALL = _PW_UPPER + _PW_LOWER + _PW_DIGITS + _PW_SYMBOLS
+
+
+def generate_password(length: int = 20) -> str:
+    """Generate a cryptographically random strong password."""
+    length = max(12, min(128, int(length)))
+    chars = [
+        secrets.choice(_PW_UPPER),
+        secrets.choice(_PW_LOWER),
+        secrets.choice(_PW_DIGITS),
+        secrets.choice(_PW_SYMBOLS),
+    ]
+    chars.extend(secrets.choice(_PW_ALL) for _ in range(length - len(chars)))
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
+
+
+def password_strength(password: str) -> dict:
+    """Estimate password strength without returning or logging the password."""
+    if not isinstance(password, str) or not password:
+        return {"score": 0, "label": "empty", "bits": 0}
+    pool = 0
+    if any("a" <= c <= "z" for c in password):
+        pool += 26
+    if any("A" <= c <= "Z" for c in password):
+        pool += 26
+    if any("0" <= c <= "9" for c in password):
+        pool += 10
+    if any(not c.isalnum() for c in password):
+        pool += 32
+    bits = int(round(len(password) * math.log2(max(pool, 1))))
+    if bits < 36 or len(password) < 8:
+        return {"score": 1, "label": "weak", "bits": bits}
+    if bits < 56:
+        return {"score": 2, "label": "fair", "bits": bits}
+    if bits < 76:
+        return {"score": 3, "label": "good", "bits": bits}
+    return {"score": 4, "label": "strong", "bits": bits}
 
 
 def utc_now() -> str:
@@ -296,14 +422,17 @@ def _validate_entry(eid: str, entry) -> None:
     if not isinstance(entry, dict):
         raise VaultError("vault payload: entry must be an object")
     kind = entry.get("kind")
+    keys = set(entry)
     if kind == "login":
-        if set(entry) != _LOGIN_FIELDS:
+        if keys not in (_LOGIN_FIELDS, _LOGIN_FIELDS | {"policy"}):
             raise VaultError("vault payload: unexpected entry fields")
     elif kind == "secret":
-        if set(entry) != _SECRET_FIELDS:
+        if keys not in (_SECRET_FIELDS, _SECRET_FIELDS | {"policy"}):
             raise VaultError("vault payload: unexpected entry fields")
     else:
         raise VaultError("vault payload: unknown entry kind")
+    if "policy" in entry and (not isinstance(entry["policy"], str) or entry["policy"] not in POLICIES):
+        raise VaultError("vault payload: bad entry policy")
     if _clean_description(entry["description"]) != entry["description"]:
         raise VaultError("vault payload: non-canonical description")
     _validate_origins_list(entry["origins"],
@@ -391,12 +520,14 @@ def _validate_cache(data) -> dict:
     if not isinstance(entries, list):
         raise VaultError("metadata cache: entries must be a list")
     ids = set()
+    _CACHE_BASE_FIELDS = {"id", "kind", "description", "origins", "created", "updated"}
     for entry in entries:
         if not isinstance(entry, dict):
             raise VaultError("metadata cache: entry must be an object")
-        if set(entry) != {"id", "kind", "description", "origins",
-                          "created", "updated"}:
+        if set(entry) not in (_CACHE_BASE_FIELDS, _CACHE_BASE_FIELDS | {"policy"}):
             raise VaultError("metadata cache: unexpected entry fields")
+        if "policy" in entry and (not isinstance(entry["policy"], str) or entry["policy"] not in POLICIES):
+            raise VaultError("metadata cache: bad entry policy")
         if not _valid_id(entry["id"]):
             raise VaultError("metadata cache: bad entry id")
         if entry["id"] in ids:
@@ -418,6 +549,7 @@ def _public_view(eid: str, entry: dict) -> dict:
     return {
         "id": eid,
         "kind": entry["kind"],
+        "policy": entry.get("policy") if entry.get("policy") in POLICIES else DEFAULT_POLICY,
         "description": entry["description"],
         "origins": list(entry["origins"]),
         "created": entry["created"],
@@ -520,6 +652,56 @@ class PasswordVault:
         if self._key is not None and time.monotonic() - self._last_access >= AUTOLOCK_SECONDS:
             self.lock()
         return self._key is not None
+
+    @_serialized
+    def remaining_unlock_seconds(self) -> float:
+        """Seconds left until auto-lock without extending the idle timer."""
+        if not self.is_unlocked():
+            return 0.0
+        return max(0.0, AUTOLOCK_SECONDS - (time.monotonic() - self._last_access))
+
+    def has_legacy_vault(self) -> bool:
+        """True if this account-isolated vault does not exist yet, while a legacy root vault does."""
+        if self.exists():
+            return False
+        legacy = os.path.abspath(legacy_vault_dir())
+        if os.path.abspath(self._dir) == legacy:
+            return False
+        return os.path.isfile(os.path.join(legacy, "vault.bin"))
+
+    @_serialized
+    def migrate_legacy_vault(self, passphrase: str, *, legacy_dir: str | None = None) -> int:
+        """Verify passphrase against legacy shared vault and migrate entries into this isolated vault."""
+        if self.exists():
+            raise VaultExists("a vault already exists")
+        src_dir = legacy_dir or legacy_vault_dir()
+        if os.path.abspath(src_dir) == os.path.abspath(self._dir):
+            raise VaultError("source and destination vault directories are identical")
+        legacy = PasswordVault(src_dir)
+        if not legacy.exists():
+            raise VaultNotInitialized("no legacy vault exists")
+        if not legacy.unlock(passphrase):
+            raise VaultAuthError("legacy vault decryption failed (wrong passphrase)")
+        try:
+            with _FileLock(legacy._lock_path, exclusive=False):
+                kdf, nonce, ciphertext = _split_vault_file(legacy._read_raw())
+                blob, _ = legacy._decrypt_current(kdf, nonce, ciphertext)
+        finally:
+            legacy.lock()
+        os.makedirs(self._dir, mode=0o700, exist_ok=True)
+        os.chmod(self._dir, 0o700)
+        with _FileLock(self._lock_path, exclusive=True):
+            if os.path.isfile(self._blob_path):
+                raise VaultExists("a vault already exists")
+            new_kdf = _new_kdf()
+            salt = base64.b64decode(new_kdf["salt"], validate=True)
+            new_key = _derive_key(passphrase, salt, new_kdf["n"], new_kdf["r"], new_kdf["p"], new_kdf["dklen"])
+            _atomic_write(self._blob_path, _serialize_vault(new_kdf, new_key, blob))
+            self._refresh_cache(blob)
+        self._kdf = new_kdf
+        self._key = new_key
+        self._touch()
+        return len(blob["entries"])
 
     @_serialized
     def lock(self) -> None:
@@ -696,7 +878,8 @@ class PasswordVault:
             self._refresh_cache(blob)
 
     def add_entry(self, description, origins, username=None, password=None,
-                  notes="", *, kind="login", secret=None) -> str:
+                  notes="", *, kind="login", secret=None,
+                  policy=DEFAULT_POLICY) -> str:
         """Add an entry. kind="login" keeps the classic shape (username +
         password + required origins); kind="secret" stores one arbitrary
         hidden value (API key, token, private key…) with optional origins.
@@ -704,6 +887,7 @@ class PasswordVault:
         """
         description = _clean_description(description)
         notes = str(notes)
+        clean_policy = normalize_policy(policy)
         if kind == "login":
             if username is None or password is None:
                 raise VaultError("login entries need both username and password")
@@ -729,6 +913,7 @@ class PasswordVault:
                 eid = "cred_" + secrets.token_hex(6)
             entry = {
                 "kind": kind,
+                "policy": clean_policy,
                 "description": description, "origins": canon,
                 "notes": notes, "created": now, "updated": now,
             }
@@ -745,7 +930,7 @@ class PasswordVault:
 
     def update_entry(self, entry_id, *, description=KEEP, origins=KEEP,
                      username=KEEP, password=KEEP, notes=KEEP,
-                     secret=KEEP) -> bool:
+                     secret=KEEP, policy=KEEP) -> bool:
         """Update fields of one entry. Kind is immutable: the login and
         secret field sets differ, so changing shape means delete + re-add.
         """
@@ -762,6 +947,8 @@ class PasswordVault:
             new = {}
             if description is not KEEP:
                 new["description"] = _clean_description(description)
+            if policy is not KEEP:
+                new["policy"] = normalize_policy(policy)
             if origins is not KEEP:
                 if origins:
                     new["origins"] = _clean_origins(origins)
@@ -838,7 +1025,158 @@ class PasswordVault:
             cache = json.loads(raw.decode("utf-8"))
         except ValueError:
             raise VaultError("metadata cache is not valid JSON")
-        return [dict(entry) for entry in _validate_cache(cache)["entries"]]
+        out = []
+        for entry in _validate_cache(cache)["entries"]:
+            item = dict(entry)
+            item.setdefault("policy", DEFAULT_POLICY)
+            out.append(item)
+        return out
+
+    def match_origin(self, url_or_origin: str) -> list[dict]:
+        """Return public entries whose approved origins exactly match url_or_origin."""
+        origin = coerce_origin(url_or_origin)
+        if not origin:
+            return []
+        return [e for e in self.list_entries() if origin in e.get("origins", ())]
+
+    @_serialized
+    def export_backup(self, dest_path: str) -> str:
+        """Write an authenticated, ciphertext-only copy of vault.bin (0600)."""
+        if not os.path.isfile(self._blob_path):
+            raise VaultNotInitialized("no vault exists yet")
+        dest = os.path.abspath(os.path.expanduser(str(dest_path)))
+        parent = os.path.dirname(dest) or "."
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        with _FileLock(self._lock_path, exclusive=False):
+            raw = self._read_raw()
+        # Validate header structure before exporting.
+        _split_vault_file(raw)
+        _atomic_write(dest, raw, mode=0o600)
+        return dest
+
+    @_serialized
+    def import_backup(self, src_path: str, backup_passphrase: str, *,
+                      overwrite_existing: bool = False) -> dict:
+        """Decrypt an encrypted vault backup and merge its entries into this unlocked vault."""
+        self._require_unlocked()
+        src = os.path.abspath(os.path.expanduser(str(src_path)))
+        try:
+            with open(src, "rb") as fh:
+                raw = fh.read()
+        except OSError as exc:
+            raise VaultError(f"could not read backup file: {exc}") from None
+        kdf, nonce, ciphertext = _split_vault_file(raw)
+        salt = base64.b64decode(kdf["salt"], validate=True)
+        key = _derive_key(backup_passphrase, salt, kdf["n"], kdf["r"], kdf["p"], kdf["dklen"])
+        src_blob, _ = _decrypt_blob(kdf, key, nonce, ciphertext)
+
+        stats = {"imported": 0, "updated": 0, "skipped": 0}
+
+        def apply(blob):
+            entries = blob["entries"]
+            sig_to_id = {
+                (e["kind"], e["description"], tuple(e["origins"])): eid
+                for eid, e in entries.items()
+            }
+            for src_entry in src_blob["entries"].values():
+                sig = (src_entry["kind"], src_entry["description"], tuple(src_entry["origins"]))
+                existing_id = sig_to_id.get(sig)
+                if existing_id is not None:
+                    if overwrite_existing:
+                        entries[existing_id] = dict(src_entry)
+                        entries[existing_id]["updated"] = utc_now()
+                        stats["updated"] += 1
+                    else:
+                        stats["skipped"] += 1
+                    continue
+                eid = "cred_" + secrets.token_hex(6)
+                while eid in entries:
+                    eid = "cred_" + secrets.token_hex(6)
+                entries[eid] = dict(src_entry)
+                sig_to_id[sig] = eid
+                stats["imported"] += 1
+
+        self._mutate(apply)
+        return stats
+
+    @_serialized
+    def import_csv(self, csv_text: str, *, default_policy: str = DEFAULT_POLICY) -> dict:
+        """Import login entries from Chrome / Firefox / 1Password / Bitwarden CSV text."""
+        self._require_unlocked()
+        clean_policy = normalize_policy(default_policy)
+        reader = csv.DictReader(io.StringIO(csv_text or ""))
+        if not reader.fieldnames:
+            raise VaultError("CSV has no header row")
+        parsed_rows: list[dict] = []
+        skipped = 0
+        for row in reader:
+            norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+            url_raw = (
+                norm.get("url") or norm.get("origin") or norm.get("login_uri")
+                or norm.get("website") or norm.get("hostname") or ""
+            )
+            password = norm.get("password") or norm.get("login_password") or ""
+            username = norm.get("username") or norm.get("login_username") or norm.get("email") or ""
+            title = (
+                norm.get("name") or norm.get("title") or norm.get("description")
+                or norm.get("service") or ""
+            )
+            notes = norm.get("note") or norm.get("notes") or norm.get("extra") or ""
+            origin = coerce_origin(url_raw)
+            if not origin or not password:
+                skipped += 1
+                continue
+            desc_raw = title or urllib.parse.urlsplit(origin).hostname or origin
+            desc_raw = re.sub(r"[\r\n\t]+", " ", desc_raw).strip()[:_DESCRIPTION_MAX]
+            try:
+                desc = _clean_description(desc_raw)
+            except VaultError:
+                skipped += 1
+                continue
+            parsed_rows.append({
+                "description": desc,
+                "origins": [origin],
+                "username": username,
+                "password": password,
+                "notes": notes,
+            })
+
+        stats = {"imported": 0, "skipped": skipped}
+        if not parsed_rows:
+            return stats
+
+        now = utc_now()
+
+        def apply(blob):
+            entries = blob["entries"]
+            existing_sigs = {
+                (e["kind"], e["description"], tuple(e["origins"]), e.get("username", ""))
+                for e in entries.values()
+            }
+            for item in parsed_rows:
+                sig = ("login", item["description"], tuple(item["origins"]), item["username"])
+                if sig in existing_sigs:
+                    stats["skipped"] += 1
+                    continue
+                eid = "cred_" + secrets.token_hex(6)
+                while eid in entries:
+                    eid = "cred_" + secrets.token_hex(6)
+                entries[eid] = {
+                    "kind": "login",
+                    "policy": clean_policy,
+                    "description": item["description"],
+                    "origins": item["origins"],
+                    "username": item["username"],
+                    "password": item["password"],
+                    "notes": item["notes"],
+                    "created": now,
+                    "updated": now,
+                }
+                existing_sigs.add(sig)
+                stats["imported"] += 1
+
+        self._mutate(apply)
+        return stats
 
     @_serialized
     def get_secret(self, entry_id) -> dict:

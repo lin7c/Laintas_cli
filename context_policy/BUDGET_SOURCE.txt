@@ -1,0 +1,7 @@
+This budget.json is a vendored copy of /root/agent_gateway/context/budget.json
+(the canonical source). Re-sync with:
+
+  /root/agent_gateway/scripts/sync-context-budget.sh
+
+Do not edit the numbers here. Do not drop language_rule, tool_guide,
+model_pins, or experience even when their share is 0.

@@ -3026,6 +3026,8 @@ def _walk_files(root: str, limit: "_WalkLimit", *, max_depth: int = _FS_MAX_DEPT
     Symlinks are not followed: a link farm is where an unbounded walk stops
     being slow and starts being infinite.
     """
+    if not private_files.allowed(root, "read"):
+        return
     stack = [(root, 0)]
     while stack:
         current, depth = stack.pop()
@@ -5805,23 +5807,30 @@ def _bi_storage_usage(params: dict, ctx: ToolCtx) -> dict:
 
 
 def _bi_storage_list(params: dict, ctx: ToolCtx) -> dict:
-    """List one folder of the shared storage."""
+    """List one folder of the shared storage (indexed to immediate children by default)."""
     prefix = str(params.get("path") or "").strip()
+    recursive = bool(params.get("recursive"))
 
     def work(shared_storage, client):
         clean = shared_storage.clean_remote_path(prefix) if prefix else ""
-        entries = client.list(clean)
+        raw_entries = client.list(clean)
+        entries = raw_entries if recursive else shared_storage.index_folder(raw_entries, clean)
+        result_entries = []
+        for e in entries:
+            row = {"path": e.path, "name": e.name, "type": e.type,
+                   "size": e.size, "modified": e.modified}
+            if e.type == "folder" and getattr(e, "item_count", 0):
+                row["item_count"] = e.item_count
+            result_entries.append(row)
         return {"ok": True, "result": {
             "path": clean,
-            "entries": [
-                {"path": e.path, "name": e.name, "type": e.type,
-                 "size": e.size, "modified": e.modified}
-                for e in entries
-            ],
+            "recursive": recursive,
+            "entries": result_entries,
         }}
     return _storage_call(ctx, work)
 
 
+@private_files.guard('storage.get')
 def _bi_storage_get(params: dict, ctx: ToolCtx) -> dict:
     """Download one remote file to the local filesystem."""
     remote = str(params.get("path") or "").strip()
@@ -9092,7 +9101,8 @@ def _bi_retask_read(params: dict, ctx: ToolCtx) -> dict:
     except retask_mod.RetaskError as exc:
         return {"ok": False, "error": str(exc)}
     summary = _retask_summary(path, doc, ctx, [])
-    others = [p for p in retask_mod.find_files(_retask_root(ctx)) if p != path]
+    others = [p for p in retask_mod.find_files(_retask_root(ctx))
+              if p != path and private_files.allowed(p)]
     text = retask_mod.serialize(doc)
     if others:
         import os
@@ -11535,16 +11545,19 @@ def register_builtin_tools() -> None:
         Tool(
             name="storage.list",
             description=(
-                "List a folder in Laintas Storage — the same cloud folder "
+                "List one folder level in Laintas Storage — the same cloud folder "
                 "Helpwow mounts as \"Laintas Storage\" and the user manages "
-                "with /shared. Omit 'path' for the root. This is remote "
-                "storage, not this machine: use fs.ls for local files."
+                "with /shared. Omit 'path' for the top-level folders/files, and pass "
+                "'path' to browse inside a folder (or recursive=true for a flat listing). "
+                "This is remote storage, not this machine: use fs.ls for local files."
             ),
             schema={
                 "type": "object",
                 "properties": {
                     "path": {"type": "string",
                              "description": "Remote folder, e.g. 'reports/2026'. Root when omitted."},
+                    "recursive": {"type": "boolean",
+                                  "description": "Set true to return every nested file flat instead of indexing by folder."},
                 },
             },
             invoke=_bi_storage_list,
