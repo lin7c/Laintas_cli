@@ -9,24 +9,24 @@
     appConfigured: false,
     open: null,
     activeTerminal: null,
+    editingAvatar: null,
     seq: 0,
     streaming: null,
     presets: { styles: [], labels: LABELS, style_labels: {} },
   };
 
   const els = {
+    app: document.getElementById("app"),
     stack: document.getElementById("avatar-stack"),
     cue: document.getElementById("workspace-cue-text"),
     sessionTitle: document.getElementById("session-title"),
     teamTrigger: document.getElementById("team-trigger"),
     sessionTrigger: document.getElementById("session-trigger"),
     workspaceTrigger: document.getElementById("workspace-trigger"),
-    settingsTrigger: document.getElementById("settings-trigger"),
     overlay: document.getElementById("overlay-layer"),
     teamPanel: document.getElementById("team-panel"),
     sessionPanel: document.getElementById("session-panel"),
     workspacePanel: document.getElementById("workspace-panel"),
-    settingsPanel: document.getElementById("settings-panel"),
     teamList: document.getElementById("team-list"),
     sessionList: document.getElementById("session-list"),
     sessionNew: document.getElementById("session-new"),
@@ -34,10 +34,20 @@
     termTabs: document.getElementById("term-tabs"),
     termOutput: document.getElementById("term-output"),
     termMeta: document.getElementById("term-meta"),
-    settingsBody: document.getElementById("settings-body"),
     thread: document.getElementById("thread"),
     form: document.getElementById("composer"),
     input: document.getElementById("composer-input"),
+  };
+
+  const panels = {
+    team: els.teamPanel,
+    session: els.sessionPanel,
+    workspace: els.workspacePanel,
+  };
+  const triggers = {
+    team: els.teamTrigger,
+    session: els.sessionTrigger,
+    workspace: els.workspaceTrigger,
   };
 
   const json = async (url, options) => {
@@ -64,36 +74,54 @@
     return mapped;
   };
 
-  const displayName = (agent) => (agent && (agent.title || agent.name || agent.id)) || "Agent";
+  const agentLabel = (agent) => (agent && (agent.name || agent.id)) || "agent";
+  const agentRole = (agent) => (agent && (agent.title || agent.description)) || "";
   const workplaceOf = (agent) =>
     (agent && (agent.stationed_terminal || agent.deployment_terminal || agent.home_terminal)) || "";
   const byId = (id) => state.agents.find((agent) => agent.id === id);
   const presentationOf = (agent) => (agent && agent.presentation) || "idle";
   const styleLabel = (style) => (state.presets.style_labels && state.presets.style_labels[style]) || style;
-  const sessionTitle = () => {
+  const sessionTitleText = () => {
     if (state.currentSession === "host") return "Host";
     return state.currentSession || "Session";
   };
 
+  function positionPanel(name) {
+    const panel = panels[name];
+    const trigger = triggers[name];
+    if (!panel || !trigger || panel.hidden) return;
+    const appBox = els.app.getBoundingClientRect();
+    const trig = trigger.getBoundingClientRect();
+    const gap = 10;
+    const pad = 16;
+    const width = panel.offsetWidth || Math.min(400, appBox.width - pad * 2);
+    const triggerCenter = (trig.left + trig.right) / 2;
+    const appCenter = (appBox.left + appBox.right) / 2;
+    let left = triggerCenter >= appCenter
+      ? trig.right - appBox.left - width
+      : trig.left - appBox.left;
+    const maxLeft = appBox.width - width - pad;
+    left = Math.max(pad, Math.min(left, Math.max(pad, maxLeft)));
+    const top = trig.bottom - appBox.top + gap;
+    panel.style.top = `${Math.round(top)}px`;
+    panel.style.left = `${Math.round(left)}px`;
+  }
+
   function setOpen(name) {
     state.open = name || null;
-    const map = {
-      team: els.teamPanel,
-      session: els.sessionPanel,
-      workspace: els.workspacePanel,
-      settings: els.settingsPanel,
-    };
     const any = Boolean(state.open);
     els.overlay.hidden = !any;
-    Object.entries(map).forEach(([key, node]) => {
+    Object.entries(panels).forEach(([key, node]) => {
       node.hidden = state.open !== key;
     });
-    els.teamTrigger.setAttribute("aria-expanded", String(state.open === "team"));
-    els.sessionTrigger.setAttribute("aria-expanded", String(state.open === "session"));
-    els.workspaceTrigger.setAttribute("aria-expanded", String(state.open === "workspace"));
-    els.settingsTrigger.setAttribute("aria-expanded", String(state.open === "settings"));
+    Object.entries(triggers).forEach(([key, node]) => {
+      node.setAttribute("aria-expanded", String(state.open === key));
+    });
     if (state.open === "workspace") refreshSnapshot();
     if (state.open === "session") loadSessions().then(renderSessions).catch(() => renderSessions());
+    if (state.open) {
+      requestAnimationFrame(() => positionPanel(state.open));
+    }
   }
 
   function renderHeader() {
@@ -103,26 +131,62 @@
       const wrap = document.createElement("span");
       wrap.className = "av";
       const img = document.createElement("img");
-      img.alt = displayName(agent);
+      img.alt = agentLabel(agent);
       img.src = avatarUrl(agent, presentationOf(agent));
       wrap.appendChild(img);
       els.stack.appendChild(wrap);
     });
-    els.sessionTitle.textContent = sessionTitle();
+    els.sessionTitle.textContent = sessionTitleText();
 
     const working = state.agents.filter((agent) => presentationOf(agent) === "working");
     if (working.length) {
       const lead = working[0];
       const place = workplaceOf(lead);
       els.cue.textContent = place
-        ? `${displayName(lead)} is working in ${place}`
-        : `${displayName(lead)} is working`;
+        ? `${agentLabel(lead)} is working in ${place}`
+        : `${agentLabel(lead)} is working`;
     } else {
       const done = state.agents.find((agent) => presentationOf(agent) === "success");
       els.cue.textContent = done
-        ? `${displayName(done)} just finished`
+        ? `${agentLabel(done)} just finished`
         : "Everyone is idle";
     }
+  }
+
+  function renderPortraitPicks(agent, mount) {
+    const styles = state.presets.styles || [];
+    const current = (agent.avatar && agent.avatar.style) || "char-1";
+    mount.innerHTML = "";
+    mount.className = "style-picks";
+    styles.forEach((style) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "portrait-pick";
+      button.title = styleLabel(style);
+      button.setAttribute("aria-label", styleLabel(style));
+      button.setAttribute("aria-pressed", String(style === current));
+      const img = document.createElement("img");
+      img.alt = "";
+      img.src = `/avatars/preset/${style}/idle.png`;
+      button.appendChild(img);
+      button.addEventListener("click", async (event) => {
+        event.stopPropagation();
+        try {
+          await json("/api/avatars/assign", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ agent_id: agent.id, style }),
+          });
+          await loadRoster();
+          renderHeader();
+          renderTeam();
+          if (state.open) positionPanel(state.open);
+        } catch (error) {
+          appendSystem(error.message);
+        }
+      });
+      mount.appendChild(button);
+    });
   }
 
   function renderTeam() {
@@ -140,22 +204,41 @@
     state.agents.forEach((agent) => {
       const li = document.createElement("li");
       const status = presentationOf(agent);
-      li.className = "team-card" + (status === "working" ? " active" : "");
       const place = workplaceOf(agent);
+      const role = agentRole(agent);
+      const editing = state.editingAvatar === agent.id;
+      li.className = "team-card" + (status === "working" ? " active" : "");
       li.innerHTML = `
-        <div class="portrait"><img alt="" src="${avatarUrl(agent, status)}"></div>
-        <div>
+        <button type="button" class="portrait" aria-label="Change portrait for ${escapeText(agentLabel(agent))}">
+          <img alt="" src="${avatarUrl(agent, status)}">
+        </button>
+        <div class="team-copy">
           <div class="name"></div>
           <div class="role"></div>
+          <button type="button" class="portrait-toggle"></button>
         </div>
-        <span class="badge ${status}"></span>`;
-      li.querySelector(".name").textContent = displayName(agent);
-      const subtitle = agent.description
-        ? agent.description
-        : (place ? `Stationed in ${place}` : "No workplace assigned");
-      li.querySelector(".role").textContent = subtitle;
+        <span class="badge ${status}"></span>
+        <div class="avatar-editor" ${editing ? "" : "hidden"}></div>`;
+      li.querySelector(".name").textContent = agentLabel(agent);
+      const subtitle = [role, place ? `Stationed in ${place}` : ""]
+        .filter(Boolean)
+        .join(" · ");
+      li.querySelector(".role").textContent = subtitle || "No workplace assigned";
       li.querySelector(".badge").textContent = LABELS[status] || status;
-      li.addEventListener("click", () => {
+      const toggle = li.querySelector(".portrait-toggle");
+      toggle.textContent = editing ? "Hide portraits" : "Change portrait";
+      const editor = li.querySelector(".avatar-editor");
+      if (editing) renderPortraitPicks(agent, editor);
+      const openEditor = (event) => {
+        event.stopPropagation();
+        state.editingAvatar = editing ? null : agent.id;
+        renderTeam();
+        if (state.open) positionPanel(state.open);
+      };
+      toggle.addEventListener("click", openEditor);
+      li.querySelector(".portrait").addEventListener("click", openEditor);
+      li.querySelector(".team-copy").addEventListener("click", (event) => {
+        if (event.target.closest(".portrait-toggle")) return;
         if (place) {
           state.activeTerminal = place;
           setOpen("workspace");
@@ -197,6 +280,7 @@
       }
       els.sessionList.appendChild(li);
     });
+    if (state.open === "session") positionPanel("session");
   }
 
   function workplaceOwner(term) {
@@ -238,7 +322,8 @@
     const current = terminals.find((term) => term.name === state.activeTerminal) || terminals[0];
     const owner = workplaceOwner(current);
     const cwd = current.last_cwd || "the current project folder";
-    els.termMeta.innerHTML = `<span>CWD: ${escapeText(cwd)}</span><span>Owner: ${escapeText(owner ? displayName(owner) : "Unassigned")}</span>`;
+    els.termMeta.innerHTML = `<span>CWD: ${escapeText(cwd)}</span><span>Owner: ${escapeText(owner ? agentLabel(owner) : "Unassigned")}</span>`;
+    if (state.open === "workspace") positionPanel("workspace");
   }
 
   function escapeText(value) {
@@ -270,58 +355,7 @@
     } catch (error) {
       els.termOutput.textContent = error.message || "Could not read this workplace.";
     }
-  }
-
-  function renderSettings() {
-    const styles = state.presets.styles || [];
-    els.settingsBody.innerHTML = "";
-    if (!state.agents.length) {
-      const empty = document.createElement("p");
-      empty.className = "hint";
-      empty.textContent = "Avatars will appear once the parent team is connected.";
-      els.settingsBody.appendChild(empty);
-      return;
-    }
-    state.agents.forEach((agent) => {
-      const row = document.createElement("div");
-      row.className = "settings-row";
-      const current = (agent.avatar && agent.avatar.style) || "char-1";
-      row.innerHTML = `
-        <div class="mini"><img alt="" src="${avatarUrl(agent, presentationOf(agent))}"></div>
-        <div>
-          <div class="name"></div>
-          <div class="style-picks"></div>
-        </div>`;
-      row.querySelector(".name").textContent = displayName(agent);
-      const picks = row.querySelector(".style-picks");
-      styles.forEach((style) => {
-        const button = document.createElement("button");
-        button.type = "button";
-        button.className = "portrait-pick";
-        button.title = styleLabel(style);
-        button.setAttribute("aria-label", styleLabel(style));
-        button.setAttribute("aria-pressed", String(style === current));
-        const img = document.createElement("img");
-        img.alt = "";
-        img.src = `/avatars/preset/${style}/idle.png`;
-        button.appendChild(img);
-        button.addEventListener("click", async () => {
-          try {
-            await json("/api/avatars/assign", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ agent_id: agent.id, style }),
-            });
-            await loadRoster();
-            renderAll();
-          } catch (error) {
-            appendSystem(error.message);
-          }
-        });
-        picks.appendChild(button);
-      });
-      els.settingsBody.appendChild(row);
-    });
+    positionPanel("workspace");
   }
 
   function ensureEmptyState() {
@@ -364,7 +398,7 @@
           <div class="meta"><strong></strong><span></span></div>
           <div class="bubble"></div>
         </div>`;
-      row.querySelector("strong").textContent = name || "Team";
+      row.querySelector("strong").textContent = name || agentLabel(agent);
       row.querySelector(".meta span").textContent = when;
       row.querySelector(".bubble").textContent = text;
     }
@@ -413,7 +447,7 @@
         const agent = role === "agent" ? primaryAgent() : null;
         appendMessage({
           role,
-          name: role === "agent" ? displayName(agent || { name: "primary" }) : "You",
+          name: role === "agent" ? agentLabel(agent || { name: "primary" }) : "You",
           agent,
           text: item.content,
         });
@@ -474,7 +508,7 @@
           const agent = primaryAgent();
           state.streaming = appendMessage({
             role: "agent",
-            name: displayName(agent || { name: "primary" }),
+            name: agentLabel(agent || { name: "primary" }),
             agent,
             text: "",
             id: event.reqId,
@@ -500,7 +534,7 @@
             const agent = primaryAgent();
             appendMessage({
               role: "agent",
-              name: displayName(agent || { name: "primary" }),
+              name: agentLabel(agent || { name: "primary" }),
               agent,
               text,
             });
@@ -523,7 +557,7 @@
       renderHeader();
       if (state.open === "team") renderTeam();
       if (state.open === "workspace") renderWorkspace();
-      if (state.open === "settings") renderSettings();
+      if (state.open) positionPanel(state.open);
     } catch (_) {}
   }
 
@@ -532,20 +566,15 @@
     renderTeam();
     renderSessions();
     renderWorkspace();
-    renderSettings();
   }
 
-  const triggers = [
-    [els.teamTrigger, "team", renderTeam],
-    [els.sessionTrigger, "session", renderSessions],
-    [els.workspaceTrigger, "workspace", renderWorkspace],
-    [els.settingsTrigger, "settings", renderSettings],
-  ];
-  triggers.forEach(([node, name, render]) => {
+  Object.entries(triggers).forEach(([name, node]) => {
     node.addEventListener("click", (event) => {
       event.stopPropagation();
       setOpen(state.open === name ? null : name);
-      if (state.open === name) render();
+      if (state.open === "team") renderTeam();
+      if (state.open === "workspace") renderWorkspace();
+      if (state.open === "session") renderSessions();
     });
   });
   document.querySelectorAll(".close-panel").forEach((button) => {
@@ -553,12 +582,16 @@
   });
   document.addEventListener("click", (event) => {
     if (!state.open) return;
-    if (els.overlay.contains(event.target)) return;
-    if (triggers.some(([node]) => node.contains(event.target))) return;
+    const panel = panels[state.open];
+    if (panel && panel.contains(event.target)) return;
+    if (Object.values(triggers).some((node) => node.contains(event.target))) return;
     setOpen(null);
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") setOpen(null);
+  });
+  window.addEventListener("resize", () => {
+    if (state.open) positionPanel(state.open);
   });
 
   els.sessionNew.addEventListener("submit", async (event) => {

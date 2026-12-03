@@ -85,6 +85,16 @@ class ComManifestTests(unittest.TestCase):
             for forbidden in ("Muse", "Grok Bot"):
                 self.assertNotIn(forbidden, text)
 
+    def test_header_chrome_has_no_ambiguous_settings_or_theme_icon(self):
+        html = (app_host.bundled_manifest_dir() / "com" / "static" / "index.html").read_text(encoding="utf-8")
+        js = (app_host.bundled_manifest_dir() / "com" / "static" / "app.js").read_text(encoding="utf-8")
+        for forbidden in ("settings-trigger", "title=\"Settings\"", "dark-mode", "night-mode", "theme-toggle"):
+            self.assertNotIn(forbidden, html)
+            self.assertNotIn(forbidden, js)
+        self.assertIn("Change portrait", js)
+        self.assertIn("agentLabel", js)
+        self.assertIn("positionPanel", js)
+
     def test_preset_portraits_are_sliced_raster_art(self):
         presets = json.loads(
             (app_host.bundled_manifest_dir() / "com" / "static" / "avatars" / "presets.json")
