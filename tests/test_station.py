@@ -201,14 +201,17 @@ class StationTests(unittest.TestCase):
                 async def exercise():
                     try:
                         await asyncio.sleep(.15)
+                        # Default view shows both identities at once.
                         self.assertTrue(any(i.key.startswith("agent:") for i in browser.items))
+                        self.assertTrue(any(i.key == "terminal:term0" for i in browser.items))
                         pipe.send_text("v")
                         await asyncio.sleep(.1)
-                        self.assertTrue(any(i.key == "terminal:term0" for i in browser.items))
+                        self.assertTrue(any(i.key.startswith("agent:") for i in browser.items))
+                        self.assertFalse(any(i.key.startswith("terminal:") for i in browser.items))
                         self.assertFalse(browser.app.is_done)
                         pipe.send_text("v")
                         await asyncio.sleep(.1)
-                        self.assertFalse(any(i.key.startswith("terminal:") for i in browser.items))
+                        self.assertTrue(any(i.key == "terminal:term0" for i in browser.items))
                         self.assertFalse(browser.app.is_done)
                     except BaseException as exc:
                         errors.append(exc)

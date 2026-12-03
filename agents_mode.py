@@ -17,9 +17,13 @@ who it is, what it is responsible for, what it is doing, what it delegated —
 and makes it the switch target: when the view closes, the REPL switches its
 foreground to that Agent.
 
-The roster lists persistent Agents only (the main agent and employees);
-temporary sub-agents appear on their parent's detail page. It is shown from
-96 columns up and hidden below (Tab shows it as an overlay).
+The roster lists every persistent Agent (the main agent and employees),
+wherever they are stationed; temporary sub-agents appear on their parent's
+detail page. A TERMINALS section under the cards lists every named
+sub-terminal — owner, live or not — so the two identities stay visible
+together. The rail is shown from 96 columns up and hidden below (Tab
+shows it as an overlay). Clicking a terminal focuses it; Alt+left/right
+does the same.
 
 The transcript is rendered by ``agents_transcript`` into exact screen rows,
 so scrolling, the scrollbar, mouse selection and click-to-expand all work on
@@ -620,10 +624,12 @@ class AgentsModeController:
 
         Temporary sub-agents are parts of some Agent's task, not workers of
         their own: they appear under their parent's detail page instead.
+        An Agent stationed in another named terminal is still an Agent of
+        this workspace: the rail shows everyone, and the TERMINALS section
+        shows where each shell lives.
         """
         return (agent is not None and agent.role != "subagent"
-                and not agent.lifecycle_terminated
-                and agent_loop.agent_scope_terminal(agent) == self.terminal_name)
+                and not agent.lifecycle_terminated)
 
     def agents(self) -> list:
         rows = [a for a in agent_loop.get_all_agents() if self._on_roster(a)]
@@ -743,20 +749,36 @@ class AgentsModeController:
         self.select(ids[(index + delta) % len(ids)])
         self._keep_selected_visible()
 
+    def focus_terminal(self, name: str) -> None:
+        """Make ``name`` the focused sub-terminal without hiding other Agents.
+
+        Selects that terminal's dialog or stationed Agent when one is on
+        the roster, otherwise keeps the current Agent selected so the
+        conversation does not jump to an empty pane.
+        """
+        terminals = [row.name for row in agent_loop.get_all_terminals()]
+        if name not in terminals:
+            return
+        self.terminal_name = name
+        candidate = agent_loop.get_dialog_agent_for_terminal(name)
+        if candidate is None or not self._on_roster(candidate):
+            info = agent_loop.get_terminal(name)
+            owner_id = getattr(info, "stationed_agent_id", None) if info else None
+            candidate = agent_loop.get_agent(owner_id) if owner_id else None
+            if candidate is not None and not self._on_roster(candidate):
+                candidate = None
+        if candidate is not None:
+            self.selected_id = candidate.id
+            agent_loop.set_dialog_agent_for_terminal(name, candidate.id)
+        self.overlay = False
+        self.invalidate()
+
     def cycle_terminal(self, delta: int) -> None:
         terminals = [row.name for row in agent_loop.get_all_terminals()]
         if not terminals:
             return
         index = terminals.index(self.terminal_name) if self.terminal_name in terminals else 0
-        self.terminal_name = terminals[(index + delta) % len(terminals)]
-        candidate = agent_loop.get_dialog_agent_for_terminal(self.terminal_name)
-        if candidate is not None and not self._on_roster(candidate):
-            candidate = None
-        self.selected_id = candidate.id if candidate else ""
-        self.rail_offset = 0
-        self.agents()  # picks the first card when nothing was chosen
-        self.overlay = False
-        self.invalidate()
+        self.focus_terminal(terminals[(index + delta) % len(terminals)])
 
     def unread(self, agent_id: str, events=None) -> int:
         events = (agent_ui_events.hub.agent_events(agent_id)
@@ -923,6 +945,13 @@ class AgentsModeController:
         statuses = {agent.id: self._display_status(agent) for agent in agents}
         working = sum(statuses[a.id] in WORKING for a in agents)
         attention = sum(self.unread(a.id) > 0 for a in agents)
+        terminals = list(agent_loop.get_all_terminals())
+        # Reserve a first-class terminals block under the cards when the
+        # rail is tall enough. Agents keep the rest of the column.
+        term_block = 0
+        if terminals and height >= 12:
+            term_block = min(2 + len(terminals), max(3, height // 3))
+        height = max(6, height - term_block)
 
         # Header: compact census. "term0 · 2 · ●1" — _fit truncates if needed.
         term_label = self.terminal_label(self.terminal_name)
@@ -942,8 +971,6 @@ class AgentsModeController:
         else:
             hstyle = "class:rail.count"
         header_line = [(hstyle, header_text)]
-        if len([row.name for row in agent_loop.get_all_terminals()]) > 1:
-            hits[0] = ("terminal",)
         lines.append(_fit(header_line, width))
         lines.append(_fit([("class:separator", "─" * width)], width))
 
@@ -965,7 +992,7 @@ class AgentsModeController:
             lines.append(_fit([("class:muted", f" {symbols.ARROW_U} {self.rail_offset} more")], width))
         if not agents:
             lines.append(_fit([], width))
-            lines.append(_fit([("class:muted", " No Agents in this terminal")], width))
+            lines.append(_fit([("class:muted", " No Agents yet")], width))
             lines.append(_fit([("class:dim", " /hire <name> adds one")], width))
         for agent in visible:
             status = statuses[agent.id]
@@ -1010,8 +1037,33 @@ class AgentsModeController:
             lines.append(_fit([("class:muted", f" {symbols.ARROW_D} {hidden_below} more")], width))
         while len(lines) < height:
             lines.append(_fit([], width))
+        lines = lines[:height]
+        if term_block:
+            lines.append(_fit([("class:separator", "─" * width)], width))
+            lines.append(_fit([("class:rail.count", " TERMINALS")], width))
+            room = term_block - 2
+            for info in terminals[:max(0, room)]:
+                alive = info.session is not None and info.session.is_alive()
+                owner = info.stationed_agent_id or "none"
+                focused = info.name == self.terminal_name
+                bg = "class:rail.card.selected" if focused else ""
+                bar = ("class:rail.bar", "▌") if focused else (bg, " ")
+                icon, style = (
+                    (symbols.DOT, "class:running") if alive
+                    else (symbols.DOT_OPEN, "class:idle"))
+                label = self.terminal_label(info.name)
+                inner = width - 1
+                row = [(style, icon + " "),
+                       ("class:rail.name.selected" if focused else "class:rail.name",
+                        _crop_cells(label, max(4, inner - 12))),
+                       ("class:rail.meta", " " + _crop_cells(str(owner), 10))]
+                hits[len(lines)] = ("terminal", info.name)
+                lines.append([bar] + [(f"{s} {bg}".strip(), t)
+                                      for s, t, *_ in _fit(row, inner)])
+            while len(lines) < height + term_block:
+                lines.append(_fit([], width))
         self._rail_hits = hits
-        return lines[:height]
+        return lines[:height + term_block] if term_block else lines
 
     @staticmethod
     def _spread(left: list, right: list, width: int) -> list:
@@ -1053,7 +1105,10 @@ class AgentsModeController:
             elif hit[0] == "scroll":
                 self.scroll_rail(hit[1])
             elif hit[0] == "terminal":
-                self.cycle_terminal(-1 if mouse_event.position.x <= 3 else 1)
+                if len(hit) > 1 and hit[1]:
+                    self.focus_terminal(hit[1])
+                else:
+                    self.cycle_terminal(-1 if mouse_event.position.x <= 3 else 1)
         return None
 
     def scroll_rail(self, delta: int) -> None:
@@ -1698,7 +1753,7 @@ class AgentsModeController:
         else:
             keys = [("enter", "details"),
                     (symbols.ARROW_U + symbols.ARROW_D, "agent")]
-            if len(agent_loop.get_all_terminals()) > 1:
+            if agent_loop.get_all_terminals():
                 keys.append(("alt+" + symbols.ARROW_L + symbols.ARROW_R, "terminal"))
             keys.append(("ctrl+o", "collapse" if self._expand_all else "expand"))
             if self._selection:

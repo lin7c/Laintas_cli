@@ -222,6 +222,25 @@ def _serialize_assignment(assignment) -> Optional[dict]:
     }
 
 
+def restorable_employee_ids() -> frozenset:
+    """Ids of hired employees that a new top-level process should re-register.
+
+    Skips the primary agent (already registered at boot) and any snapshot
+    whose recorded role is primary, including /app conversation aliases
+    written under a storage alias with id "primary".
+    """
+    ids = []
+    for meta in list_persisted_agents():
+        agent_id = str(meta.get("id") or "").strip()
+        role = str(meta.get("role") or "")
+        if not agent_id or agent_id == "primary" or role == "primary":
+            continue
+        if role == "subagent":
+            continue
+        ids.append(agent_id)
+    return frozenset(ids)
+
+
 def list_persisted_agents() -> list[dict]:
     """List all persisted agents (metadata only, chat_history omitted)."""
     if not AGENTS_DIR.exists():

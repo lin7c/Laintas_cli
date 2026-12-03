@@ -4044,6 +4044,17 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             "/station <agent> <terminal> to deploy it explicitly."
         )),
     CommandSpec(
+        "/fire", "Remove a hired agent and delete its persisted identity",
+        "Agents & Terminals", "/fire <agent-id-or-name>",
+        help_text=(
+            "Removes a hired employee from this session and deletes its file "
+            "under the agents directory. The primary agent cannot be removed. "
+            "Temporary sub-agents are not fired — abort them, or let them end "
+            "with their parent. The default colleagues scout and foreman can be "
+            "fired for this session, but a new top-level CLI will register them "
+            "again. Finish or /abort their work before firing."
+        )),
+    CommandSpec(
         "/agent", "Switch the agent you are talking to",
         "Agents & Terminals", "/agent [agent-id-or-name]",
         help_text=(
@@ -4061,12 +4072,16 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "Agents & Terminals", "/agents [agent-id|tree|--plain]",
         subcommands=("tree", "--plain"),
         help_text=(
-            "Opens a dedicated Focus + Agent Rail + Event Feed interface. Passing "
-            "an Agent ID selects its conversation view without changing deployment "
-            "or shell ownership. Use --plain for a script-friendly snapshot. Inside "
-            "Agents Mode, Enter sends to the focused Agent, @Agent performs one-shot "
-            "routing, Tab opens the Agent rail, Alt+arrow switches "
-            "Agent/terminal, PageUp/PageDown scrolls, and Esc exits."
+            "Opens a read-only roster, transcript and detail view of persistent "
+            "Agents. Passing an Agent ID selects that Agent's conversation without "
+            "changing deployment or shell ownership. Use --plain for a "
+            "script-friendly snapshot. Inside the view: Enter opens the selected "
+            "Agent's detail page; Tab shows the roster overlay on a narrow screen; "
+            "up/down (or Alt+up/down) cycle Agents; Alt+left/right cycle terminals; "
+            "PageUp/PageDown scroll; Ctrl+O expands tool output; Esc closes the "
+            "view and, if you selected an Agent, switches the REPL foreground to "
+            "that Agent. The view does not send work — assign work from the CLI "
+            "prompt with @name, or use /station."
         )),
     CommandSpec("/term", "Create, enter and link terminals", "Agents & Terminals", "/term [name|peers|adopt <id> --name <name>|accept <invite>|release [name]|rename <old> <new>]", aliases=("/t",), subcommands=("peers", "adopt", "accept", "release", "rename")),
     CommandSpec(
@@ -5287,7 +5302,7 @@ class MetaCompleter(Completer):
                             if value.casefold().startswith(fragment.casefold()):
                                 yield self._completion(value, fragment, meta)
                         return
-                if head_lower in ("/agent", "/agents", "/station", "/st"):
+                if head_lower in ("/agent", "/agents", "/station", "/st", "/fire"):
                     words = partial.split()
                     trailing_space = tail.endswith(" ")
                     if not words or (len(words) == 1 and not trailing_space):
@@ -14534,6 +14549,7 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     ("/hwo", "status"): _arg_rule(2, "/hwo status [runId]"),
     ("/abort",): _arg_rule(1, "/abort <agent-id>"),
     ("/agent",): _arg_rule(1, "/agent [agent-id-or-name]"),
+    ("/fire",): _arg_rule(1, "/fire <agent-id-or-name>"),
     ("/undo",): _arg_rule(1, "/undo [sha]"),
     ("/detail",): _arg_rule(2, "/detail [on|off|trace [N]]"),
     ("/detail", "trace"): _arg_rule(2, "/detail trace [N]"),
@@ -22694,6 +22710,76 @@ def _cmd_hire(parts: list, session: dict) -> bool:
     return False
 
 
+def _cmd_fire(parts: list, session: dict, interactive_session) -> bool:
+    """``/fire <agent-id-or-name>`` — remove a hired employee and its file."""
+    args = parts[1:] if len(parts) > 1 else []
+    if len(args) != 1:
+        console.print("[yellow]Usage: /fire <agent-id-or-name>[/yellow]")
+        return False
+    try:
+        agent = _resolve_agent_id_or_name(args[0])
+    except ValueError as exc:
+        console.print(f"[red]{exc}[/red]")
+        return False
+    if agent is None:
+        console.print(f"[red]No agent matches '{args[0]}'.[/red]")
+        return False
+    if agent.role == "primary" or agent.id == "primary":
+        console.print("[red]The primary agent cannot be removed.[/red]")
+        return False
+    if agent.role == "subagent":
+        console.print(
+            f"[yellow]{escape(agent.id)} is a temporary sub-agent. "
+            "Abort it, or let it end with its parent; /fire is for hired "
+            "employees.[/yellow]")
+        return False
+    with agent.assignment_lock:
+        if (agent.active_assignment is not None or agent.status in {
+                "queued", "running", "thinking", "waiting"}):
+            console.print(
+                f"[yellow]{escape(agent.id)} is working. Finish the assignment "
+                "or /abort it before firing.[/yellow]")
+            return False
+
+    current = get_current_agent()
+    fired_id = agent.id
+    fired_name = agent.name or agent.id
+    if current is not None and current.id == fired_id:
+        primary = get_agent("primary")
+        if primary is None:
+            console.print("[red]Cannot fire the current agent; primary is missing.[/red]")
+            return False
+        if primary.role != "subagent":
+            _old_live = getattr(handle_meta_command, "_current_live_session", None)
+            try:
+                _incoming_live = _handoff_agent_session(
+                    current, primary, os.getcwd(), _old_live)
+            except Exception as exc:
+                console.print(
+                    f"[red]Could not switch back to primary: {escape(str(exc))}[/red]")
+                return False
+            handle_meta_command._current_live_session = _incoming_live
+        if not switch_to_agent(primary.id):
+            console.print("[red]Could not switch back to primary before firing.[/red]")
+            return False
+        handle_meta_command._last_agent_state = primary.state
+        handle_meta_command._last_chat_history = primary.chat_history
+        handle_meta_command._last_existing_session = (
+            primary.runtime_session or interactive_session)
+        handle_meta_command._agent_switch_performed = True
+
+    if not unregister_agent(fired_id, delete_persisted=True):
+        console.print(f"[red]Could not remove agent '{escape(fired_id)}'.[/red]")
+        return False
+    console.print(
+        f"[yellow]Fired [bold]{escape(fired_name)}[/bold] "
+        f"({escape(fired_id)}); its persisted identity is gone.[/yellow]")
+    if fired_id in {DEFAULT_SUB_AGENT_NAME, DECOMPOSER_SUB_AGENT_NAME}:
+        console.print(
+            f"[dim]A new top-level CLI will register '{fired_id}' again.[/dim]")
+    return False
+
+
 def _resolve_agent_id_or_name(token: str):
     """Resolve an Agent by exact ID or case-insensitive name match.
 
@@ -27134,6 +27220,9 @@ def _handle_meta_command_impl(cmd: str, agent_registry: AgentRegistry, session: 
     elif action == "/hire":
         return _cmd_hire(parts, session)
 
+    elif action == "/fire":
+        return _cmd_fire(parts, session, interactive_session)
+
     elif action == "/agent":
         return _cmd_agent(parts, session, interactive_session)
 
@@ -30750,15 +30839,23 @@ def main():
         # namespace below (previous-live archive, fresh live session, resume
         # blob). It must be resolved BEFORE those loads, not at the registry
         # restore further down — otherwise --resume always loads primary's
-        # archive and the later rebind discards it. Only ids that are
-        # guaranteed to be registered in this process are eligible; a
-        # remembered employee that is not re-registered falls back to
-        # primary, matching what restore_current_agent would do later.
+        # archive and the later rebind discards it. Eligible ids are the ones
+        # this process will register: primary, the default colleagues, and
+        # hired employees already saved under AGENTS_DIR. A remembered id
+        # that will not be re-registered falls back to primary.
         _startup_agent_id = "primary"
         try:
             _remembered = str(terminal_preferences.get("agent", "") or "")
-            if _remembered in ("primary", DEFAULT_SUB_AGENT_NAME,
-                               DECOMPOSER_SUB_AGENT_NAME):
+            _known = {
+                "primary",
+                DEFAULT_SUB_AGENT_NAME,
+                DECOMPOSER_SUB_AGENT_NAME,
+            }
+            try:
+                _known.update(agent_persistence.restorable_employee_ids())
+            except Exception:
+                pass
+            if _remembered in _known:
                 _startup_agent_id = _remembered
         except Exception:
             pass
@@ -31018,6 +31115,14 @@ def main():
                     "default-sub-agent",
                     "Could not register the default sub-agents",
                     str(_default_agent_exc), level="warn")
+
+            try:
+                _al_boot.restore_persisted_employees(primary.id)
+            except Exception as _restore_employees_exc:
+                startup_mail.post(
+                    "persisted-employees",
+                    "Could not restore hired agents from disk",
+                    str(_restore_employees_exc), level="warn")
 
             # Come back to whichever agent this terminal was last using.
             # Deliberately after every agent is registered: a remembered id

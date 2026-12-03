@@ -47,7 +47,7 @@ class ArgumentContractTests(unittest.TestCase):
                 "/version update --force --overwrite-local",
                 "/shared rm old --yes",
                 "/web cookies clear example.com", "/identity capture work a.com,b.com",
-                "/evolve activate cand-1 --force", "/prompt status"):
+                "/evolve activate cand-1 --force", "/prompt status", "/fire alice"):
             with self.subTest(command=command):
                 _validate(command)
 
@@ -60,7 +60,7 @@ class ArgumentContractTests(unittest.TestCase):
                 "/web status now", "/web test google bing",
                 "/identity delete a b", "/why 1 2", "/hwo status run1 run2", "/evolve status now",
                 "/prompt branches all", "/task mine now", "/task agent a b",
-                "/mode auto now", "/mode delete a b", "/policy status now"):
+                "/mode auto now", "/mode delete a b", "/policy status now", "/fire alice extra"):
             with self.subTest(command=command):
                 with self.assertRaises(laintas_cli.SlashCommandUsageError):
                     _validate(command)

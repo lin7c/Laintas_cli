@@ -884,20 +884,21 @@ class PersistentOwnershipTests(unittest.TestCase):
         self.assertNotIn("alice-child", agent_loop.get_terminal("child").stationed_agent_ids)
 
         with mock.patch.object(
-                agent_persistence, "delete_agent_state", return_value=True) as delete:
+                agent_persistence, "delete_agent_state", return_value=True) as delete,                 mock.patch.object(
+                    agent_persistence, "save_agent_state", return_value=True):
             self.assertTrue(agent_loop.unregister_terminal("child"))
 
         self.assertIsNotNone(agent_loop.get_terminal("term0"))
         self.assertIsNone(agent_loop.get_terminal("child"))
         self.assertIsNone(agent_loop.get_terminal("grandchild"))
-        self.assertIsNone(agent_loop.get_agent("alice"))
-        self.assertIsNone(agent_loop.get_agent("bob"))
+        # Hired identities survive the shell; only the temporary child is gone.
+        self.assertIs(agent_loop.get_agent("alice"), alice)
+        self.assertIs(agent_loop.get_agent("bob"), bob)
         self.assertIsNone(agent_loop.get_agent("alice-child"))
-        self.assertTrue(alice.abort_event.is_set())
-        self.assertTrue(bob.abort_event.is_set())
+        self.assertIsNone(agent_loop.agent_deployment_terminal(alice))
+        self.assertIsNone(agent_loop.agent_deployment_terminal(bob))
         self.assertTrue(worker.abort_event.is_set())
-        self.assertEqual(
-            {call.args[0] for call in delete.call_args_list}, {"alice", "bob"})
+        self.assertEqual(delete.call_args_list, [])
         self.assertFalse(root.close.called)
         self.assertTrue(child.close.called)
         self.assertTrue(grandchild.close.called)

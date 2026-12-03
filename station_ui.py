@@ -10,14 +10,16 @@ from agent_router import RouteRequest
 
 def show_station(service, *, owner_id, deps, session, create_terminal,
                  events_cb=None, initial_key=""):
-    mode = ["terminals" if initial_key.startswith("terminal:") else "agents"]
+    # "all" shows agents and named terminals on one list — the default, so
+    # the two identities are visible together. v cycles all / agents / terminals.
+    mode = ["terminals" if initial_key.startswith("terminal:") else "all"]
     close_armed = [None]
 
     def load_items():
         agents, terminals = service.snapshot()
         rows = []
         by_id = {a.id: a for a in agents}
-        if mode[0] == "agents":
+        if mode[0] in {"all", "agents"}:
             seen = set()
 
             def emit(a, depth):
@@ -39,18 +41,19 @@ def show_station(service, *, owner_id, deps, session, create_terminal,
                     emit(a, 0)
             for a in agents:  # malformed legacy cycles remain inspectable
                 emit(a, 0)
-        else:
+        if mode[0] in {"all", "terminals"}:
             for t in terminals:
                 rows.append(ui.UIItem(
                     key=f"terminal:{t.name}", title=t.name,
                     subtitle=f"Parent: {t.parent or 'root'} · Owner: {t.owner or 'none'}",
                     status="alive" if t.alive else "ended", badge="TERM", payload=t))
-            for a in agents:
-                if not a.deployment:
-                    rows.append(ui.UIItem(
-                        key=f"agent:{a.id}", title=a.name,
-                        subtitle=f"Not stationed · task terminal: {a.task_terminal or 'none'}",
-                        status=a.status, badge="AGENT", payload=a))
+            if mode[0] == "terminals":
+                for a in agents:
+                    if not a.deployment:
+                        rows.append(ui.UIItem(
+                            key=f"agent:{a.id}", title=a.name,
+                            subtitle=f"Not stationed · task terminal: {a.task_terminal or 'none'}",
+                            status=a.status, badge="AGENT", payload=a))
         return rows
 
     def load_detail(item):
@@ -89,8 +92,11 @@ def show_station(service, *, owner_id, deps, session, create_terminal,
                                  message_style="class:success" if result.ok else "class:error")
 
     def toggle(_item):
-        mode[0] = "terminals" if mode[0] == "agents" else "agents"
-        return ui.UIActionResult(message=f"View: {mode[0]}", refresh=True)
+        order = ("all", "agents", "terminals")
+        mode[0] = order[(order.index(mode[0]) + 1) % len(order)]
+        label = {"all": "agents + terminals", "agents": "agents",
+                 "terminals": "terminals"}[mode[0]]
+        return ui.UIActionResult(message=f"View: {label}", refresh=True)
 
     def _deploy_key_terminal(item):
         # One-keystroke deploy targets a terminal named after the agent;
@@ -163,7 +169,7 @@ def show_station(service, *, owner_id, deps, session, create_terminal,
 
     return ui.ResourceBrowser(
         title="Station", load_items=load_items, load_detail=load_detail,
-        actions=[ui.UIAction("v", "view_mode", "Agents / terminals", toggle, allow_empty=True),
+        actions=[ui.UIAction("v", "view_mode", "All / agents / terminals", toggle, allow_empty=True),
                  ui.UIAction("e", "open", "Open terminal / dialogue"),
                  ui.UIAction("s", "deploy", "Station to own terminal", deploy_selected),
                  ui.UIAction("u", "undeploy", "Release deployment", undeploy_selected)],

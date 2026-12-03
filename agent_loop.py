@@ -1749,8 +1749,39 @@ def unregister_terminal(name: str) -> bool:
                 abort_agent(agent_id)
             except Exception:
                 pass
-            delete_persisted = bool(agent.state.get("_persisted_employee"))
-            unregister_agent(agent_id, delete_persisted=delete_persisted)
+            # A hired employee's identity outlives the shell it was stationed
+            # in. Closing the terminal drops the lease and temporary children,
+            # then reparents home membership — the same survival rule as an
+            # undeployed hire whose home terminal closed. Deleting the
+            # persisted file here made /hire less durable than it claimed.
+            if agent.state.get("_persisted_employee"):
+                unstation_agent(agent_id)
+                if agent.home_terminal == name:
+                    agent.home_terminal = info.parent_terminal
+                    agent.parent_terminal = info.parent_terminal
+                    try:
+                        agent_persistence.save_agent_state(agent)
+                    except Exception as e:
+                        _persist_warn("save_agent_state(terminal close, stationed)", e)
+                if agent.status == "aborted" and agent.active_assignment is None:
+                    agent.status = "idle"
+                    try:
+                        agent.abort_event.clear()
+                    except Exception:
+                        pass
+                for child_id in list(agent.child_ids):
+                    child = get_agent(child_id)
+                    if child is None:
+                        continue
+                    if child.role == "subagent" or not child.state.get(
+                            "_persisted_employee"):
+                        try:
+                            abort_agent(child_id)
+                        except Exception:
+                            pass
+                        unregister_agent(child_id, delete_persisted=False)
+                continue
+            unregister_agent(agent_id, delete_persisted=False)
 
         # Temporary agents belong to the terminal scope even without a shell
         # lease. Persistent undeployed employees survive by moving to the
@@ -3606,6 +3637,93 @@ def adopt_orphan_agents(root_id: str) -> int:
     return adopted
 
 
+def restore_persisted_employees(root_id: str = "primary") -> list:
+    """Re-register hired employees saved under AGENTS_DIR that are not live.
+
+    A restored employee does not keep a deployment lease — the process that
+    granted it is gone. Home membership is kept when that terminal still
+    exists in this process; otherwise it is reparented to the root's scope.
+    Already-registered ids (primary, scout, foreman, the current process's
+    hires) are left untouched.
+    """
+    try:
+        records = list(agent_persistence.list_persisted_agents())
+    except Exception:
+        return []
+
+    pending: dict[str, dict] = {}
+    for meta in records:
+        if not isinstance(meta, dict):
+            continue
+        agent_id = str(meta.get("id") or "").strip()
+        role = str(meta.get("role") or "pool")
+        if (not agent_id or agent_id == "primary" or role in {"primary", "subagent"}
+                or agent_id == root_id):
+            continue
+        pending[agent_id] = meta
+
+    restored: list[str] = []
+    root = get_agent(root_id)
+    root_home = agent_scope_terminal(root) or "term0"
+
+    def _materialize(agent_id: str, meta: dict, parent_id: str) -> bool:
+        if get_agent(agent_id) is not None:
+            return False
+        try:
+            saved_depth = int(meta.get("depth"))
+        except (TypeError, ValueError):
+            saved_depth = 1
+        if saved_depth < 0:
+            saved_depth = 1
+        try:
+            info = register_agent(
+                name=agent_id,
+                depth=saved_depth,
+                parent_id=parent_id,
+                role="pool",
+                load_existing=True,
+                replace_existing=False,
+            )
+        except ValueError:
+            return False
+        # Never re-grant a shell lease after a restart.
+        info.deployment_terminal = None
+        info.stationed_terminal = None
+        if info.role == "deployed":
+            info.role = "pool"
+        home = info.home_terminal
+        if home and get_terminal(home) is None:
+            info.home_terminal = root_home
+            info.parent_terminal = root_home
+        info.state["_persisted_employee"] = True
+        if info.status == "aborted" and info.active_assignment is None:
+            info.status = "idle"
+        restored.append(agent_id)
+        return True
+
+    leftover = dict(pending)
+    # Parents first: an employee whose parent is also being restored waits.
+    safety = 0
+    while leftover and safety < 10000:
+        safety += 1
+        progress = False
+        for agent_id, meta in list(leftover.items()):
+            parent_id = str(meta.get("parent_id") or "") or root_id
+            if parent_id in leftover:
+                continue
+            if parent_id != root_id and get_agent(parent_id) is None:
+                parent_id = root_id
+            _materialize(agent_id, meta, parent_id)
+            leftover.pop(agent_id, None)
+            progress = True
+        if not progress:
+            for agent_id, meta in list(leftover.items()):
+                _materialize(agent_id, meta, root_id)
+                leftover.pop(agent_id, None)
+            break
+    return restored
+
+
 def register_agent(name: str = None, depth: int = 0,
                    parent_id: Optional[str] = None,
                    role: str = "pool",
@@ -4016,12 +4134,17 @@ def get_all_agents() -> list:
 
 
 def get_pool_agents() -> list:
-    """Return idle pool agents (role='pool', no home_terminal)."""
+    """Return undeployed pool agents (role='pool', no current shell lease).
+
+    Home-terminal membership is not a lease: /hire records a logical home so
+    an undeployed employee still belongs to a scope. Requiring a missing
+    home_terminal dropped every hired employee from this list.
+    """
     with _registry_lock:
         return sorted(
             (a for a in _agent_registry.values()
              if getattr(a, "role", "pool") == "pool"
-             and not getattr(a, "home_terminal", None)),
+             and not agent_deployment_terminal(a)),
             key=lambda a: a.created_at,
         )
 

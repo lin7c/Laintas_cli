@@ -635,6 +635,28 @@ class AgentsModeTests(unittest.TestCase):
         self.assertEqual({deployed.id, other.id}, ids)
         self.assertIn(controller.selected_id, ids)
 
+    def test_roster_lists_agents_across_terminals_and_shows_the_terminal_rail(self):
+        self._terminal("build")
+        home = self._agent("writer")
+        deployed = self._agent("builder", terminal="build")
+        self.assertTrue(agent_loop.station_agent(deployed.id, "build"))
+        controller = agents_mode.AgentsModeController("term0", object(), {})
+        self.assertEqual({home.id, deployed.id}, {a.id for a in controller.agents()})
+        lines = controller.rail_lines(30, 24)
+        texts = ["".join(part for _style, part, *_ in line) for line in lines]
+        joined = "\n".join(texts)
+        self.assertIn("TERMINALS", joined)
+        term_hits = {
+            hit[1] for hit in controller._rail_hits.values()
+            if hit[0] == "terminal" and len(hit) > 1
+        }
+        self.assertIn("term0", term_hits)
+        self.assertIn("build", term_hits)
+        controller.focus_terminal("build")
+        self.assertEqual(controller.terminal_name, "build")
+        # Focusing a terminal does not hide Agents that live elsewhere.
+        self.assertEqual({home.id, deployed.id}, {a.id for a in controller.agents()})
+
     def test_assignment_uses_employee_channels_and_reports_failed_loop(self):
         agent = self._agent("employee")
         captured = {}
