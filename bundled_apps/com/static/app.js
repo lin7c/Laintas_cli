@@ -16,6 +16,8 @@
     hireOptions: { roles: [], tools: [], models: [], terminals: [], home_terminal: "term0" },
     memberIds: ["primary"],
     seq: 0,
+    seqReady: false,
+    currentUserTurn: 0,
     streaming: null,
     theme: "light",
     modes: [],
@@ -1001,6 +1003,10 @@
     if (pending) row.className += " pending";
     if (failed || kind === "turn_failed") row.className += " is-failed";
     if (id) row.dataset.id = id;
+    if (role === "user") {
+      state.currentUserTurn = (state.currentUserTurn || 0) + 1;
+      row.dataset.turn = String(state.currentUserTurn);
+    }
     const when = time || new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     if (role === "user") {
       row.innerHTML = `<div class="msg-body"><div class="bubble"></div></div>`;
@@ -1144,6 +1150,7 @@
       // A missing transcript is fine on first boot.
     }
     ensureEmptyState();
+    stampUserTurns();
     restoreApprovalCards();
   }
 
@@ -1237,6 +1244,9 @@
           command: detail,
           cwd: meta.cwd || "",
           autoApproveAfter: meta.autoApproveAfter,
+          kind: meta.kind || "",
+          path: meta.path || "",
+          preview: meta.preview || meta.diff || "",
         });
       } else if (type === "approval-decided") {
         const meta = event.meta || {};
@@ -1274,8 +1284,13 @@
   async function poll() {
     try {
       const data = await json(`/api/updates?since=${state.seq}`);
+      const events = data.events || [];
       if (typeof data.seq === "number") state.seq = data.seq;
-      handleEvents(data.events || []);
+      if (!state.seqReady) {
+        state.seqReady = true;
+      } else {
+        handleEvents(events);
+      }
     } catch (_) {
       // Keep the UI usable if the bridge is briefly down.
     }
@@ -1976,6 +1991,70 @@
     return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
   }
 
+  function isLongApprovalText(text) {
+    const s = String(text || "");
+    return s.length > 400 || s.split("\n").length > 8;
+  }
+
+  function previewApprovalText(text) {
+    const value = String(text || "");
+    const lines = value.split("\n");
+    if (lines.length > 8) return lines.slice(0, 8).join("\n") + "\n…";
+    if (value.length > 400) return value.slice(0, 400) + "…";
+    return value;
+  }
+
+  function approvalTitle(item, decision) {
+    if (decision === "approve") return "You approved";
+    if (decision === "reject") return "You rejected";
+    if (item && item.kind === "write") return "Approve file write";
+    if (item && item.kind === "delete") return "Approve delete";
+    return "Approval needed";
+  }
+
+  function approvalBodyText(item) {
+    if (!item) return "";
+    if (item.preview) return String(item.preview);
+    return String(item.command || "A command needs approval.");
+  }
+
+  function appendApprovalBody(parent, item, { collapsed } = {}) {
+    if (item && item.path) {
+      const path = document.createElement("p");
+      path.className = "cwd";
+      path.textContent = item.path;
+      parent.appendChild(path);
+    }
+    const full = approvalBodyText(item);
+    const pre = document.createElement("pre");
+    pre.className = "command";
+    const long = isLongApprovalText(full);
+    pre.textContent = long ? previewApprovalText(full) : full;
+    parent.appendChild(pre);
+    if (item && item.cwd && item.kind !== "write") {
+      const cwd = document.createElement("p");
+      cwd.className = "cwd";
+      cwd.textContent = `Working directory: ${item.cwd}`;
+      parent.appendChild(cwd);
+    }
+    if (!long) return;
+    pre.classList.add("is-collapsible");
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "text-btn approval-toggle";
+    toggle.textContent = "Show more";
+    let expanded = false;
+    toggle.addEventListener("click", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      expanded = !expanded;
+      pre.textContent = expanded ? full : previewApprovalText(full);
+      pre.classList.toggle("is-expanded", expanded);
+      toggle.textContent = expanded ? "Show less" : "Show more";
+    });
+    parent.appendChild(toggle);
+  }
+
   function approvalActionButtons(item) {
     const actions = document.createElement("div");
     actions.className = "approval-actions";
@@ -1995,30 +2074,20 @@
 
   function fillApprovalBody(root, item, { sticky } = {}) {
     root.innerHTML = "";
+    const title = document.createElement("h3");
+    title.textContent = approvalTitle(item);
     if (sticky) {
       root.classList.add("is-compact");
-      const title = document.createElement("h3");
-      title.textContent = "Approval needed";
       const command = document.createElement("pre");
       command.className = "command";
-      command.textContent = item.command || "A command needs approval.";
+      command.textContent = item.path || previewApprovalText(approvalBodyText(item));
       root.append(title, command, approvalActionButtons(item));
       return;
     }
     root.classList.remove("is-compact");
-    const title = document.createElement("h3");
-    title.textContent = "Approval needed";
-    const command = document.createElement("pre");
-    command.className = "command";
-    command.textContent = item.command || "A command needs approval.";
-    root.append(title, command);
-    if (item.cwd) {
-      const cwd = document.createElement("p");
-      cwd.className = "cwd";
-      cwd.textContent = `Working directory: ${item.cwd}`;
-      root.appendChild(cwd);
-    }
-    const seconds = approvalSeconds(item.autoApproveAfter);
+    root.appendChild(title);
+    appendApprovalBody(root, item);
+    const seconds = approvalSeconds(item && item.autoApproveAfter);
     if (seconds) {
       const note = document.createElement("p");
       note.className = "approval-note";
@@ -2028,57 +2097,112 @@
     root.appendChild(approvalActionButtons(item));
   }
 
+  function stampUserTurns() {
+    let n = 0;
+    els.thread.querySelectorAll(".msg.user").forEach((row) => {
+      n += 1;
+      row.dataset.turn = String(n);
+    });
+    if (n) state.currentUserTurn = n;
+  }
+
+  function placeApprovalRow(row, item, force) {
+    if (!els.thread || !row) return;
+    if (!force && row.parentNode === els.thread) return;
+    const turn = item && item.turn;
+    let anchor = turn ? els.thread.querySelector(`.msg.user[data-turn="${turn}"]`) : null;
+    if (!anchor) {
+      const users = els.thread.querySelectorAll(".msg.user");
+      anchor = users[users.length - 1];
+    }
+    if (!anchor) {
+      els.thread.appendChild(row);
+      return;
+    }
+    let after = anchor;
+    let next = anchor.nextElementSibling;
+    while (next && next !== row && next.classList.contains("approval")) {
+      after = next;
+      next = next.nextElementSibling;
+    }
+    if (row.previousElementSibling === after && row.parentNode === els.thread) return;
+    after.after(row);
+  }
+
   function upsertApprovalCard(item, decision) {
     if (!els.thread || !item || !item.targetReqId) return;
     clearEmpty();
     let row = els.thread.querySelector(`.msg.approval[data-approval-id="${item.targetReqId}"]`);
     if (!row) {
       row = document.createElement("div");
-      row.className = "msg approval";
       row.dataset.approvalId = item.targetReqId;
-      els.thread.appendChild(row);
     }
+    row.className = "msg approval" + (decision ? " is-mine" : "");
     const card = document.createElement("div");
     card.className = "approval-card" + (decision ? ` is-decided is-${decision}` : "");
+    const title = document.createElement("h3");
+    title.textContent = approvalTitle(item, decision);
+    card.appendChild(title);
+    appendApprovalBody(card, item);
     if (decision) {
-      const title = document.createElement("h3");
-      title.textContent = "Approval needed";
-      const command = document.createElement("pre");
-      command.className = "command";
-      command.textContent = item.command || "";
       const status = document.createElement("p");
       status.className = "decision";
       status.textContent = decision === "approve" ? "Approved" : "Rejected";
-      card.append(title, command, status);
+      card.appendChild(status);
     } else {
-      fillApprovalBody(card, item);
+      const seconds = approvalSeconds(item.autoApproveAfter);
+      if (seconds) {
+        const note = document.createElement("p");
+        note.className = "approval-note";
+        note.textContent = `If you don't respond, this will be approved automatically in ${seconds} seconds.`;
+        card.appendChild(note);
+      }
+      card.appendChild(approvalActionButtons(item));
     }
     row.innerHTML = "";
     row.appendChild(card);
+    placeApprovalRow(row, item, !row.parentNode);
     pinThreadIfNeeded(true);
+  }
+
+  function syncApprovalDock() {
+    if (!els.approvalDock) return;
+    const live = (state.approvals || [])[0];
+    if (live) {
+      els.approvalDock.hidden = false;
+      fillApprovalBody(els.approvalDock, live, { sticky: true });
+      return;
+    }
+    els.approvalDock.hidden = true;
+    els.approvalDock.innerHTML = "";
+    els.approvalDock.classList.remove("is-compact");
   }
 
   function showApproval(item) {
     if (!item || !item.targetReqId) return;
     const existing = state.approvals.find((row) => row.targetReqId === item.targetReqId);
+    if (!item.turn) item.turn = (existing && existing.turn) || state.currentUserTurn;
+    const bodyChanged = !(existing
+      && existing.command === item.command
+      && (existing.preview || "") === (item.preview || "")
+      && (existing.path || "") === (item.path || ""));
     if (!existing) state.approvals.push(item);
     else Object.assign(existing, item);
-    upsertApprovalCard(item);
-    if (els.approvalDock) {
-      els.approvalDock.hidden = false;
-      fillApprovalBody(els.approvalDock, item, { sticky: true });
-    }
+    const row = els.thread && els.thread.querySelector(`.msg.approval[data-approval-id="${item.targetReqId}"]`);
+    const pendingOpen = row && !row.classList.contains("is-mine");
+    if (!pendingOpen || bodyChanged) upsertApprovalCard(item);
+    syncApprovalDock();
   }
 
   function hideApproval(target, decision) {
-    const decided = (target && (state.approvals.find((item) => item.targetReqId === target)
-      || state.approvalHistory.find((item) => item.targetReqId === target)))
-      || null;
-    if (target) {
-      state.approvals = state.approvals.filter((item) => item.targetReqId !== target);
-    } else {
-      state.approvals = [];
+    if (!target) {
+      syncApprovalDock();
+      return;
     }
+    const decided = state.approvals.find((item) => item.targetReqId === target)
+      || state.approvalHistory.find((item) => item.targetReqId === target)
+      || null;
+    state.approvals = state.approvals.filter((item) => item.targetReqId !== target);
     if (decided && decision) {
       const rec = { ...decided, decision };
       state.approvalHistory = state.approvalHistory.filter((item) => item.targetReqId !== rec.targetReqId);
@@ -2086,17 +2210,15 @@
       if (state.approvalHistory.length > 8) state.approvalHistory.shift();
       upsertApprovalCard(rec, decision);
     }
-    if (!state.approvals.length && els.approvalDock) {
-      els.approvalDock.hidden = true;
-      els.approvalDock.innerHTML = "";
-    } else if (state.approvals.length) {
-      showApproval(state.approvals[0]);
-    }
+    syncApprovalDock();
   }
 
   function restoreApprovalCards() {
     (state.approvals || []).forEach((item) => upsertApprovalCard(item));
-    (state.approvalHistory || []).forEach((item) => upsertApprovalCard(item, item.decision));
+    const pendingIds = new Set((state.approvals || []).map((item) => item.targetReqId));
+    const last = (state.approvalHistory || []).slice().reverse().find((item) => !pendingIds.has(item.targetReqId));
+    if (last) upsertApprovalCard(last, last.decision);
+    syncApprovalDock();
   }
 
   async function respondApproval(targetReqId, decision) {
@@ -2124,7 +2246,7 @@
       const items = data.items || [];
       const live = new Set(items.map((item) => item.targetReqId).filter(Boolean));
       items.forEach((item) => {
-        if (item.targetReqId && item.command) showApproval(item);
+        if (item.targetReqId && (item.command || item.preview || item.path)) showApproval(item);
       });
       (state.approvals || []).slice().forEach((item) => {
         if (item.targetReqId && !live.has(item.targetReqId)) hideApproval(item.targetReqId);
@@ -2135,6 +2257,7 @@
         if ((state.approvalHistory || []).some((item) => item.targetReqId === id)) return;
         row.remove();
       });
+      syncApprovalDock();
     } catch (_) {}
   }
 

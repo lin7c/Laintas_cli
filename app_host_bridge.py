@@ -1015,6 +1015,10 @@ def list_host_approvals() -> dict:
                 "targetReqId": req_id,
                 "decision": meta.get("decision") or "",
                 "command": meta.get("command") or meta.get("summary") or "",
+                "cwd": meta.get("cwd") or "",
+                "kind": meta.get("kind") or "",
+                "path": meta.get("path") or "",
+                "preview": meta.get("preview") or meta.get("diff") or "",
             })
     return {"ok": True, "items": pending}
 

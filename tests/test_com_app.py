@@ -88,6 +88,7 @@ class ComManifestTests(unittest.TestCase):
     def test_header_has_a_labeled_settings_control(self):
         html = (app_host.bundled_manifest_dir() / "com" / "static" / "index.html").read_text(encoding="utf-8")
         js = (app_host.bundled_manifest_dir() / "com" / "static" / "app.js").read_text(encoding="utf-8")
+        css = (app_host.bundled_manifest_dir() / "com" / "static" / "app.css").read_text(encoding="utf-8")
         self.assertIn('id="settings-trigger"', html)
         self.assertIn("Settings", html)
         self.assertIn('aria-controls="settings-panel"', html)
@@ -110,6 +111,13 @@ class ComManifestTests(unittest.TestCase):
         self.assertIn("document.contains", js)
         self.assertIn("expandTerminal", js)
         self.assertIn("jumpToLatest", js)
+        self.assertIn("placeApprovalRow", js)
+        self.assertIn("is-mine", js)
+        self.assertIn("Show more", js)
+        self.assertIn("You approved", js)
+        self.assertIn("seqReady", js)
+        self.assertIn("is-mine", css)
+        self.assertIn("approval-toggle", css)
 
     def test_preset_portraits_are_sliced_raster_art(self):
         presets = json.loads(

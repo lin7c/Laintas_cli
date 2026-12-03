@@ -13274,12 +13274,14 @@ class AgentRegistry:
             status=_safe_status,
             pty_passthrough=pty_passthrough,
             request_command_approval=lambda cmd, reason: self._request_approval(
-                req_id, cmd, os.getcwd()) == "approve",
+                req_id, cmd, os.getcwd(), kind="command") == "approve",
             request_file_write_approval=lambda path, diff, reason: self._request_approval(
-                req_id, f"WRITE {path} — {reason}", os.getcwd()) == "approve",
+                req_id, f"Write {path}", os.getcwd(),
+                kind="write", path=path, preview=diff or reason) == "approve",
             request_file_delete_approval=lambda path, preview, reason: self._request_approval(
-                req_id, f"DELETE {path} — {reason}\n{preview}", os.getcwd(),
-                destructive=True) == "approve",
+                req_id, f"Delete {path}", os.getcwd(),
+                destructive=True, kind="delete", path=path,
+                preview=preview or reason) == "approve",
         )
 
     def _handle_disconnect(self, req_id: str, payload: dict):
@@ -13482,11 +13484,16 @@ class AgentRegistry:
 
     def _request_approval(self, req_id: str, command: str, cwd: str,
                           timeout: float = 300.0,
-                          destructive: bool = False) -> str:
+                          destructive: bool = False,
+                          kind: str = None, path: str = None,
+                          preview: str = None) -> str:
         """Push needs-approval event and block until user responds.
 
         Returns "approve", "reject", or "modify". Timeout defaults to 5 min.
         """
+        preview_text = str(preview or "")
+        if len(preview_text) > 16000:
+            preview_text = preview_text[:16000] + "\n…"
         if self.app_mode is not None and self.app_mode.get("approval") != "ask":
             # The trusted manifest chooses automatic or interactive approval.
             decision = ("approve"
@@ -13499,24 +13506,37 @@ class AgentRegistry:
             }], req_id=req_id)
             return decision
         approval_ev = threading.Event()
-        response_dict: dict = {}
+        response_dict: dict = {
+            "command": command,
+            "cwd": cwd,
+            "kind": kind or "",
+            "path": path or "",
+            "preview": preview_text,
+        }
 
         with self._active_req_lock:
             self._pending_approvals[req_id] = (approval_ev, response_dict)
 
         auto_confirm_seconds = mode_manager.get_auto_confirm_timeout(
             destructive=destructive)
+        meta = {
+            "summary": f"Execute: {command[:200]}",
+            "command": command,
+            "cwd": cwd,
+            "targetReqId": req_id,
+            "autoApproveAfter": auto_confirm_seconds,
+        }
+        if kind:
+            meta["kind"] = kind
+        if path:
+            meta["path"] = path
+        if preview_text:
+            meta["preview"] = preview_text
         self._push_events(
             [{
                 "type": "needs-approval",
                 "content": f"Approve execution of: {command}",
-                "meta": {
-                    "summary": f"Execute: {command[:200]}",
-                    "command": command,
-                    "cwd": cwd,
-                    "targetReqId": req_id,
-                    "autoApproveAfter": auto_confirm_seconds,
-                },
+                "meta": meta,
             }],
             req_id=req_id,
         )

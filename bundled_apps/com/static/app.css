@@ -1342,8 +1342,13 @@ button:focus-visible, input:focus-visible {
   font-weight: 600;
 }
 .msg.approval {
-  max-width: 28rem;
+  max-width: 32rem;
+  width: min(32rem, 100%);
   grid-template-columns: 1fr;
+}
+.msg.approval.is-mine {
+  margin-left: auto;
+  align-self: flex-end;
 }
 .approval-card {
   border: 1px solid var(--line);
@@ -1351,6 +1356,36 @@ button:focus-visible, input:focus-visible {
   border-radius: 16px;
   padding: 14px 16px;
   box-shadow: 0 8px 20px rgba(28, 25, 23, 0.08);
+}
+.msg.approval.is-mine .approval-card {
+  background: var(--ink);
+  color: var(--surface);
+  border-color: var(--ink);
+}
+.msg.approval.is-mine .approval-card h3,
+.msg.approval.is-mine .approval-card .decision,
+.msg.approval.is-mine .approval-card .cwd,
+.msg.approval.is-mine .approval-card .approval-note,
+.msg.approval.is-mine .approval-toggle {
+  color: inherit;
+}
+.msg.approval.is-mine .approval-card .command {
+  background: rgba(255, 255, 255, 0.1);
+  color: inherit;
+}
+.msg.approval.is-mine .approval-card.is-rejected {
+  background: var(--surface);
+  color: var(--ink);
+  border-color: var(--line);
+}
+.msg.approval.is-mine .approval-card.is-rejected .command {
+  background: var(--soft);
+  color: var(--ink);
+}
+.msg.approval.is-mine .approval-card.is-rejected h3,
+.msg.approval.is-mine .approval-card.is-rejected .decision,
+.msg.approval.is-mine .approval-card.is-rejected .cwd {
+  color: var(--ink);
 }
 .approval-dock .command,
 .approval-card .command {
@@ -1362,6 +1397,17 @@ button:focus-visible, input:focus-visible {
   white-space: pre-wrap;
   word-break: break-word;
   color: var(--ink);
+  max-height: 16rem;
+  overflow: auto;
+}
+.approval-card .command.is-collapsible:not(.is-expanded) {
+  max-height: 11rem;
+}
+.approval-toggle {
+  margin: -4px 0 10px;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 650;
 }
 .approval-card .cwd,
 .approval-card .approval-note {
