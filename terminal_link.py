@@ -25,6 +25,8 @@ MAX_BYTES = 512 * 1024
 MAX_RECORDS = 1024
 INVITE_TTL = 300
 LEASE_SECONDS = 30
+PUBLISH_INTERVAL = 5.0
+STALE_ENDPOINT_TTL = 60.0
 OPS = frozenset({"inspect", "offer", "commit", "status", "assign", "deploy", "cancel", "release"})
 _service = None
 _delegation = threading.local()
@@ -97,6 +99,9 @@ class LocalTransport:
         self.thread = None
         self.remote_call = None
         self.remote_source = None
+        self._last_publish = 0.0
+        self._record_cache_lock = threading.Lock()
+        self._record_cache = {}  # path_str -> (mtime_ns, size, row)
 
     def record(self, ref):
         ref = valid_ref(ref)
@@ -109,7 +114,19 @@ class LocalTransport:
             stat = path.stat()
             if stat.st_uid != os.getuid() or stat.st_mode & 0o077:
                 raise LinkError("Unsafe terminal endpoint permissions")
-            row = json.loads(path.read_text())
+            cache_key = str(path)
+            sig = (stat.st_mtime_ns, stat.st_size)
+            row = None
+            with self._record_cache_lock:
+                cached = self._record_cache.get(cache_key)
+                if cached and cached[0] == sig:
+                    row = cached[1]
+            if row is None:
+                row = json.loads(path.read_text())
+                with self._record_cache_lock:
+                    if len(self._record_cache) >= MAX_RECORDS:
+                        self._record_cache.clear()
+                    self._record_cache[cache_key] = (sig, row)
             if (not isinstance(row, dict) or row.get("ref") != ref or not re.fullmatch(r"[0-9a-f]{64}", str(row.get("secret") or ""))
                     or not isinstance(row.get("port"), int) or not 1 <= row["port"] <= 65535
                     or time.time() - float(row.get("updated", 0)) > 15):
@@ -118,14 +135,38 @@ class LocalTransport:
         except (OSError, ValueError, TypeError) as exc:
             raise LinkError("Terminal endpoint is unavailable") from exc
 
+    @staticmethod
+    def _pid_alive(pid) -> bool:
+        try:
+            pid = int(pid)
+            if pid <= 0:
+                return False
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except (PermissionError, OSError, ValueError, TypeError):
+            return True
+
     def peers(self, all_accounts=False):
         result = []
+        now = time.time()
         for path in self.root.glob("*.json"):
             try:
                 row = self.record("local:" + path.stem)
                 if row["ref"] != self.ref and (all_accounts or row.get("user_id") == self.user_id):
                     result.append({k: v for k, v in row.items() if k not in {"secret", "port"}})
             except LinkError:
+                # Reap long-stale endpoint files left by crashed CLIs.
+                try:
+                    if not path.is_symlink():
+                        st = path.stat()
+                        if st.st_uid == os.getuid() and now - st.st_mtime > STALE_ENDPOINT_TTL:
+                            raw = json.loads(path.read_text())
+                            if isinstance(raw, dict) and not self._pid_alive(raw.get("pid")):
+                                path.unlink(missing_ok=True)
+                except (OSError, ValueError, TypeError):
+                    pass
                 continue
         return result
 
@@ -136,7 +177,7 @@ class LocalTransport:
             return valid_ref(self.remote_source())
         return self.ref
 
-    def call(self, target, op, payload):
+    def call(self, target, op, payload, *, timeout: float = 8.0):
         target = valid_ref(target)
         if op not in OPS:
             raise LinkError("Unknown terminal operation")
@@ -149,7 +190,7 @@ class LocalTransport:
             envelope = {"source": self.ref, "op": op, "payload": payload, "at": time.time()}
             raw = _json(envelope)
             signature = hmac.new(self.secret.encode(), raw, hashlib.sha256).hexdigest()
-            conn = http.client.HTTPConnection("127.0.0.1", row["port"], timeout=8)
+            conn = http.client.HTTPConnection("127.0.0.1", row["port"], timeout=timeout)
             try:
                 conn.request("POST", "/term", raw, {"Authorization": "Bearer " + row["secret"],
                              "Content-Type": "application/json", "X-Term-Signature": signature})
@@ -226,8 +267,11 @@ class LocalTransport:
         self.publish()
         self.thread.start()
 
-    def publish(self):
+    def publish(self, *, force: bool = True):
         if self.server is None:
+            return
+        now = time.monotonic()
+        if not force and self._last_publish and now - self._last_publish < PUBLISH_INTERVAL:
             return
         self.root.mkdir(parents=True, exist_ok=True)
         if self.root.is_symlink():
@@ -236,6 +280,7 @@ class LocalTransport:
         json_store.save_json_atomic(self.root / (self.ref[6:] + ".json"),
             {"ref": self.ref, "pid": os.getpid(), "user_id": self.user_id,
              "port": self.server.server_port, "secret": self.secret, "updated": time.time()}, mode=0o600)
+        self._last_publish = now
 
     def close(self):
         if self.server is not None and self.thread is not None and self.thread.ident is not None:
@@ -264,7 +309,17 @@ class Service:
         self.outgoing = {}
         self.stop = threading.Event()
         self.worker = None
-        self.poller = ThreadPoolExecutor(max_workers=32, thread_name_prefix="term-poll")
+        self._poller = None
+
+    def _get_poller(self):
+        with self.lock:
+            if self._poller is None:
+                self._poller = ThreadPoolExecutor(max_workers=16, thread_name_prefix="term-poll")
+            return self._poller
+
+    @property
+    def poller(self):
+        return self._get_poller()
 
     def start(self):
         self.transport.start()
@@ -274,7 +329,7 @@ class Service:
     def _watch(self):
         while not self.stop.wait(1):
             try:
-                self.transport.publish()
+                self.transport.publish(force=False)
                 self.tick()
             except Exception:
                 # A transport outage leaves the relation offline, never adopted
@@ -290,7 +345,10 @@ class Service:
             expired = [key for key, value in self.pending.items() if value["expires"] < time.time()]
             for key in expired:
                 self.pending.pop(key, None)
-        futures = [self.poller.submit(self._poll_child, alias, child) for alias, child in children]
+        if not children:
+            return
+        poller = self._get_poller()
+        futures = [poller.submit(self._poll_child, alias, child) for alias, child in children]
         for future in futures:
             future.result()
 
@@ -315,24 +373,27 @@ class Service:
                     child["offline"] = True
                     self.adapter.offline(child)
 
-    @account_store.admission(None)
     def adopt(self, target, alias, owner):
         target, alias = valid_ref(target), valid_name(alias)
-        with self.lock:
-            if self.parent:
-                raise LinkError("An adopted terminal cannot adopt another terminal")
-            if self.adapter.has_terminal(alias) or alias in self.children or any(p["alias"] == alias for p in self.pending.values()):
-                raise LinkError("Terminal name is already in use")
-            if len(self.pending) + len(self.children) >= 32:
-                raise LinkError("Terminal relation capacity is full")
-            if not self.adapter.manager_exists(owner):
-                raise LinkError("Manager is unavailable")
-            source = self.transport.source(target)
-            if source == target:
-                raise LinkError("A terminal cannot adopt itself")
-            invite = {"id": uuid.uuid4().hex, "token": secrets.token_hex(32), "target": target,
-                      "alias": alias, "owner": owner, "source": source, "expires": time.time() + INVITE_TTL}
-            self.pending[invite["id"]] = invite
+        # Check account admission only for the state mutation, never across network I/O.
+        with account_store._runtime_lock:
+            if account_store._transitioning:
+                return None
+            with self.lock:
+                if self.parent:
+                    raise LinkError("An adopted terminal cannot adopt another terminal")
+                if self.adapter.has_terminal(alias) or alias in self.children or any(p["alias"] == alias for p in self.pending.values()):
+                    raise LinkError("Terminal name is already in use")
+                if len(self.pending) + len(self.children) >= 32:
+                    raise LinkError("Terminal relation capacity is full")
+                if not self.adapter.manager_exists(owner):
+                    raise LinkError("Manager is unavailable")
+                source = self.transport.source(target)
+                if source == target:
+                    raise LinkError("A terminal cannot adopt itself")
+                invite = {"id": uuid.uuid4().hex, "token": secrets.token_hex(32), "target": target,
+                          "alias": alias, "owner": owner, "source": source, "expires": time.time() + INVITE_TTL}
+                self.pending[invite["id"]] = invite
         try:
             self.transport.call(target, "offer", {k: invite[k] for k in ("id", "token", "alias", "owner", "expires")})
         except Exception:
@@ -357,31 +418,39 @@ class Service:
             self.pending[invite["id"]] = invite
             return instance, dict(invite)
 
-    @account_store.admission(None)
     def accept(self, invite_id):
-        with self.lock:
-            invite = self.invitations.get(invite_id)
-            if not invite or invite["expires"] < time.time():
-                raise LinkError("Unknown or expired invitation")
-            if self.parent and self.parent["id"] != invite_id:
-                raise LinkError("This terminal already has a controller")
-            if self.children or self.pending or self.adapter.has_child_terminals():
-                raise LinkError("A terminal with execution children cannot be adopted (two levels only)")
-            if not self.adapter.idle() and not (self.parent and not self.parent.get("prepared")):
-                raise LinkError("Finish active work before accepting a controller")
-            # Reserve before I/O. Simultaneous inverse invitations cannot both
-            # accept, and a third level cannot appear during the handshake.
-            if self.parent is None:
-                self.parent = dict(invite, contact=time.time(), prepared=True)
-            inventory = self.adapter.inventory()
+        # Reserve under account_store._runtime_lock, then release it before the HTTP commit.
+        with account_store._runtime_lock:
+            if account_store._transitioning:
+                return None
+            with self.lock:
+                invite = self.invitations.get(invite_id)
+                if not invite or invite["expires"] < time.time():
+                    raise LinkError("Unknown or expired invitation")
+                if self.parent and self.parent["id"] != invite_id:
+                    raise LinkError("This terminal already has a controller")
+                if self.children or self.pending or self.adapter.has_child_terminals():
+                    raise LinkError("A terminal with execution children cannot be adopted (two levels only)")
+                if not self.adapter.idle() and not (self.parent and not self.parent.get("prepared")):
+                    raise LinkError("Finish active work before accepting a controller")
+                # Reserve before I/O. Simultaneous inverse invitations cannot both
+                # accept, and a third level cannot appear during the handshake.
+                if self.parent is None:
+                    self.parent = dict(invite, contact=time.time(), prepared=True)
+                inventory = self.adapter.inventory()
         result = self.transport.call(invite["parent"], "commit", {
             "id": invite_id, "token": invite["token"], "inventory": inventory})
-        with self.lock:
-            if self.parent is None or self.parent["id"] != invite_id:
-                raise LinkError("Invitation was released during acceptance")
-            if self.parent.get("prepared"):
-                self.adapter.enter_child(invite)
-            self.parent.update(prepared=False, contact=time.time(), offline=False)
+        with account_store._runtime_lock:
+            with self.lock:
+                if self.parent is None or self.parent["id"] != invite_id:
+                    raise LinkError("Invitation was released during acceptance")
+                if account_store._transitioning:
+                    if self.parent.get("prepared"):
+                        self.parent = None
+                    return None
+                if self.parent.get("prepared"):
+                    self.adapter.enter_child(invite)
+                self.parent.update(prepared=False, contact=time.time(), offline=False)
         return result
 
     @account_store.admission({"ok": False, "error": "Account switch is in progress"})
@@ -569,7 +638,7 @@ class Service:
         self.children.pop(child["alias"], None)
         self.adapter.remove_child(child)
 
-    def release(self, alias=None):
+    def release(self, alias=None, *, timeout: float = 8.0):
         with self.lock:
             if alias is None:
                 if not self.parent:
@@ -588,18 +657,41 @@ class Service:
                     self._drop_child(row)
                 target = row["target"]
         try:
-            self.transport.call(target, "release", {"id": row["id"], "token": row["token"]})
+            try:
+                self.transport.call(target, "release", {"id": row["id"], "token": row["token"]}, timeout=timeout)
+            except TypeError:
+                # Test transports (e.g. DirectTransport) may not accept timeout.
+                self.transport.call(target, "release", {"id": row["id"], "token": row["token"]})
         except LinkError:
             self.adapter.notice("Relation released locally; the other endpoint is offline. Its execution lease will expire")
 
     def close(self):
         self.stop.set()
-        for alias in list(self.children):
-            self.release(alias)
+        aliases = list(self.children)
+        if len(aliases) > 1:
+            # Release peers in parallel with a short shutdown timeout so hung peers
+            # never stall CLI exit for O(N * 8s).
+            poller = self._get_poller()
+            futs = [poller.submit(self.release, alias, timeout=1.5) for alias in aliases]
+            for fut in futs:
+                try:
+                    fut.result(timeout=2.5)
+                except Exception:
+                    pass
+        else:
+            for alias in aliases:
+                try:
+                    self.release(alias, timeout=1.5)
+                except LinkError:
+                    pass
         if self.parent:
-            self.release()
+            try:
+                self.release(timeout=1.5)
+            except LinkError:
+                pass
         self.transport.close()
         if self.worker is not None and self.worker is not threading.current_thread():
-            self.worker.join(30)
-        self.poller.shutdown(wait=True, cancel_futures=True)
+            self.worker.join(5)
+        if self._poller is not None:
+            self._poller.shutdown(wait=True, cancel_futures=True)
         self.adapter.close()

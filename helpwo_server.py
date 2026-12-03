@@ -121,15 +121,23 @@ def _ws_read_exact(sock, count: int) -> bytes:
     return bytes(chunks)
 
 
-def _ws_read_frame(sock) -> tuple[int, bytes] | None:
-    """Read one client frame. Returns (opcode, payload) or None when closed.
+def _ws_unmask(payload: bytes, mask: bytes) -> bytes:
+    """Fast RFC 6455 XOR unmasking without per-byte Python loop overhead."""
+    n = len(payload)
+    if not n:
+        return b""
+    repeated = (mask * ((n // 4) + 1))[:n]
+    return (
+        int.from_bytes(payload, "big") ^ int.from_bytes(repeated, "big")
+    ).to_bytes(n, "big")
 
-    Client frames are always masked; an unmasked one is a protocol violation
-    and closes the connection rather than being interpreted.
-    """
+
+def _ws_read_raw_frame(sock) -> tuple[bool, int, bytes] | None:
+    """Read one raw WebSocket frame. Returns (fin, opcode, unmasked_payload) or None."""
     head = _ws_read_exact(sock, 2)
     if len(head) < 2:
         return None
+    fin = bool(head[0] & 0x80)
     opcode = head[0] & 0x0F
     masked = bool(head[1] & 0x80)
     length = head[1] & 0x7F
@@ -149,12 +157,49 @@ def _ws_read_frame(sock) -> tuple[int, bytes] | None:
     if len(mask) < 4:
         return None
     payload = _ws_read_exact(sock, length) if length else b""
-    if length and not payload:
+    if length and len(payload) < length:
         return None
-    unmasked = bytearray(payload)
-    for i in range(len(unmasked)):
-        unmasked[i] ^= mask[i & 3]
-    return opcode, bytes(unmasked)
+    return fin, opcode, _ws_unmask(payload, mask)
+
+
+def _ws_read_frame(sock, send_fn=None) -> tuple[int, bytes] | None:
+    """Read one logical client message, reassembling RFC 6455 fragmented frames.
+
+    Client frames are always masked; an unmasked one or an oversized
+    reassembled message is a protocol violation and closes the connection.
+    """
+    first = _ws_read_raw_frame(sock)
+    if first is None:
+        return None
+    fin, opcode, payload = first
+    if fin:
+        return opcode, payload
+    # Control frames (0x8..0xF) must never be fragmented per RFC 6455 §5.5.
+    if opcode >= 0x8 or opcode == 0x0:
+        return None
+    chunks = bytearray(payload)
+    writer = send_fn or sock.sendall
+    while True:
+        nxt = _ws_read_raw_frame(sock)
+        if nxt is None:
+            return None
+        n_fin, n_op, n_payload = nxt
+        if n_op == 0x8:  # close interleaved mid-message
+            return n_op, n_payload
+        if n_op in (0x9, 0xA):  # ping/pong interleaved mid-message
+            if n_op == 0x9:
+                try:
+                    writer(_ws_frame(n_payload, opcode=0xA))
+                except OSError:
+                    return None
+            continue
+        if n_op != 0x0:
+            return None
+        if len(chunks) + len(n_payload) > _WS_MAX_FRAME:
+            return None
+        chunks += n_payload
+        if n_fin:
+            return opcode, bytes(chunks)
 
 
 class _EventBuffer:

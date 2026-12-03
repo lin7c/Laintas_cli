@@ -361,14 +361,31 @@ class StationService:
         if name == "term0":
             return StationResult(False, "The primary terminal belongs to the CLI; use /exit.")
         import terminal_link
+        from terminal_link_runtime import LinkedTerminal
         service = terminal_link._service
         if service is not None and name in service.children:
             child = service.children[name]
             terminal = r.get_terminal(name)
             if child["owner"] != owner_id or terminal is None or terminal.created_at != expected_created_at:
                 return StationResult(False, "Terminal owner or identity changed; inspect it again.")
+            is_adopted_external = (
+                isinstance(terminal.session, LinkedTerminal)
+                and terminal.session.underlying is None
+            )
+            if not is_adopted_external:
+                with r._registry_lock:
+                    manager = r.get_agent(owner_id)
+                    if manager is None:
+                        return StationResult(False, "Terminal or manager has ended.")
+                    if expected_impact is not None and self.terminal_impact(name) != expected_impact:
+                        return StationResult(False, "Affected resources changed; inspect them before closing.")
+                    if terminal.parent_terminal != (r.agent_scope_terminal(manager) or "term0"):
+                        return StationResult(False, "Terminal is outside this manager's direct scope.")
             service.release(name)
-            return StationResult(True, f"Released {name}; its independent CLI remains running.")
+            if is_adopted_external:
+                return StationResult(True, f"Released {name}; its independent CLI remains running.")
+            # Impact was verified before releasing proxy agents; now unregister the local PTY.
+            expected_impact = None
         with r._registry_lock:
             terminal = r.get_terminal(name)
             manager = r.get_agent(owner_id)

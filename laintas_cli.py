@@ -1767,6 +1767,7 @@ from agent_loop import (
     rename_terminal,
     register_agent, unregister_agent,
     get_agent, get_all_agents, get_current_agent,
+    is_nested_proxy_agent, host_team_agents,
     begin_primary_run, finish_primary_run, queue_primary_message,
     agent_deployment_terminal, agent_scope_terminal,
     set_terminal_model_selection,
@@ -2626,6 +2627,8 @@ class SubTerminalSession:
         # output_from stay correct regardless of pane scrolling.
         self._last_pane_snapshot: str = ""
         self._accumulated_output: str = ""
+        self._output_total: int = 0
+        self._output_dropped: int = 0
         # Commands routed through one shell must be atomic. Without this,
         # marker-poll executions from multiple agents can interleave.
         self.command_lock = threading.RLock()
@@ -2740,6 +2743,11 @@ class SubTerminalSession:
         if delta:
             self._output_buf.append(delta)
             self._accumulated_output += delta
+            self._output_total += len(delta)
+            if len(self._accumulated_output) > _MAX_RETAINED_OUTPUT:
+                excess = len(self._accumulated_output) - _MAX_RETAINED_OUTPUT
+                self._accumulated_output = self._accumulated_output[excess:]
+                self._output_dropped += excess
         return self._clean_tmux_markers(delta)
 
     def read_output(self, timeout: float = 0.3) -> str:
@@ -2885,30 +2893,30 @@ class SubTerminalSession:
     def output_total(self) -> int:
         """Cheap total output length. Delegates to underlying PTY when present.
 
-        For the tmux path, the accumulated buffer grows monotonically so its
-        length is a stable cursor reference (unlike the old rolling-snapshot
-        length which shrank when content scrolled out of the pane).
+        For the tmux path, the monotonic counter grows even when older text is
+        trimmed from `_accumulated_output`, keeping cursors eviction-safe.
         """
         if not self._use_tmux and self._pty is not None:
             return self._pty.output_total
-        return len(self._accumulated_output)
+        return self._output_total
 
     def output_from(self, offset: int) -> str:
         """Return accumulated output starting at character `offset`.
 
         Delegates to the underlying ``InteractiveSession`` for the non-tmux
-        path (cheap O(delta) walk).  For tmux, the accumulated buffer is
-        scroll-safe and monotonic so the offset never goes stale.
+        path (cheap O(delta) walk). For tmux, converts the monotonic offset
+        using `_output_dropped` and strips internal exit markers.
         """
         if not self._use_tmux and self._pty is not None:
             return self._pty.output_from(offset)
         self._tmux_sync_snapshot()
         raw = self._accumulated_output
-        if offset <= 0:
-            return raw
-        if offset >= len(raw):
+        if offset <= self._output_dropped:
+            return self._clean_tmux_markers(raw)
+        if offset >= self._output_total:
             return ""
-        return raw[offset:]
+        rel = offset - self._output_dropped
+        return self._clean_tmux_markers(raw[rel:])
 
     @property
     def master_fd(self) -> int:
@@ -3142,6 +3150,8 @@ class InteractiveSession:
         self.cwd = os.path.abspath(cwd) if cwd else None
 
         self.pid: int = -1
+        self._proc: Optional[subprocess.Popen] = None
+        self._start_ticks: Optional[int] = None
         self.master_fd: int = -1
         self._output_chunks: list[str] = []
         self._captures: list = []
@@ -3161,67 +3171,68 @@ class InteractiveSession:
     # ── start ─────────────────────────────────────────────────~~~~~~~~~
 
     def start(self) -> None:
-        """Fork + exec the command in a PTY. Idempotent."""
+        """Spawn the command in a PTY without unsafe multi-threaded os.fork(). Idempotent."""
         if self._started:
             return
         self._started = True
 
         # NOTE: this class deliberately does not touch the *outer* terminal's
-        # termios state. The child runs on its own pty (opened below); the only
-        # attrs it needs are the slave's, set in the child after the fork.
-        # Snapshotting sys.stdin here and restoring it in close()/__del__ used
-        # to corrupt whoever owned the real terminal — the restore could land
-        # from the garbage collector, on any thread, with a snapshot taken
-        # minutes earlier, silently undoing prompt_toolkit's raw mode.
+        # termios state. The child runs on its own pty (opened below); we apply
+        # slave attrs and winsize BEFORE spawning so the child performs zero
+        # Python allocations or environment work after fork.
         master_fd, slave_fd = pty.openpty()
-
-        # Get slave terminal attrs and disable ECHO so programmatic
-        # input written through the master fd is not echoed back into
-        # the output stream.  Interactive input is handled by the UI
-        # line editor and does not rely on PTY echo.
         try:
-            slave_attr = termios.tcgetattr(slave_fd)
-            slave_attr[3] &= ~termios.ECHO  # lflag
-        except termios.error:
-            slave_attr = None
-
-        pid = os.fork()
-        if pid == 0:
-            # ── Child ──
-            os.close(master_fd)
-            os.setsid()
+            # Disable ECHO on the slave so programmatic input written through
+            # master_fd is not echoed back into the output stream.
             try:
-                fcntl.ioctl(slave_fd, termios.TIOCSCTTY, 0)
-            except OSError:
-                pass
-            os.dup2(slave_fd, 0)
-            os.dup2(slave_fd, 1)
-            os.dup2(slave_fd, 2)
-            if slave_fd > 2:
-                os.close(slave_fd)
-            try:
-                if slave_attr:
-                    termios.tcsetattr(0, termios.TCSANOW, slave_attr)
+                slave_attr = termios.tcgetattr(slave_fd)
+                slave_attr[3] &= ~termios.ECHO  # lflag
+                termios.tcsetattr(slave_fd, termios.TCSANOW, slave_attr)
             except termios.error:
                 pass
             try:
                 s = termios.tcgetwinsize(sys.stdout.fileno())
-                termios.tcsetwinsize(0, s)
-            except (termios.error, OSError):
+                termios.tcsetwinsize(slave_fd, s)
+            except (termios.error, OSError, ValueError):
                 pass
-            if self.cwd:
-                try:
-                    os.chdir(self.cwd)
-                except OSError:
-                    os._exit(126)
-            if self.persistent:
-                os.execve(DEFAULT_SHELL, [DEFAULT_SHELL], _child_env())
-            else:
-                os.execve(DEFAULT_SHELL, [DEFAULT_SHELL, "-c", self.command], _child_env())
-            os._exit(127)
 
-        # ── Parent ──
+            argv = ([DEFAULT_SHELL] if self.persistent
+                    else [DEFAULT_SHELL, "-c", self.command])
+            env = _child_env()
+
+            def _set_ctty():
+                try:
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                except OSError:
+                    pass
+
+            proc = subprocess.Popen(
+                argv,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                cwd=self.cwd or None,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+                preexec_fn=_set_ctty,
+            )
+        except BaseException:
+            try:
+                os.close(slave_fd)
+            except OSError:
+                pass
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+            self._started = False
+            raise
+
         os.close(slave_fd)
+        pid = proc.pid
+        self._proc = proc
+        self._start_ticks = child_registry.start_ticks(pid)
         child_registry.register(pid, "pty-shell")
         fl = fcntl.fcntl(master_fd, fcntl.F_GETFL)
         fcntl.fcntl(master_fd, fcntl.F_SETFL, fl | os.O_NONBLOCK)
@@ -3334,17 +3345,30 @@ class InteractiveSession:
 
     # ── lifecycle ─────────────────────────────────────────────────~~~~~
 
+    def _poll_proc_returncode(self) -> Optional[int]:
+        """Non-blocking reap via Popen when available, else waitpid(WNOHANG)."""
+        if self._proc is not None:
+            rc = self._proc.poll()
+            if rc is None:
+                return None
+            return (128 + (-rc)) if rc < 0 else rc
+        wpid, status = os.waitpid(self.pid, os.WNOHANG)
+        if wpid == self.pid:
+            if os.WIFEXITED(status):
+                return os.WEXITSTATUS(status)
+            if os.WIFSIGNALED(status):
+                return 128 + os.WTERMSIG(status)
+            return 0
+        return None
+
     def _check_child(self) -> None:
         """Non-blocking check if child exited. Updates _returncode."""
         if self._returncode != -1 or self.pid < 0:
             return
         try:
-            wpid, status = os.waitpid(self.pid, os.WNOHANG)
-            if wpid == self.pid:
-                if os.WIFEXITED(status):
-                    self._returncode = os.WEXITSTATUS(status)
-                elif os.WIFSIGNALED(status):
-                    self._returncode = 128 + os.WTERMSIG(status)
+            rc = self._poll_proc_returncode()
+            if rc is not None:
+                self._returncode = rc
                 self._drain_remaining()
                 self._eof_reached = True
         except ChildProcessError:
@@ -3361,21 +3385,18 @@ class InteractiveSession:
         wait=True with a bounded retry after SIGKILL, where the child is
         expected to exit promptly.
         """
-        if self._returncode != -1 or self.pid < 0 or self.master_fd < 0:
+        if self._returncode != -1 or self.pid < 0:
             return
         deadline = time.monotonic() + 5.0 if wait else 0.0
         while True:
             try:
-                wpid, status = os.waitpid(self.pid, os.WNOHANG)
-                if wpid == 0:  # still running
+                rc = self._poll_proc_returncode()
+                if rc is None:  # still running
                     if not wait or time.monotonic() >= deadline:
                         return
                     time.sleep(0.05)
                     continue
-                if os.WIFEXITED(status):
-                    self._returncode = os.WEXITSTATUS(status)
-                elif os.WIFSIGNALED(status):
-                    self._returncode = 128 + os.WTERMSIG(status)
+                self._returncode = rc
                 return
             except (OSError, ChildProcessError):
                 self._returncode = 0
@@ -3487,6 +3508,20 @@ class InteractiveSession:
 
     # ── one-shot execution ─────────────────────────────────────────~~~~
 
+    def _signal_group(self, sig: int) -> None:
+        """Signal the entire owned PTY process group, falling back to pid."""
+        if self.pid <= 0:
+            return
+        try:
+            os.killpg(self.pid, sig)
+            return
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        try:
+            os.kill(self.pid, sig)
+        except OSError:
+            pass
+
     def run_to_completion(self, timeout: int = None) -> dict:
         """Block until the process exits. Returns {stdout, stderr, returncode, success}.
 
@@ -3500,12 +3535,9 @@ class InteractiveSession:
         while not self._eof_reached:
             elapsed = time.time() - self._start_time
             if elapsed > (timeout if timeout is not None else self.timeout):
-                try:
-                    os.kill(self.pid, signal.SIGTERM)
-                    time.sleep(0.3)
-                    os.kill(self.pid, signal.SIGKILL)
-                except OSError:
-                    pass
+                self._signal_group(signal.SIGTERM)
+                time.sleep(0.3)
+                self._signal_group(signal.SIGKILL)
                 self._returncode = -1
                 break
 
@@ -3536,9 +3568,11 @@ class InteractiveSession:
             else:
                 self._check_child()
 
-        # Ensure child is reaped
-        self._reap_child()
+        # Ensure child is reaped and unregistered
+        self._reap_child(wait=True)
         self._drain_remaining()
+        if self.pid > 0:
+            child_registry.unregister(self.pid)
 
         # Clean up fd (the outer terminal is not ours to restore — see start())
         if self.master_fd >= 0:
@@ -3556,7 +3590,7 @@ class InteractiveSession:
     # ── cleanup ─────────────────────────────────────────────────~~~~~~~
 
     def close(self) -> None:
-        """Kill the process, reap it, close the pty master.
+        """Kill the entire process group, reap the leader, close the pty master.
 
         Safe to call from ``__del__`` (i.e. from the GC, on any thread)
         precisely because it never touches the outer terminal — see start().
@@ -3565,12 +3599,25 @@ class InteractiveSession:
             return
 
         if self.is_alive():
+            self._signal_group(signal.SIGTERM)
+            deadline = time.monotonic() + 0.3
+            while time.monotonic() < deadline and self.is_alive():
+                time.sleep(0.02)
+            # Always SIGKILL remaining group members (e.g. background children
+            # that trapped SIGHUP/SIGTERM after the shell leader exited).
+            if self.is_alive():
+                self._signal_group(signal.SIGKILL)
+            elif self.pid > 0 and self._start_ticks is not None:
+                try:
+                    child_registry._end_group(self.pid, self._start_ticks, 0.1)
+                except Exception:
+                    pass
+        elif self.pid > 0 and self._start_ticks is not None:
+            # Leader already exited, but descendant processes in our pgid may
+            # still be alive (verified by start_ticks so a recycled pid is safe).
             try:
-                os.kill(self.pid, signal.SIGTERM)
-                time.sleep(0.3)
-                if self.is_alive():
-                    os.kill(self.pid, signal.SIGKILL)
-            except OSError:
+                child_registry._end_group(self.pid, self._start_ticks, 0.2)
+            except Exception:
                 pass
 
         self._closed = True
@@ -3578,8 +3625,16 @@ class InteractiveSession:
         if self.master_fd >= 0:
             self._reap_child(wait=True)
             self._drain_remaining()
-            os.close(self.master_fd)
+            try:
+                os.close(self.master_fd)
+            except OSError:
+                pass
             self.master_fd = -1
+        elif self.pid > 0:
+            self._reap_child(wait=True)
+
+        if self.pid > 0:
+            child_registry.unregister(self.pid)
 
     def __del__(self):
         self.close()
@@ -4092,13 +4147,13 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             "that Agent. The view does not send work — assign work from the CLI "
             "prompt with @name, or use /station."
         )),
-    CommandSpec("/term", "Create, enter and link terminals", "Agents & Terminals", "/term [name|peers|adopt <id> --name <name>|accept <invite>|release [name]|rename <old> <new>]", aliases=("/t",), subcommands=("peers", "adopt", "accept", "release", "rename")),
+    CommandSpec("/term", "Create, enter and link terminals", "Agents & Terminals", "/term [name [--cli|--shell]|peers|adopt <id> --name <name>|accept <invite>|release [name]|rename <old> <new>]", aliases=("/t",), subcommands=("peers", "adopt", "accept", "release", "rename")),
     CommandSpec(
         "/app", "Run a registered application in its own sub-terminal with its own agent",
         "Agents & Terminals",
-        "/app [list|available [all|official|community]|search <keyword>|install <src>|remove <name>|start <name>|stop <name>|trust <name>|revoke <name>]",
+        "/app [list|available [all|official|community]|search <keyword>|install <src>|remove <name>|start <name>|stop <name>|trust <name>|revoke <name>|log <name>]",
         subcommands=("list", "available", "search", "install", "remove",
-                     "start", "stop", "trust", "revoke"),
+                     "start", "stop", "trust", "revoke", "log"),
         completion_descriptions=(
             ("list", "List registered applications and their state"),
             ("available", "Browse the application marketplace"),
@@ -4109,6 +4164,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             ("stop", "Stop an application and close its sub-terminal"),
             ("trust", "Trust an application (required before first start)"),
             ("revoke", "Revoke an application's trust"),
+            ("log", "Show recent output from a running application"),
         ),
         help_text=(
             "Applications are described by manifests in ~/.laintas/apps/*.json or "
@@ -6009,6 +6065,8 @@ def _rprompt_agent_choices() -> list[str]:
     ordered += [a for a in agents if getattr(a, "role", "") != "primary"]
     ids = []
     for agent in ordered:
+        if is_nested_proxy_agent(agent):
+            continue
         agent_id = str(getattr(agent, "id", "") or "")
         if agent_id and agent_id not in ids:
             ids.append(agent_id)
@@ -7586,6 +7644,9 @@ def _pt_prompt_once(cwd: str) -> str:
     message = []
     if prompt_notice:
         message += [("class:prompt-notice", "  " + prompt_notice), ("", "\n")]
+    app_line = _running_app_status_line()
+    if app_line:
+        message += [("class:prompt-notice", "  " + app_line), ("", "\n")]
     message += [
         ("class:stbar-sep", "  "),
         ("class:prompt-path", disp),
@@ -11765,6 +11826,7 @@ class TerminalSession:
         self.rows = rows
         self.fd = None
         self.pid = None
+        self._proc = None
         self._ws = None
         self._closed = threading.Event()
         self._on_closed = on_closed
@@ -11814,17 +11876,40 @@ class TerminalSession:
                 ssl_context = None  # fall back to the library default
 
         shell = os.environ.get("SHELL") or "/bin/bash"
-        self.pid, self.fd = pty.fork()
-        if self.pid == 0:
-            if self._closed.is_set():
-                os._exit(0)
-            # Child: become the shell with a sane terminal identity.
-            os.environ["TERM"] = "xterm-256color"
+        argv = ([shell, "-l"] if os.path.basename(shell) in ("bash", "zsh", "sh")
+                else [shell])
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        master_fd, slave_fd = pty.openpty()
+        try:
             try:
-                os.execvp(shell, [shell, "-l"] if os.path.basename(shell) in ("bash", "zsh", "sh") else [shell])
-            except Exception:
-                os._exit(127)
+                fcntl.ioctl(slave_fd, termios.TIOCSWINSZ,
+                            struct.pack("HHHH", self.rows, self.cols, 0, 0))
+            except OSError:
+                pass
+            def _set_ctty():
+                try:
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                except OSError:
+                    pass
+            proc = subprocess.Popen(
+                argv, stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                env=env, start_new_session=True, close_fds=True,
+                preexec_fn=_set_ctty,
+            )
+        except Exception as e:
+            for _fd in (slave_fd, master_fd):
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
+            console.print(f"[red]Failed to start remote terminal shell: {e}[/red]")
+            self._cleanup()
             return
+        os.close(slave_fd)
+        self._proc = proc
+        self.pid = proc.pid
+        self.fd = master_fd
 
         # Parent: size the PTY, then connect the relay.
         child_registry.register(self.pid, "helpwo-terminal")
@@ -11889,7 +11974,11 @@ class TerminalSession:
             t = msg.get("t")
             if t == "i":
                 try:
-                    os.write(self.fd, base64.b64decode(msg.get("d", "")))
+                    raw = base64.b64decode(msg.get("d", ""), validate=True)
+                except (ValueError, TypeError):
+                    continue
+                try:
+                    os.write(self.fd, raw)
                 except OSError:
                     break
             elif t == "resize":
@@ -11924,17 +12013,38 @@ class TerminalSession:
         if self._closed.is_set():
             return
         self._closed.set()
-        if self.fd is not None:
+        fd, self.fd = self.fd, None
+        if fd is not None and fd >= 0:
             try:
-                os.close(self.fd)
+                os.close(fd)
             except OSError:
                 pass
         if self.pid:
             try:
-                os.kill(self.pid, signal.SIGHUP)
-                os.waitpid(self.pid, os.WNOHANG)
+                os.killpg(self.pid, signal.SIGHUP)
             except OSError:
-                pass
+                try:
+                    os.kill(self.pid, signal.SIGHUP)
+                except OSError:
+                    pass
+            if self._proc is not None:
+                try:
+                    self._proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    try:
+                        os.killpg(self.pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+                    try:
+                        self._proc.wait(timeout=1.0)
+                    except (subprocess.TimeoutExpired, OSError):
+                        pass
+            else:
+                try:
+                    os.waitpid(self.pid, os.WNOHANG)
+                except OSError:
+                    pass
+            child_registry.unregister(self.pid)
         if self._ws is not None:
             try:
                 self._ws.close()
@@ -12131,7 +12241,7 @@ class AgentRegistry:
             if not isinstance(msg, dict):
                 continue
             kind = msg.get("kind")
-            control = kind in self.REMOTE_CONTROL_KINDS or kind == "term-rpc"
+            control = kind in self.REMOTE_CONTROL_KINDS
             executor = self._remote_control_executor if control else self._remote_executor
             if executor is None or not self._reserve_remote_capacity(control):
                 req_id = msg.get("reqId") or msg.get("id")
@@ -12217,19 +12327,27 @@ class AgentRegistry:
         """Run a remote chat message WITHOUT occupying the local REPL.
 
         Plain messages run their own agent loop in this worker thread (the
-        local prompt stays usable; Helpwow streams the events). The shared
-        chat history keeps continuity with the local conversation. Slash
-        commands are the exception — they must execute in the main loop, so
-        they still go through REPL injection.
+        local prompt stays usable; Helpwow streams the events). The target
+        agent's chat history keeps continuity with that agent's conversation.
+        Slash commands are the exception — they must execute in the main loop,
+        so they still go through REPL injection.
         """
         content = payload.get("message", "")
         if not isinstance(content, str):
             self._push_final(req_id, "fail", "'message' must be a string")
             return
 
+        target_id = str(payload.get("agent_id") or "primary")
+        target = get_agent(target_id)
+        if target is None:
+            self._push_final(req_id, "fail", f"unknown agent '{target_id}'")
+            return
+        is_primary = (getattr(target, "role", "") == "primary"
+                      or target.id == "primary")
+
+        source = "the application" if self.app_mode is not None else "a connected client"
         console.print(Panel(
-            f"[bold cyan]Remote message from "
-            f"{'the application' if self.app_mode is not None else 'Helpwow'}:"
+            f"[bold cyan]Incoming message from {source} for {escape(target.id)}:"
             f"[/bold cyan]\n{escape(content)}",
             title="Incoming",
             border_style="cyan",
@@ -12249,20 +12367,26 @@ class AgentRegistry:
             self._push_final(req_id, "success", summary[:2000])
             return
 
-        shared_primary = get_agent("primary")
-        if (shared_primary is not None
-                and shared_primary.status in {
+        if (is_primary
+                and target.status in {
                     "queued", "running", "thinking", "waiting"}):
-            queued, detail = queue_primary_message(
-                shared_primary.id, content)
+            queued, detail = queue_primary_message(target.id, content)
             if queued:
                 agent_ui_events.hub.emit(
-                    "user_message", agent_id=shared_primary.id,
-                    terminal_name=agent_scope_terminal(shared_primary),
+                    "user_message", agent_id=target.id,
+                    terminal_name=agent_scope_terminal(target),
                     summary=content, detail=content, status="queued")
                 self._push_final(req_id, "success", detail)
             else:
                 self._push_final(req_id, "fail", detail)
+            return
+        if (not is_primary
+                and (target.active_assignment is not None
+                     or target.status in {
+                         "queued", "running", "thinking", "waiting"})):
+            self._push_final(
+                req_id, "fail",
+                f"{target.id} is working. Try again after it finishes.")
             return
 
         if not self._chat_run_lock.acquire(timeout=300):
@@ -12271,46 +12395,57 @@ class AgentRegistry:
         remote_error = ""
         try:
             admitted = False
-            if shared_primary is not None:
-                admitted, detail = begin_primary_run(shared_primary.id)
+            if is_primary:
+                admitted, detail = begin_primary_run(target.id)
                 if not admitted:
                     queued, queue_detail = queue_primary_message(
-                        shared_primary.id, content)
+                        target.id, content)
                     self._push_final(
                         req_id, "success" if queued else "fail",
                         queue_detail if queued else detail)
                     return
-            abort_ev = (shared_primary.abort_event
-                        if shared_primary is not None else threading.Event())
+            else:
+                with target.assignment_lock:
+                    if (target.active_assignment is not None
+                            or target.status in {
+                                "queued", "running", "thinking", "waiting"}):
+                        self._push_final(
+                            req_id, "fail",
+                            f"{target.id} is working. Try again after it finishes.")
+                        return
+                    target.status = "thinking"
+                    target.error = ""
+                    target.abort_event.clear()
+                    admitted = True
+
+            abort_ev = target.abort_event or threading.Event()
             with self._active_req_lock:
                 self._active_requests[req_id] = abort_ev
 
             deps = self._build_loop_deps(req_id)
             session = self._session or {}
-            chat_history = (shared_primary.chat_history
-                            if shared_primary is not None
-                            else chat_history_cb() if callable(chat_history_cb) else [])
+            chat_history = target.chat_history
             if not isinstance(chat_history, list):
                 chat_history = []
-            state = shared_primary.state if shared_primary is not None else {}
-            if shared_primary is not None:
-                chat_history.append({
-                    "role": "user", "content": content,
-                    "input_kind": "prompt"})
-                agent_ui_events.hub.emit(
-                    "user_message", agent_id=shared_primary.id,
-                    terminal_name=agent_scope_terminal(shared_primary),
-                    summary=content, detail=content, status="accepted")
+                target.chat_history = chat_history
+            state = target.state if isinstance(target.state, dict) else {}
+            chat_history.append({
+                "role": "user", "content": content,
+                "input_kind": "prompt"})
+            agent_ui_events.hub.emit(
+                "user_message", agent_id=target.id,
+                terminal_name=agent_scope_terminal(target),
+                summary=content, detail=content, status="accepted")
 
             def _chat_events(events):
                 if abort_ev.is_set():
                     raise InterruptedError("chat aborted")
-                if shared_primary is not None:
-                    agent_ui_events.hub.ingest(
-                        shared_primary.id, events,
-                        agent_scope_terminal(shared_primary))
+                agent_ui_events.hub.ingest(
+                    target.id, events,
+                    agent_scope_terminal(target))
                 for ev in events:
                     ev["reqId"] = req_id
+                    ev["agent_id"] = target.id
                 self._push_events(events, req_id=req_id)
 
             try:
@@ -12320,10 +12455,9 @@ class AgentRegistry:
                     chat_history=chat_history,
                     events_cb=_chat_events,
                     depth=0,
-                    agent_id=(shared_primary.id if shared_primary else None),
+                    agent_id=target.id,
                     interrupt_event=abort_ev,
-                    message_queue=(shared_primary.message_queue
-                                   if shared_primary else None),
+                    message_queue=target.message_queue,
                     max_loops_override=int(get_runtime_config("max_loops")),
                 )
             except InterruptedError:
@@ -12339,7 +12473,7 @@ class AgentRegistry:
             status = "success" if (isinstance(result, dict) and result.get("success")) else "fail"
             self._push_final(req_id, status, (reply or "done")[:2000])
         finally:
-            if shared_primary is not None and 'admitted' in locals() and admitted:
+            if admitted:
                 _remote_result = locals().get("result")
                 _remote_reply = str(
                     (_remote_result or {}).get("msg")
@@ -12349,12 +12483,21 @@ class AgentRegistry:
                     isinstance(_remote_result, dict)
                     and _remote_result.get("success", True) is False
                     and not abort_ev.is_set())
-                finish_primary_run(
-                    shared_primary.id, reply=_remote_reply,
-                    error=(remote_error or (
-                        str(_remote_result.get("exit_reason") or "incomplete")
-                        if _remote_failed else "")),
-                    aborted=abort_ev.is_set())
+                _remote_error = (remote_error or (
+                    str(_remote_result.get("exit_reason") or "incomplete")
+                    if _remote_failed else ""))
+                if is_primary:
+                    finish_primary_run(
+                        target.id, reply=_remote_reply,
+                        error=_remote_error,
+                        aborted=abort_ev.is_set())
+                else:
+                    with target.assignment_lock:
+                        target.last_reply = _remote_reply or target.last_reply or ""
+                        target.error = str(_remote_error or "")
+                        target.status = (
+                            "aborted" if abort_ev.is_set()
+                            else "error" if _remote_error else "idle")
             with self._active_req_lock:
                 self._active_requests.pop(req_id, None)
             self._chat_run_lock.release()
@@ -13010,11 +13153,18 @@ class AgentRegistry:
         if existing is not None:
             self._push_final(req_id, "fail", f"terminal '{name}' already exists")
             return
+        try:
+            import terminal_link
+            terminal_link.check_terminal_creation()
+        except Exception as exc:
+            self._push_final(req_id, "fail", str(exc))
+            return
         lain_cmd = _build_connected_subterminal_cmd(name, self.agent_id, auto_connect=True)
-        sub = SubTerminalSession(lain_cmd)
+        sub = SubTerminalSession(lain_cmd, use_tmux=False)
         sub.start()
         time.sleep(0.1)
         if not sub.is_alive():
+            sub.close()
             self._push_final(req_id, "fail", f"could not start terminal '{name}'")
             return
         sub.read_output(timeout=0.1)
@@ -13076,22 +13226,9 @@ class AgentRegistry:
         if info is None:
             self._push_final(req_id, "fail", f"no sub-terminal named '{name}'")
             return
-        # PTY-backed nested CLIs can survive a polite close when their stdin
-        # EOF handling wedges — grab the child pid first and force-kill after.
-        child_pid = None
-        try:
-            child_pid = getattr(getattr(info.session, "_pty", None), "pid", None)
-        except Exception:
-            pass
+        # unregister_terminal closes the session's full process group and reaps
+        # synchronously — no delayed bare-PID SIGKILL needed (which risked PID reuse).
         unregister_terminal(name)
-        if child_pid and child_pid > 0:
-            def _reap(pid=child_pid):
-                time.sleep(1.0)
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
-            threading.Thread(target=_reap, daemon=True).start()
         console.print(Panel(
             f"[yellow]Helpwow closed sub-terminal [bold]{name}[/bold][/yellow]",
             title="Remote Terminal", border_style="yellow",
@@ -13717,6 +13854,27 @@ def _show_terminal_manager_once(primary_session=None):
             armed.update(key=name, at=now)
             return resource_ui.UIActionResult(
                 message=f"Press x again to close {name}", message_style="class:warning")
+        import terminal_link
+        from terminal_link_runtime import LinkedTerminal
+        service = terminal_link._service
+        term = get_terminal(name)
+        is_adopted_external = (
+            service is not None
+            and name in service.children
+            and term is not None
+            and isinstance(term.session, LinkedTerminal)
+            and term.session.underlying is None
+        )
+        if service is not None and name in service.children:
+            try:
+                service.release(name)
+            except Exception:
+                pass
+        if is_adopted_external:
+            armed.update(key="", at=0.0)
+            return resource_ui.UIActionResult(
+                message=f"Released {name}; its external CLI remains running",
+                message_style="class:success", refresh=True)
         unregister_terminal(name)
         armed.update(key="", at=0.0)
         return resource_ui.UIActionResult(
@@ -14162,7 +14320,10 @@ def _enter_session_raw(session, display_name: str = "", display_cmd: str = "") -
         with terminal_arbiter.hold("subterm", TermMode.RAW,
                                    timeout=2.0, raw_bytes=True) as term:
             while session.is_alive() and not detached:
-                data = term.read_bytes(timeout=0.1)
+                # Non-blocking inbox check first so PTY output is never delayed
+                # by up to 100ms waiting on stdin; select() below provides the
+                # 10ms idle pacing when neither stdin nor PTY is ready.
+                data = term.read_bytes(timeout=0)
                 if data is not None:
                     if not data:
                         break                     # EOF on stdin
@@ -14184,7 +14345,7 @@ def _enter_session_raw(session, display_name: str = "", display_cmd: str = "") -
                         break
 
                 try:
-                    r, _, _ = select.select([mfd], [], [], 0.02)
+                    r, _, _ = select.select([mfd], [], [], 0.01)
                 except (select.error, ValueError):
                     break
                 if mfd not in r:
@@ -22480,6 +22641,12 @@ def _cmd_why(parts: list) -> None:
 
 
 def _station_terminal_factory(name):
+    """Create a shell terminal for /station.
+
+    Station still opens a plain shell. A nested laintas-cli is created with
+    /term <name> (or /term <name> --cli). Use /term <name> --shell for the
+    same kind of terminal this factory produces.
+    """
     if name != "term0":
         import terminal_link
         terminal_link.check_terminal_creation()
@@ -22594,11 +22761,21 @@ def _cmd_terminate(parts: list) -> None:
     else:
         term = get_terminal(name)
         import terminal_link
+        from terminal_link_runtime import LinkedTerminal
         service = terminal_link._service
         if service is not None and name in service.children:
+            is_adopted_external = (
+                term is not None
+                and isinstance(term.session, LinkedTerminal)
+                and term.session.underlying is None
+            )
             service.release(name)
-            console.print(escape(f"Released {name}; its execution CLI remains running."))
-            return
+            if is_adopted_external:
+                console.print(escape(f"Released {name}; its execution CLI remains running."))
+                return
+            # Locally created sub-terminal: link is now cleanly released and
+            # unwrapped; fall through to terminate the child PTY in one step.
+            term = get_terminal(name)
         terminated_agents = list(term.stationed_agent_ids) if term else []
         if unregister_terminal(name):
             if terminated_agents:
@@ -22664,7 +22841,7 @@ def _cmd_send(raw_args: str) -> bool:
                 return False
             command_lock = getattr(term.session, "command_lock", None)
             with (command_lock if command_lock is not None else nullcontext()):
-                old_len = len(term.session.full_output)
+                old_end, _ = tools_mod._session_cursor_end(term.session)
                 term.session.send_keys(cmd + "\n")
                 console.print(f"[dim]Sent to [bold]{name}[/bold]: {cmd[:80]}[/dim]")
                 if wait_seconds >= 0.3:
@@ -22674,7 +22851,8 @@ def _cmd_send(raw_args: str) -> bool:
                 while time.time() < deadline:
                     remaining = deadline - time.time()
                     term.session.read_output(timeout=min(0.2, max(0.01, remaining)))
-                output = term.session.full_output[old_len:]
+                raw_delta, _, _, _ = tools_mod._session_read_from(term.session, old_end)
+                output = strip_ansi(raw_delta)
             if output.strip():
                 preview = output[-2000:]
                 suffix = "" if len(output) <= 2000 else f"\n[dim]… {len(output) - 2000} earlier new chars omitted[/dim]"
@@ -22947,6 +23125,8 @@ def _cmd_agent(parts: list, session: dict, interactive_session) -> bool:
         console.print("[accent]Switchable agents:[/accent]")
         any_other = False
         for a in agents:
+            if is_nested_proxy_agent(a):
+                continue
             if current is not None and a.id == current.id:
                 continue
             any_other = True
@@ -22974,11 +23154,18 @@ def _cmd_agent(parts: list, session: dict, interactive_session) -> bool:
         return False
     if agent is None:
         console.print(f"[red]No agent matches '{target}'.[/red]")
-        agents = get_all_agents()
+        agents = host_team_agents()
         if agents:
             console.print(
                 "[dim]Available: "
                 + ", ".join(a.id for a in agents) + "[/dim]")
+        return False
+    if is_nested_proxy_agent(agent):
+        term = getattr(agent, "remote_terminal", None) or agent.id.split("/", 1)[0]
+        console.print(
+            f"[yellow]{escape(agent.id)} lives inside the {escape(str(term))} "
+            "CLI terminal, not on this team. Enter that terminal with /t "
+            f"{escape(str(term))}, or assign work to it.[/yellow]")
         return False
     if current is not None and agent.id == current.id:
         label = (f"{agent.name} ({agent.id})"
@@ -23051,6 +23238,8 @@ def _cmd_agents_plain(parts: list) -> None:
             # Categorize by role
             buckets = {"primary": [], "pool": [], "deployed": [], "subagent": [], "other": []}
             for a in agents:
+                if is_nested_proxy_agent(a):
+                    continue
                 role = getattr(a, "role", "pool")
                 if role in buckets:
                     buckets[role].append(a)
@@ -23997,7 +24186,7 @@ _HOSTED_APP: dict = {}
 # Launches this process started, by application name: {"state_dir", "launch_id"}.
 _APP_LAUNCHES: dict = {}
 
-# Hosted applications (studio and other manifests) open the cockpit once
+# Hosted non-web applications open the cockpit once
 # the topology is up, so launch goes straight into the multi-agent UI.
 _OPEN_APP_COCKPIT = False
 _TERMINALS_SAVED = False
@@ -24012,6 +24201,103 @@ def _can_open_graphical_browser() -> bool:
 
 def _app_label(app: str) -> str:
     return app
+
+
+def _running_app_status_line() -> str:
+    """One quiet status line for running web apps, shown on the prompt."""
+    parts = []
+    seen = set()
+    try:
+        import app_host
+
+        def _url_for(app: str, launch=None) -> str:
+            launch = launch or _APP_LAUNCHES.get(app) or {}
+            if launch.get("state_dir"):
+                try:
+                    runtime = app_host.read_runtime(launch["state_dir"]) or {}
+                    url = str(runtime.get("app_url") or "").strip()
+                    if url:
+                        return url
+                except Exception:
+                    pass
+            try:
+                manifest = app_host.discover_manifests(os.getcwd())[0].get(app)
+                return str(getattr(manifest, "app_url", "") or "").strip()
+            except Exception:
+                return ""
+
+        def _add(app: str, url: str, ready: bool) -> None:
+            if not app or app in seen or not ready:
+                return
+            seen.add(app)
+            url = str(url or "").strip()
+            parts.append(f"{app}: running · {url}" if url else f"{app}: running")
+
+        for app, launch in list(_APP_LAUNCHES.items()):
+            url = _url_for(app, launch)
+            runtime = {}
+            if launch.get("state_dir"):
+                try:
+                    runtime = app_host.read_runtime(launch["state_dir"]) or {}
+                except Exception:
+                    runtime = {}
+            status = str(runtime.get("status") or "")
+            ready = status == "ready" or bool(url)
+            if not ready:
+                term = get_terminal(app)
+                ready = bool(term is not None and getattr(term, "session", None)
+                             and term.session.is_alive())
+            _add(app, url, ready)
+
+        for term in get_all_terminals():
+            if getattr(term, "kind", "") != "app":
+                continue
+            session = getattr(term, "session", None)
+            if session is None or (hasattr(session, "is_alive") and not session.is_alive()):
+                continue
+            app = getattr(term, "app_name", None) or term.name
+            _add(app, _url_for(app), True)
+    except Exception:
+        return ""
+    return "   ".join(parts)
+
+
+def _app_log_text(app: str, *, lines: int = 80) -> str:
+    """Last output of a running (or last) application terminal / log file."""
+    chunks = []
+    term = get_terminal(app)
+    if term is not None and getattr(term, "session", None) is not None:
+        raw = getattr(term.session, "full_output", "") or ""
+        if callable(raw):
+            try:
+                raw = raw()
+            except Exception:
+                raw = ""
+        text = _strip_ansi(str(raw or "")).strip()
+        if text:
+            tail = "\n".join(text.splitlines()[-lines:])
+            chunks.append("Sub-terminal output:\n" + tail)
+    launch = _APP_LAUNCHES.get(app) or {}
+    log_path = None
+    try:
+        import app_host
+        if launch.get("state_dir"):
+            runtime = app_host.read_runtime(launch["state_dir"]) or {}
+            log_path = runtime.get("log")
+    except Exception:
+        log_path = None
+    if log_path:
+        try:
+            from pathlib import Path as _P
+            data = _P(str(log_path)).read_text(encoding="utf-8", errors="replace")
+            tail = "\n".join(data.splitlines()[-lines:])
+            if tail.strip():
+                chunks.append("App log (%s):\n%s" % (log_path, tail))
+        except Exception as exc:
+            chunks.append("App log unreadable: %s" % exc)
+    if not chunks:
+        return "No log is available for '%s'. Start it with /app start %s." % (app, app)
+    return "\n\n".join(chunks)
 
 
 def _report_app_runtime(app: str, runtime: dict, *, open_url: bool) -> None:
@@ -24098,24 +24384,62 @@ def _create_restored_terminal_session(record: dict, agent_registry=None):
         parent = None
         if agent_registry is not None:
             parent = getattr(agent_registry, "agent_id", None)
+        name = record.get("name")
+        link_env = None
+        invitation = None
+        service = None
+        try:
+            import terminal_link
+            service = terminal_link._service
+            if service is not None and not service.parent and name:
+                owner = get_current_agent() or get_agent("primary")
+                instance, invitation = service.prepare_created(
+                    name, owner.id if owner else "")
+                link_env = {
+                    "LAINTAS_INSTANCE_ID": instance,
+                    "LAINTAS_TERM_INVITE": json.dumps(invitation),
+                }
+        except Exception:
+            service = None
+            invitation = None
+            link_env = None
         cmd = _build_connected_subterminal_cmd(
-            record.get("name"),
+            name,
             parent,
             parent_terminal=record.get("parent_terminal") or "term0",
             cwd=last_cwd,
+            env=link_env,
         )
         sub = SubTerminalSession(cmd, use_tmux=False)
-        sub.start()
-        time.sleep(0.1)
-        if not sub.is_alive():
-            sub.close()
-            raise RuntimeError(f"could not restore nested CLI '{record.get('name')}'")
-        sub.read_output(timeout=0.1)
-        return sub
-    command = record.get("command") or DEFAULT_SHELL
-    if last_cwd:
+        try:
+            sub.start()
+            time.sleep(0.1)
+            if not sub.is_alive():
+                raise RuntimeError(f"could not restore nested CLI '{name}'")
+            sub.read_output(timeout=0.1)
+            if invitation is not None:
+                setattr(sub, "_laintas_link_creation_id", invitation["id"])
+            return sub
+        except BaseException:
+            try:
+                sub.close()
+            except Exception:
+                pass
+            if service is not None and invitation is not None and name:
+                try:
+                    service.release(name)
+                except Exception:
+                    pass
+            raise
+    command = str(record.get("command") or DEFAULT_SHELL).strip() or DEFAULT_SHELL
+    is_bare_shell = (
+        command == DEFAULT_SHELL
+        or os.path.basename(command) in ("bash", "zsh", "sh", "fish")
+    )
+    if last_cwd or is_bare_shell:
         sub = InteractiveSession(
-            command, timeout=0, stream_output=False, persistent=True, cwd=last_cwd)
+            command, timeout=0, stream_output=False,
+            persistent=is_bare_shell, cwd=last_cwd)
     else:
         sub = SubTerminalSession(command, use_tmux=False)
     try:
@@ -24231,11 +24555,14 @@ def _launch_app_from_flag(name: str, agent_registry: Optional[AgentRegistry]) ->
         if not runtime or runtime.get("status") not in {"ready", "launching"}:
             return
         existing = get_terminal(name)
+    # Web apps are used in the browser, not by attaching this TTY to the
+    # app sub-terminal. A non-web app can still be entered from /t.
     if existing and existing.session and existing.session.is_alive() and sys.stdin.isatty():
-        console.print(
-            f"[dim]Entering {escape(name)}. Esc or exit returns to the main CLI.[/dim]")
-        enter_session(existing.session, display_name=existing.name,
-                      display_cmd=existing.command)
+        if not getattr(manifest, "app_url", None):
+            console.print(
+                f"[dim]Entering {escape(name)}. Esc or exit returns to the main CLI.[/dim]")
+            enter_session(existing.session, display_name=existing.name,
+                          display_cmd=existing.command)
 
 
 def _launch_app_subterminal(app: str, *, persistent: bool, options: dict,
@@ -24631,16 +24958,19 @@ def _app_start_in_process(name: str, agent_registry: AgentRegistry, session: dic
               "open_url": bridge_open_url, "token": bridge_token,
               "agent_id": agent_id, "message": msg}
     global _OPEN_APP_COCKPIT
-    _OPEN_APP_COCKPIT = True
-    try:
-        import agent_loop as _studio_rt
-        n_agents = len(_studio_rt.get_all_agents())
-        n_terms = len(_studio_rt.get_all_terminals())
-        console.print(
-            f"[dim]Roster: {n_agents} agents, {n_terms} terminals. "
-            "The cockpit opens next so you can see and manage both.[/dim]")
-    except Exception:
-        pass
+    # A web application is operated in the browser, not through the station
+    # cockpit in this sub-terminal.
+    if not manifest.app_url:
+        _OPEN_APP_COCKPIT = True
+        try:
+            import agent_loop as _runtime
+            n_agents = len(_runtime.get_all_agents())
+            n_terms = len(_runtime.get_all_terminals())
+            console.print(
+                f"[dim]Roster: {n_agents} agents, {n_terms} terminals. "
+                "The cockpit opens next so you can see and manage both.[/dim]")
+        except Exception:
+            pass
     if manifest.command:
         from pathlib import Path
         log_path = Path(state_dir) / "app.log"
@@ -24825,12 +25155,12 @@ def _cmd_app_marketplace(sub: str, rest: list) -> None:
 
 
 def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
-    """/app list | available | search | install | remove | start | stop | trust | revoke
+    """/app list | available | search | install | remove | start | stop | trust | revoke | log
 
     Any application described by a manifest (bundled com, ~/.laintas/apps/*.json,
     or the project's .laintas/apps/*.json) runs the way Helpwow does: in its
     own sub-terminal, with its own agent. Helpwow itself is not one of them —
-    it has /helpwo. `laintas-cli --launch-app studio` starts studio directly.
+    it has /helpwo. `laintas-cli --launch-app com` starts com directly.
     """
     sub = parts[1].lower() if len(parts) >= 2 else "list"
     rest = parts[2:]
@@ -24867,10 +25197,17 @@ def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
             console.print(f"[yellow]Skipped {escape(problem)}[/yellow]")
         return
 
+    if sub == "log":
+        if not name:
+            console.print("[yellow]Usage: /app log <name>[/yellow]")
+            return
+        console.print(Panel(escape(_app_log_text(name)),
+                            title=f"/app log {name}", border_style="cyan"))
+        return
     if sub not in ("start", "stop", "trust", "revoke"):
         console.print("[yellow]Usage: /app \\[list|available|search|install|"
                       "remove|start <name>|stop <name>|trust <name>|"
-                      "revoke <name>][/yellow]")
+                      "revoke <name>|log <name>][/yellow]")
         return
     if not name:
         console.print(f"[yellow]Usage: /app {sub} <name>[/yellow]")
@@ -24979,9 +25316,22 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
         else:
             console.print(
                 f"[red]Could not rename '{parts[2]}': source missing or target already exists.[/red]")
-    elif len(parts) == 2:
-        # /t <name> or /term <name> — create sub-terminal (no agent stationed)
+    elif (len(parts) >= 2
+          and parts[1].lower() not in {"rename", "peers", "adopt", "accept", "release"}
+          and not parts[1].startswith("--")):
+        # /t <name> [--cli|--shell] — create a sub-terminal (no agent stationed).
+        # --cli (default) starts a nested laintas-cli. --shell starts a plain shell.
+        # Station-created terminals remain shells; use /term when you want a CLI.
         name = parts[1]
+        extra = [item.lower() for item in parts[2:]]
+        if any(item not in {"--cli", "--shell"} for item in extra):
+            console.print("[yellow]Usage: /term <name> [--cli|--shell] | "
+                          "/term rename <old> <new>[/yellow]")
+            return False
+        if "--cli" in extra and "--shell" in extra:
+            console.print("[red]Choose either --cli or --shell, not both.[/red]")
+            return False
+        want_shell = "--shell" in extra
         if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.lower() == "term0":
             console.print(
                 "[red]Invalid terminal name. Use letters, numbers, dot, "
@@ -24997,14 +25347,20 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
         else:
             service = None
             invitation = None
+            instance = None
             try:
-                terminal_link.check_terminal_creation()
-                try:
-                    service = terminal_link.get_service()
-                except terminal_link.LinkError:
-                    if terminal_link._service is not None:
-                        raise
-                if service is not None:
+                if not want_shell:
+                    terminal_link.check_terminal_creation()
+                    try:
+                        service = terminal_link.get_service()
+                    except terminal_link.LinkError:
+                        if terminal_link._service is not None:
+                            raise
+                    if service is None:
+                        console.print(
+                            "[red]A CLI terminal needs the terminal-link service. "
+                            "Use /term %s --shell for a plain shell.[/red]" % name)
+                        return False
                     owner = get_current_agent()
                     instance, invitation = service.prepare_created(name, owner.id if owner else "")
             except Exception as exc:
@@ -25014,13 +25370,16 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 (agent_registry.terminal_meta or {}).get("name")
                 if agent_registry and agent_registry.depth > 0 else _LOCAL_TERMINAL_NAME
             ) or _LOCAL_TERMINAL_NAME
-            lain_cmd = _build_connected_subterminal_cmd(
-                name,
-                agent_registry.agent_id if agent_registry else None,
-                parent_terminal=parent_identity,
-                depth=_REPL_PROCESS_DEPTH + 1,
-                env={"LAINTAS_INSTANCE_ID": instance, "LAINTAS_TERM_INVITE": json.dumps(invitation)},
-            ) if service is not None else DEFAULT_SHELL
+            if want_shell:
+                lain_cmd = DEFAULT_SHELL
+            else:
+                lain_cmd = _build_connected_subterminal_cmd(
+                    name,
+                    agent_registry.agent_id if agent_registry else None,
+                    parent_terminal=parent_identity,
+                    depth=_REPL_PROCESS_DEPTH + 1,
+                    env={"LAINTAS_INSTANCE_ID": instance, "LAINTAS_TERM_INVITE": json.dumps(invitation)},
+                )
             sub = None
             try:
                 sub = SubTerminalSession(lain_cmd, use_tmux=False)
@@ -25029,14 +25388,23 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 if not sub.is_alive():
                     raise RuntimeError("Terminal did not start")
                 sub.read_output(timeout=0.1)
-                register_terminal(
-                    sub, "laintas-cli" if service is not None else DEFAULT_SHELL, 0, name=name,
+                use_cli = (not want_shell) and service is not None
+                reg_kwargs = {
+                    "name": name,
                     # Registry keys are local to this CLI; parent_identity
                     # is the public name passed to the nested process.
-                    parent_terminal="term0",
-                    kind="nested_cli" if service is not None else "shell")
+                    "parent_terminal": "term0",
+                    "kind": "nested_cli" if use_cli else "shell",
+                }
                 if invitation is not None:
-                    get_terminal(name).link_creation_id = invitation["id"]
+                    reg_kwargs["link_creation_id"] = invitation["id"]
+                register_terminal(
+                    sub, "laintas-cli" if use_cli else DEFAULT_SHELL, 0,
+                    **reg_kwargs)
+                if invitation is not None:
+                    term_info = get_terminal(name)
+                    if term_info is not None:
+                        term_info.link_creation_id = invitation["id"]
             except BaseException as exc:
                 if sub is not None:
                     sub.close()
@@ -25047,12 +25415,16 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 console.print(
                     f"[red]Could not create terminal '{name}': {exc}[/red]")
                 return False
-            if service is not None:
-                console.print(f"[green]Created sub-terminal [bold]{name}[/bold] with its own CLI agent.[/green]")
+            if use_cli:
+                console.print(
+                    f"[green]Created CLI terminal [bold]{name}[/bold]. "
+                    "It is a nested laintas-cli. Use /t to enter it, or assign "
+                    "work to that terminal. Its inner agents stay inside it.[/green]")
             else:
-                console.print(escape(f"Created local shell {name}. Agent pairing is unavailable in this CLI."))
-    elif len(parts) > 2:
-        console.print("[yellow]Usage: /term \\[name|rename <old> <new>][/yellow]")
+                console.print(
+                    f"[green]Created shell terminal [bold]{name}[/bold]. "
+                    "Use /send or type into it after entering with /t. "
+                    "Station-created terminals are also shells.[/green]")
     else:
         # /t or /term (no args) — list terminals browser
         try:
@@ -31392,6 +31764,20 @@ def main():
         except Exception as _app_state_exc:
             console.print(f"[yellow]Application state unreadable: {_app_state_exc}[/yellow]")
 
+    # A nested CLI must not read or write the parent process's primary.json.
+    # Apps already alias storage to a per-app conversation id; other child
+    # terminals alias to their terminal id.
+    if args.depth > 0 and not _restore_app_conversation:
+        try:
+            import agent_persistence
+            raw_id = (os.environ.get("LAINTAS_TERMINAL_ID")
+                      or args.terminal_name
+                      or f"depth{args.depth}")
+            safe_id = re.sub(r"[^A-Za-z0-9._-]+", "-", str(raw_id)).strip("-") or "child"
+            agent_persistence.set_storage_alias("primary", f"nested-{safe_id}-primary")
+        except Exception:
+            pass
+
     # Register the primary agent.
     # If launched as a sub-terminal with an explicit identity, register that
     # agent (role=deployed) and tag it with the parent context. Otherwise
@@ -31808,6 +32194,16 @@ def main():
         console.print(f"[dim yellow]term0 bash session init failed: {_e}[/dim yellow]")
         _term0_session = None
 
+    # Start terminal_link BEFORE restoring persisted terminals so restored
+    # nested CLIs can receive creation invitations and auto-relink cleanly.
+    try:
+        import agent_loop as _term_runtime
+        from terminal_link_runtime import start_service as _start_terminal_link
+        _start_terminal_link(_term_runtime, session, get_loop_deps,
+            lambda message: console.print(escape(message)), agent_registry)
+    except Exception as _link_error:
+        console.print(escape(f"Terminal linking unavailable: {_link_error}"))
+
     if args.depth == 0 and get_terminal("term0") is not None:
         try:
             import agent_loop as _persist_rt
@@ -31824,14 +32220,6 @@ def main():
             console.print(
                 f"[dim yellow]Could not restore sub-terminals: "
                 f"{escape(str(_restore_exc))}[/dim yellow]")
-
-    try:
-        import agent_loop as _term_runtime
-        from terminal_link_runtime import start_service as _start_terminal_link
-        _start_terminal_link(_term_runtime, session, get_loop_deps,
-            lambda message: console.print(escape(message)), agent_registry)
-    except Exception as _link_error:
-        console.print(escape(f"Terminal linking unavailable: {_link_error}"))
 
     # ── Monitor-only mode (no interactive REPL) ──
     # Runs purely as a remote executor: heartbeat + /poll loop already

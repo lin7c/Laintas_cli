@@ -18,14 +18,63 @@ class LinkedTerminal:
         self.underlying = underlying
         self.online = True
         self.closed = False
-        self.full_output = ""
+        self._proxy_output = ""
+
+    @property
+    def full_output(self):
+        if self.underlying is not None:
+            return self.underlying.full_output
+        return self._proxy_output
+
+    @full_output.setter
+    def full_output(self, value):
+        self._proxy_output = str(value or "")
+
+    @property
+    def output_total(self):
+        if self.underlying is not None:
+            total = getattr(self.underlying, "output_total", None)
+            if isinstance(total, int):
+                return total
+            return len(getattr(self.underlying, "raw_output", None) or self.underlying.full_output or "")
+        return len(self._proxy_output)
+
+    def output_from(self, offset: int):
+        if self.underlying is not None:
+            fn = getattr(self.underlying, "output_from", None)
+            if callable(fn):
+                return fn(offset)
+            raw = getattr(self.underlying, "raw_output", None)
+            if raw is None:
+                raw = self.underlying.full_output or ""
+            return raw[max(0, offset):]
+        if offset <= 0:
+            return self._proxy_output
+        if offset >= len(self._proxy_output):
+            return ""
+        return self._proxy_output[offset:]
+
     def is_alive(self):
-        return self.online and not self.closed
+        if self.closed:
+            return False
+        if self.underlying is not None:
+            return bool(self.underlying.is_alive())
+        return bool(self.online)
+
     def close(self):
-        # Called under the runtime registry lock: never do I/O here.
+        # Called under the runtime registry lock: never do network I/O here.
+        # Locally spawned child PTYs (underlying != None) MUST be closed so
+        # unregister_terminal() never leaks the child process.
         self.closed = True
+        if self.underlying is not None:
+            try:
+                self.underlying.close()
+            except Exception:
+                pass
+
     def read_output(self, **_kwargs):
-        return self.underlying.read_output(**_kwargs) if self.underlying else self.full_output
+        return self.underlying.read_output(**_kwargs) if self.underlying else self._proxy_output
+
     def __getattr__(self, name):
         if self.underlying is not None:
             return getattr(self.underlying, name)
@@ -208,8 +257,8 @@ class Adapter:
                 a.status = "idle" if job["status"] == "completed" else job["status"]
                 a.assignment_history.append({"id": job["job_id"], "status": job["status"],
                     "task": job.get("task", ""), "result": a.result, "error": a.error})
-                t.session.full_output = (t.session.full_output + "\n" + a.id + ": " +
-                                         (a.error or a.result))[-12000:]
+                t.session._proxy_output = (t.session._proxy_output + "\n" + a.id + ": " +
+                                           (a.error or a.result))[-12000:]
                 r.send_to_agent(child["owner"], {"kind": "child-done" if job["status"] == "completed" else "child-error",
                     "from": a.id, "run_id": job["job_id"], "summary": a.result,
                     "error": a.error, "status": job["status"]})

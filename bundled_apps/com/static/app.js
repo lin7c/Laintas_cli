@@ -25,6 +25,7 @@
     approvals: [],
     editingAgentId: null,
     lastSnapshotAt: 0,
+    snapshotByName: {},
     presets: { styles: [], labels: LABELS, style_labels: {} },
   };
 
@@ -90,6 +91,9 @@
     termTabs: document.getElementById("term-tabs"),
     termOutput: document.getElementById("term-output"),
     termMeta: document.getElementById("term-meta"),
+    termInputForm: document.getElementById("term-input-form"),
+    termInput: document.getElementById("term-input"),
+    termInputHint: document.getElementById("term-input-hint"),
     thread: document.getElementById("thread"),
     form: document.getElementById("composer"),
     input: document.getElementById("composer-input"),
@@ -143,6 +147,17 @@
     if (state.currentSession === "host") return "Host";
     return state.currentSession || "Session";
   };
+  const talkingLabel = () => {
+    const agent = byId(state.chatAgentId);
+    return agent ? agentLabel(agent) : (state.chatAgentId || "the team");
+  };
+  const syncTalkUi = () => {
+    if (!els.input) return;
+    const label = talkingLabel();
+    els.input.placeholder = `Message ${label}`;
+    els.input.setAttribute("aria-label", `Message ${label}`);
+  };
+  const workTerminals = () => (state.terminals || []).filter((term) => term.kind !== "app");
 
   function positionPanel(name) {
     const panel = panels[name];
@@ -258,6 +273,7 @@
         ? `${agentLabel(done)} just finished`
         : "Everyone is idle";
     }
+    syncTalkUi();
   }
 
   function renderPortraitPicks(agent, mount) {
@@ -294,6 +310,22 @@
       });
       mount.appendChild(button);
     });
+  }
+
+  async function talkTo(agentId) {
+    try {
+      const data = await json("/api/talk-to", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_id: agentId }),
+      });
+      state.chatAgentId = data.chat_agent_id || agentId;
+      syncTalkUi();
+      renderTeam();
+      if (state.open) positionPanel(state.open);
+    } catch (error) {
+      appendSystem(error.message || "Could not change who you are talking to.");
+    }
   }
 
   function renderTeam() {
@@ -357,6 +389,15 @@
       if (agent.role !== "subagent") {
         const actions = document.createElement("div");
         actions.className = "team-actions";
+        const talkBtn = document.createElement("button");
+        talkBtn.type = "button";
+        talkBtn.className = "text-btn talk-btn" + (state.chatAgentId === agent.id ? " is-current" : "");
+        talkBtn.textContent = state.chatAgentId === agent.id ? "Talking" : "Talk to";
+        talkBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          talkTo(agent.id);
+        });
+        actions.appendChild(talkBtn);
         const editBtn = document.createElement("button");
         editBtn.type = "button";
         editBtn.className = "text-btn";
@@ -425,7 +466,10 @@
   }
 
   function renderWorkspace() {
-    const terminals = state.terminals.slice();
+    const terminals = workTerminals();
+    if (state.activeTerminal && !terminals.some((term) => term.name === state.activeTerminal)) {
+      state.activeTerminal = null;
+    }
     if (!state.activeTerminal && terminals.length) {
       const busy = terminals.find((term) => {
         const owner = workplaceOwner(term);
@@ -442,10 +486,13 @@
       button.type = "button";
       button.className = "term-tab";
       button.setAttribute("aria-selected", String(term.name === state.activeTerminal));
+      const kindLabel = term.kind === "nested_cli" ? "CLI" : (term.kind === "shell" || !term.kind ? "shell" : term.kind);
       button.innerHTML = `<span></span><span class="badge ${status}"></span>`;
-      button.querySelector("span").textContent = term.name;
+      button.querySelector("span").textContent = `${term.name} · ${kindLabel}`;
       button.querySelector(".badge").textContent = LABELS[status] || status;
-      button.addEventListener("click", () => {
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        event.preventDefault();
         state.activeTerminal = term.name;
         renderWorkspace();
         refreshSnapshot();
@@ -454,20 +501,39 @@
     });
     if (!terminals.length) {
       els.termOutput.textContent = "No terminals are visible in this session.";
+      els.termOutput.dataset.term = "";
       els.termMeta.textContent = "";
+      if (els.termInputForm) els.termInputForm.hidden = true;
       return;
     }
     const current = terminals.find((term) => term.name === state.activeTerminal) || terminals[0];
+    state.activeTerminal = current.name;
     const owner = workplaceOwner(current);
+    const kind = current.kind || "shell";
     const cwd = current.last_cwd || "the current project folder";
     const bits = [
       `<span>CWD: ${escapeText(cwd)}</span>`,
       `<span>Stationed: ${escapeText(owner ? agentLabel(owner) : "none")}</span>`,
     ];
     if (current.parent) bits.push(`<span>Parent: ${escapeText(current.parent)}</span>`);
-    if (current.kind && current.kind !== "shell") bits.push(`<span>Kind: ${escapeText(current.kind)}</span>`);
+    bits.push(`<span>${kind === "nested_cli" ? "CLI terminal" : (kind === "shell" ? "Shell terminal" : escapeText(kind))}</span>`);
     bits.push(`<span>${current.alive === false ? "Not live" : "Live"}</span>`);
     els.termMeta.innerHTML = bits.join("");
+    if (els.termInputForm) {
+      const canType = current.alive !== false && (kind === "shell" || kind === "nested_cli");
+      els.termInputForm.hidden = !canType;
+      if (els.termInput) {
+        els.termInput.disabled = !canType;
+        els.termInput.placeholder = kind === "nested_cli"
+          ? "Send a line to the inner CLI prompt"
+          : "Type a command into this shell";
+      }
+      if (els.termInputHint) {
+        els.termInputHint.textContent = kind === "nested_cli"
+          ? "This types into the inner CLI. Prefer assigning work to this terminal, or enter it from the parent CLI with /t " + current.name + "."
+          : "Commands are sent into this shell with a trailing newline.";
+      }
+    }
     if (state.open === "workspace") positionPanel("workspace");
   }
 
@@ -575,13 +641,23 @@
   async function refreshSnapshot() {
     const name = state.activeTerminal;
     if (!name || state.open !== "workspace") return;
-    els.termOutput.textContent = "Reading workplace output…";
+    if (els.termOutput.dataset.term !== name) {
+      const cached = state.snapshotByName[name];
+      els.termOutput.textContent = cached || "Waiting for live output…";
+      els.termOutput.dataset.term = name;
+    }
     try {
       const data = await json(`/api/terminals/${encodeURIComponent(name)}/snapshot`);
+      if (state.activeTerminal !== name || state.open !== "workspace") return;
       const text = snapshotText(data);
-      els.termOutput.textContent = text.trim() || "(no recent output)";
+      const trimmed = (text || "").trim();
+      if (trimmed) state.snapshotByName[name] = trimmed;
+      els.termOutput.textContent = trimmed || state.snapshotByName[name] || "(no recent output)";
     } catch (error) {
-      els.termOutput.textContent = error.message || "Could not read this workplace.";
+      if (state.activeTerminal !== name || state.open !== "workspace") return;
+      if (!state.snapshotByName[name]) {
+        els.termOutput.textContent = error.message || "Could not read this workplace.";
+      }
     }
     state.lastSnapshotAt = Date.now();
     positionPanel("workspace");
@@ -610,7 +686,8 @@
   function clearThread() {
     els.thread.innerHTML = "";
     state.streaming = null;
-    state.seq = 0;
+    // Keep the host-bridge event cursor. Resetting it to 0 replays every
+    // previous stream into the session we just switched to.
   }
 
   function appendMessage({ role, name, agent, text, time, pending, id, kind, failed }) {
@@ -656,6 +733,11 @@
     return state.agents.find((agent) => agent.role === "primary" || agent.id === "primary") || state.agents[0];
   }
 
+  function speakingAgent(preferredId) {
+    const id = preferredId || state.chatAgentId;
+    return (id && byId(id)) || primaryAgent();
+  }
+
   async function loadRoster() {
     const roster = await json("/api/roster");
     state.agents = roster.agents || [];
@@ -663,6 +745,7 @@
     if (roster.presets) state.presets = roster.presets;
     if (roster.session) state.currentSession = roster.session;
     if (roster.chat_agent_id) state.chatAgentId = roster.chat_agent_id;
+    syncTalkUi();
   }
 
   async function loadSessions() {
@@ -738,10 +821,11 @@
     try {
       const data = await json("/api/transcript");
       const items = (data && (data.messages || data.items || data.transcript)) || [];
+      const speakerId = data && data.agent_id;
       items.forEach((item) => {
         if (!item || !item.content) return;
         const role = item.role === "user" ? "user" : "agent";
-        const agent = role === "agent" ? primaryAgent() : null;
+        const agent = role === "agent" ? speakingAgent(item.agent_id || speakerId) : null;
         appendMessage({
           role,
           name: role === "agent" ? agentLabel(agent || { name: "primary" }) : "You",
@@ -811,9 +895,14 @@
     let finished = false;
     (events || []).forEach((event) => {
       const type = event.type;
+      const eventAgentId = event.agent_id || (event.meta || {}).agent_id;
+      if (eventAgentId && state.chatAgentId && eventAgentId !== state.chatAgentId
+          && (type === "ai_stream" || type === "ai_end" || type === "final")) {
+        return;
+      }
       if (type === "ai_stream") {
         if (!state.streaming) {
-          const agent = primaryAgent();
+          const agent = speakingAgent(eventAgentId);
           state.streaming = appendMessage({
             role: "agent",
             name: agentLabel(agent || { name: "primary" }),
@@ -858,7 +947,7 @@
         } else if (text && !isGenericStatus(text) && meta.status === "success") {
           const already = Array.from(els.thread.querySelectorAll(".bubble")).some((node) => (node.dataset.raw || node.textContent) === text);
           if (!already) {
-            const agent = primaryAgent();
+            const agent = speakingAgent(eventAgentId);
             appendMessage({
               role: "agent",
               name: agentLabel(agent || { name: "primary" }),
@@ -931,8 +1020,10 @@
   document.addEventListener("click", (event) => {
     if (!state.open) return;
     const panel = panels[state.open];
-    if (panel && panel.contains(event.target)) return;
-    if (Object.values(triggers).some((node) => node.contains(event.target))) return;
+    const target = event.target;
+    if (target && target.nodeType === 1 && !document.contains(target)) return;
+    if (panel && panel.contains(target)) return;
+    if (Object.values(triggers).some((node) => node.contains(target))) return;
     setOpen(null);
   });
   document.addEventListener("keydown", (event) => {
@@ -1262,11 +1353,13 @@
       event.preventDefault();
       const name = els.termName.value.trim();
       if (!name) return;
+      const kindInput = els.termForm.querySelector('input[name="term-kind"]:checked');
+      const kind = (kindInput && kindInput.value) || "cli";
       try {
         await json("/api/terminals", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name }),
+          body: JSON.stringify({ name, kind }),
         });
         els.termName.value = "";
         toggleForm(els.termForm, false);
@@ -1276,6 +1369,26 @@
         if (state.open === "workspace") refreshSnapshot();
       } catch (error) {
         appendSystem(error.message || "Could not create that terminal.");
+      }
+    });
+  }
+
+  if (els.termInputForm) {
+    els.termInputForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const name = state.activeTerminal;
+      const text = els.termInput ? els.termInput.value : "";
+      if (!name || !text) return;
+      try {
+        await json("/api/terminals/input", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, text }),
+        });
+        if (els.termInput) els.termInput.value = "";
+        window.setTimeout(() => refreshSnapshot(), 200);
+      } catch (error) {
+        appendSystem(error.message || "Could not type into that terminal.");
       }
     });
   }

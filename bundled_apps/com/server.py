@@ -401,10 +401,60 @@ def call_session_kind(kind: str, payload: dict | None = None,
     return _wait_final(cfg["agent_id"], payload_ack.get("reqId") or req_id, timeout=timeout)
 
 
+def _is_nested_proxy_id(agent_id: str) -> bool:
+    return "/" in str(agent_id or "")
+
+
+def talk_targets_file() -> Path:
+    root = Path(os.environ.get("LAINTAS_HOME") or (Path.home() / ".laintas"))
+    return root / "apps" / "com" / "talk.json"
+
+
+def load_talk_targets() -> dict:
+    try:
+        import json_store
+        data = json_store.load_json(talk_targets_file(), {})
+    except Exception:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_talk_target(session_id: str, agent_id: str) -> None:
+    path = talk_targets_file()
+    data = load_talk_targets()
+    data[str(session_id)] = str(agent_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        import json_store
+        json_store.save_json_atomic(path, data)
+    except Exception:
+        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def set_talk_target(agent_id: str) -> tuple[int, object]:
+    agent_id = str(agent_id or "").strip()
+    if not agent_id or _is_nested_proxy_id(agent_id):
+        return 400, {"error": "talk to a parent-team agent, not a nested CLI identity"}
+    cfg = _target_config()
+    members = cfg.get("agent_ids")
+    if isinstance(members, list) and members and agent_id not in [str(item) for item in members]:
+        return 400, {"error": "that teammate is not in this session"}
+    save_talk_target(current_session_id(), agent_id)
+    return 200, {"ok": True, "chat_agent_id": agent_id, "session": current_session_id()}
+
+
 def chat_agent_id(cfg: dict | None = None) -> str:
     cfg = cfg or _target_config()
     members = cfg.get("agent_ids")
-    if isinstance(members, list) and members:
+    if isinstance(members, list):
+        members = [str(item) for item in members if str(item).strip() and not _is_nested_proxy_id(item)]
+    else:
+        members = None
+    wanted = str(load_talk_targets().get(str(cfg.get("session") or current_session_id())) or "").strip()
+    if wanted and not _is_nested_proxy_id(wanted):
+        if members is None or wanted in members:
+            return wanted
+    if members:
         if "primary" in members:
             return "primary"
         return str(members[0])
@@ -463,6 +513,10 @@ def hire_agent(body: dict) -> tuple[int, object]:
 
 def create_terminal(body: dict) -> tuple[int, object]:
     return _bridge_request("POST", "/api/local-term", body or {}, timeout=30.0)
+
+
+def send_terminal_input(body: dict) -> tuple[int, object]:
+    return _bridge_request("POST", "/api/local-terminal-input", body or {}, timeout=15.0)
 
 
 def get_agent_settings(agent_id: str) -> tuple[int, object]:
@@ -642,12 +696,15 @@ def list_sessions_view() -> dict:
         host["url"], host["token"], "GET", "/api/local-roster", timeout=8.0) if host["url"] and host["token"] else (503, {})
     if status_roster == 200 and isinstance(roster, dict):
         for agent in roster.get("agents") or []:
-            if isinstance(agent, dict) and agent.get("id"):
-                available.append({
-                    "id": agent["id"],
-                    "name": agent.get("name") or agent["id"],
-                    "title": agent.get("title") or "",
-                })
+            if not isinstance(agent, dict) or not agent.get("id"):
+                continue
+            if _is_nested_proxy_id(agent["id"]) or agent.get("remote_terminal") or agent.get("remote_agent"):
+                continue
+            available.append({
+                "id": agent["id"],
+                "name": agent.get("name") or agent["id"],
+                "title": agent.get("title") or "",
+            })
     return {
         "current": current,
         "sessions": sessions,
@@ -706,7 +763,7 @@ def open_member_session(session_id: str, agent_ids, title: str | None = None) ->
     ids = []
     for item in agent_ids:
         name = str(item or "").strip()
-        if not name or name in ids:
+        if not name or name in ids or _is_nested_proxy_id(name):
             continue
         ids.append(name)
     if not ids:
@@ -858,6 +915,8 @@ class Handler(BaseHTTPRequestHandler):
             name = urllib.parse.unquote(path[len("/api/terminals/"):-len("/snapshot")])
             status, body = read_snapshot(name)
             return self._json(status, body)
+        if path == "/api/talk-to":
+            return self._json(200, {"chat_agent_id": chat_agent_id(), "session": current_session_id()})
         if path.startswith("/avatars/preset/"):
             return self._preset_asset(path[len("/avatars/preset/"):])
         if path in ("", "/"):
@@ -879,6 +938,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(status, payload)
         if path == "/api/terminals":
             status, payload = create_terminal(body)
+            return self._json(status, payload)
+        if path == "/api/terminals/input":
+            status, payload = send_terminal_input(body)
+            return self._json(status, payload)
+        if path == "/api/talk-to":
+            status, payload = set_talk_target(str((body or {}).get("agent_id") or ""))
             return self._json(status, payload)
         if path == "/api/avatars/assign":
             agent_id = str(body.get("agent_id") or "").strip()
@@ -959,6 +1024,8 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             item = dict(agent)
             agent_id = str(item.get("id") or "")
+            if _is_nested_proxy_id(agent_id) or item.get("remote_terminal") or item.get("remote_agent"):
+                continue
             if allowed_set is not None and agent_id not in allowed_set:
                 continue
             raw = str(item.get("status") or "idle")
@@ -970,6 +1037,9 @@ class Handler(BaseHTTPRequestHandler):
         terminals = []
         for term in roster.get("terminals") or []:
             if not isinstance(term, dict):
+                continue
+            kind = str(term.get("kind") or "shell")
+            if kind == "app":
                 continue
             if allowed_set is None:
                 terminals.append(term)

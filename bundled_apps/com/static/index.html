@@ -200,11 +200,29 @@
             <input id="term-name" type="text" maxlength="64" placeholder="terminal-name" autocomplete="off" pattern="[A-Za-z0-9._-]+" required>
             <button type="submit">Create</button>
           </div>
+          <fieldset class="term-kind">
+            <legend>Kind</legend>
+            <label>
+              <input type="radio" name="term-kind" value="cli" checked>
+              CLI terminal — a nested laintas-cli. Its inner agents stay inside it.
+            </label>
+            <label>
+              <input type="radio" name="term-kind" value="shell">
+              Shell terminal — a plain shell you can type commands into. Station-created terminals are also shells.
+            </label>
+          </fieldset>
           <button type="button" class="text-btn" id="term-cancel">Cancel</button>
         </form>
         <div class="term-frame">
-          <pre class="term-output" id="term-output">Select a workplace to read its latest output.</pre>
+          <pre class="term-output" id="term-output">Select a workplace to follow its live output.</pre>
         </div>
+        <form class="term-input-form" id="term-input-form" hidden>
+          <div class="session-new-row">
+            <input id="term-input" type="text" autocomplete="off" maxlength="4000" placeholder="Type into this terminal">
+            <button type="submit">Send</button>
+          </div>
+          <p class="hint" id="term-input-hint"></p>
+        </form>
         <div class="term-meta" id="term-meta"></div>
       </div>
 

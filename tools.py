@@ -6061,6 +6061,60 @@ def _bi_file_push(params: dict, ctx: ToolCtx) -> dict:
     return {"ok": True, "result": result, "files": uploaded}
 
 
+def _session_output_dropped(session: Any) -> int:
+    """Return number of leading characters evicted by the session's ring buffer."""
+    dropped = getattr(session, "_output_dropped", None)
+    if isinstance(dropped, int) and dropped > 0:
+        return dropped
+    pty_sess = getattr(session, "_pty", None)
+    if pty_sess is not None:
+        dropped = getattr(pty_sess, "_output_dropped", None)
+        if isinstance(dropped, int) and dropped > 0:
+            return dropped
+    underlying = getattr(session, "underlying", None)
+    if underlying is not None:
+        return _session_output_dropped(underlying)
+    return 0
+
+
+def _session_cursor_end(session: Any) -> tuple[int, bool]:
+    """Return (monotonic_end_offset, supports_monotonic_stream)."""
+    total = getattr(session, "output_total", None)
+    output_from = getattr(session, "output_from", None)
+    if isinstance(total, int) and callable(output_from):
+        return total, True
+    try:
+        raw = session.raw_output
+    except AttributeError:
+        raw = getattr(session, "full_output", "") or ""
+    return len(raw or ""), False
+
+
+def _session_read_from(session: Any, cursor: int) -> tuple[str, int, int, int]:
+    """Read session output from ``cursor``.
+
+    Returns ``(delta, total_end, effective_cursor, evicted_chars)``.
+    Uses ``output_total`` / ``output_from`` when available so cursors never
+    freeze once the 512KB ring buffer starts evicting old chunks.
+    """
+    total, monotonic = _session_cursor_end(session)
+    if monotonic:
+        dropped = _session_output_dropped(session)
+        cursor = max(0, min(cursor, total))
+        evicted = max(0, dropped - cursor)
+        effective_cursor = max(cursor, dropped)
+        delta = session.output_from(effective_cursor) or ""
+        return delta, total, effective_cursor, evicted
+    try:
+        full = session.raw_output
+    except AttributeError:
+        full = getattr(session, "full_output", "") or ""
+    full = full or ""
+    total = len(full)
+    cursor = max(0, min(cursor, total))
+    return full[cursor:], total, cursor, 0
+
+
 @private_files.guard("terminal.send")
 def _bi_terminal_send(params: dict, ctx: ToolCtx) -> dict:
     """Send interactive input to a terminal and return only newly read output.
@@ -6087,25 +6141,18 @@ def _bi_terminal_send(params: dict, ctx: ToolCtx) -> dict:
         return {"ok": False, "error": f"terminal '{target}' not found"}
     if not (term.session and term.session.is_alive()):
         return {"ok": False, "error": f"terminal '{target}' is dead"}
-    try:
-        before = term.session.raw_output
-        output_attr = "raw_output"
-    except AttributeError:
-        before = getattr(term.session, "full_output", "") or ""
-        output_attr = "full_output"
-    old_len = len(before)
+    old_end, _ = _session_cursor_end(term.session)
     # CR is a real Enter keystroke. Raw mode is for Ctrl+C, escape sequences,
     # and applications where the caller controls every byte.
     term.session.send_keys(cmd + ("\r" if mode == "line" else ""))
     time.sleep(0.3)
     term.session.read_output(timeout=0.5)
-    full = getattr(term.session, output_attr, "") or ""
-    delta = full[old_len:] if len(full) >= old_len else full
+    delta, new_end, _, _ = _session_read_from(term.session, old_end)
     cursors = getattr(term.session, "_laintas_terminal_read_cursors", None)
     if not isinstance(cursors, dict):
         cursors = {}
         setattr(term.session, "_laintas_terminal_read_cursors", cursors)
-    cursors[ctx.agent_id or "_default"] = len(full)
+    cursors[ctx.agent_id or "_default"] = new_end
     new_output = delta.strip()
     return {
         "ok": True,
@@ -6135,10 +6182,6 @@ def _bi_terminal_read(params: dict, ctx: ToolCtx) -> dict:
     alive = bool(term.session.is_alive())
     # Liveness checks may reap a PTY and drain its last bytes.
     term.session.read_output(timeout=0)
-    try:
-        full = term.session.raw_output
-    except AttributeError:
-        full = getattr(term.session, "full_output", "") or ""
     cursors = getattr(term.session, "_laintas_terminal_read_cursors", None)
     if not isinstance(cursors, dict):
         cursors = {}
@@ -6153,14 +6196,14 @@ def _bi_terminal_read(params: dict, ctx: ToolCtx) -> dict:
         max_chars = max(1, int(params.get("max_chars") or _result_budget("terminal.read", ctx)))
     except (TypeError, ValueError):
         return {"ok": False, "error": "cursor and max_chars must be integers"}
-    cursor = max(0, min(cursor, len(full)))
-    delta = full[cursor:]
+    delta, total_end, effective_cursor, evicted_chars = _session_read_from(
+        term.session, cursor)
     truncated = len(delta) > max_chars
     dropped_chars = 0
-    resume_cursor = cursor
+    resume_cursor = effective_cursor
     head_first = False
     if not truncated:
-        cursors[key] = len(full)
+        cursors[key] = total_end
     elif requested_cursor is None:
         # Live tail: on a burst bigger than the window the freshest output is
         # what the caller wants, and the cursor moves to the end. The skipped
@@ -6169,7 +6212,7 @@ def _bi_terminal_read(params: dict, ctx: ToolCtx) -> dict:
         # compile error sat in the dropped middle as a build that passed.
         dropped_chars = len(delta) - max_chars
         delta = delta[-max_chars:]
-        cursors[key] = len(full)
+        cursors[key] = total_end
     else:
         # An explicit cursor is a request to resume FORWARD from that point, so
         # this hands back the head of that window, not its tail — the tail is
@@ -6178,8 +6221,8 @@ def _bi_terminal_read(params: dict, ctx: ToolCtx) -> dict:
         # from here instead of jumping to the end.
         dropped_chars = len(delta) - max_chars
         delta = delta[:max_chars]
-        cursors[key] = cursor + max_chars
-        resume_cursor = cursor + max_chars
+        cursors[key] = effective_cursor + max_chars
+        resume_cursor = effective_cursor + max_chars
         head_first = True
     # Raw PTY bytes: executor markers, colour codes and prompt echoes are
     # plumbing, not output (term0 carries every command the user typed).
@@ -6205,19 +6248,30 @@ def _bi_terminal_read(params: dict, ctx: ToolCtx) -> dict:
         "truncated": truncated, "alive": alive,
         "terminal": target,
     }
+    if evicted_chars > 0:
+        result["evicted_chars"] = evicted_chars
+        prefix = f"...[{evicted_chars} earlier chars evicted from ring buffer]...\n"
+        result["result"] = prefix + (result["result"] if new_output else "")
     if truncated:
         result["dropped_chars"] = dropped_chars
         result["resume_cursor"] = resume_cursor
         if head_first:
             # What was cut is what comes AFTER this window.
-            result["result"] = (new_output or "") + (
+            result["result"] = (result["result"] if evicted_chars > 0 else (new_output or "")) + (
                 f"\n...[{dropped_chars} more chars - continue with "
                 f"cursor={resume_cursor}]...")
         else:
             # What was cut is what came BEFORE this tail.
-            result["result"] = (
+            body = new_output or ""
+            skip_note = (
                 f"...[{dropped_chars} chars skipped - read them with "
-                f"cursor={resume_cursor}]...\n" + (new_output or ""))
+                f"cursor={resume_cursor}]...\n"
+            )
+            result["result"] = (
+                (f"...[{evicted_chars} earlier chars evicted from ring buffer]...\n"
+                 if evicted_chars > 0 else "")
+                + skip_note + body
+            )
     if returncode is not None:
         result["returncode"] = returncode
     return result
@@ -6319,6 +6373,7 @@ def _bi_terminal_scroll(params: dict, ctx: ToolCtx) -> dict:
     # action, so the reader must SEE where it landed (even if no new output
     # arrived) rather than hitting the "no change, skip" dedup path.
     entry["last_len"] = 0
+    entry["last_sig"] = None
     result = {
         "ok": True,
         "result": "\n".join(window) if window else "(no output)",
@@ -6395,6 +6450,28 @@ def _bi_terminal_terminate(params: dict, ctx: ToolCtx) -> dict:
         return {"ok": False, "error": "term0 is owned by the current CLI; exit the CLI to close it"}
     if ctx.unregister_terminal is None:
         return {"ok": False, "error": "terminate not available"}
+    term = ctx.get_terminal(target) if ctx.get_terminal is not None else None
+    try:
+        import terminal_link
+        from terminal_link_runtime import LinkedTerminal
+        service = terminal_link._service
+    except Exception:
+        service = None
+        LinkedTerminal = None
+    if service is not None and target in service.children:
+        is_adopted_external = (
+            term is not None
+            and LinkedTerminal is not None
+            and isinstance(term.session, LinkedTerminal)
+            and term.session.underlying is None
+        )
+        try:
+            service.release(target)
+        except Exception:
+            pass
+        if is_adopted_external:
+            return {"ok": True,
+                    "result": f"Released {target}; its external execution CLI remains running"}
     if ctx.unregister_terminal(target):
         return {"ok": True,
                 "result": f"Terminated {target}, its child terminals, and deployed agents"}
@@ -6577,6 +6654,11 @@ def _bi_terminal_create(params: dict, ctx: ToolCtx) -> dict:
     name = (params.get("name") or "").strip()
     if not name:
         return {"ok": False, "error": "missing 'name'"}
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name) or name.lower() == "term0":
+        return {
+            "ok": False,
+            "error": "invalid terminal name: use 1-64 letters, digits, dot, underscore, or hyphen; term0 is reserved",
+        }
     if ctx.register_terminal is None or ctx.deps is None:
         return {"ok": False, "error": "terminal creation not available"}
     if ctx.get_terminal is not None:
@@ -6610,10 +6692,17 @@ def _bi_terminal_create(params: dict, ctx: ToolCtx) -> dict:
         "--terminal-name", shlex.quote(name),
         "--parent-terminal", shlex.quote(parent_terminal),
     ])
-    sub = ctx.deps.SubTerminalSession(lain_cmd)
+    try:
+        sub = ctx.deps.SubTerminalSession(lain_cmd, use_tmux=False)
+    except TypeError:
+        sub = ctx.deps.SubTerminalSession(lain_cmd)
     sub.start()
     time.sleep(0.15)
     if not sub.is_alive():
+        try:
+            sub.close()
+        except Exception:
+            pass
         return {"ok": False, "error": f"failed to start terminal '{name}'"}
     sub.read_output(timeout=0.1)
     try:

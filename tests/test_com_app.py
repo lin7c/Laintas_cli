@@ -36,10 +36,10 @@ def _agent(aid, title, role="deployed", terminal="term0", status="idle", descrip
     )
 
 
-def _term(name, parent=None, stationed=None, cwd=None, alive=True):
+def _term(name, parent=None, stationed=None, cwd=None, alive=True, kind="shell"):
     return SimpleNamespace(
         name=name, command="bash", parent_terminal=parent,
-        stationed_agent_id=stationed, last_cwd=cwd, kind="shell",
+        stationed_agent_id=stationed, last_cwd=cwd, kind=kind,
         session=SimpleNamespace(is_alive=lambda: alive, full_output="prompt$ ls\nREADME\n"),
     )
 
@@ -99,6 +99,11 @@ class ComManifestTests(unittest.TestCase):
         self.assertIn("agentLabel", js)
         self.assertIn("positionPanel", js)
         self.assertIn("Edit settings", js)
+        self.assertIn('id="term-input-form"', html)
+        self.assertIn('name="term-kind"', html)
+        self.assertIn("Talk to", js)
+        self.assertIn("workTerminals", js)
+        self.assertIn("document.contains", js)
 
     def test_preset_portraits_are_sliced_raster_art(self):
         presets = json.loads(
@@ -234,6 +239,43 @@ class HostBridgeTests(unittest.TestCase):
         self.assertEqual(names, {"term0", "review", "com"})
         self.assertTrue(roster["agents"][3]["busy"])
 
+    def test_parent_roster_hides_nested_proxy_agents(self):
+        agents = [
+            _agent("primary", "Primary", role="primary", terminal="term0"),
+            _agent("scout", "Code Specialist", role="pool", terminal=None),
+            _agent("notes/primary", "Primary", role="primary", terminal="notes"),
+        ]
+        agents[-1].remote_terminal = "notes"
+        agents[-1].remote_agent = "primary"
+        terminals = [
+            _term("term0", stationed="primary", cwd="/work"),
+            _term("notes", parent="term0", kind="nested_cli"),
+            _term("com", parent="term0", kind="app"),
+        ]
+        info = app_host_bridge.start(token="tok-nested", port=0)
+        auth = {"Authorization": "token tok-nested"}
+        with mock.patch("agent_loop.get_all_agents", return_value=agents), \
+                mock.patch("agent_loop.get_all_terminals", return_value=terminals), \
+                mock.patch("agent_loop.agent_deployment_terminal",
+                           side_effect=lambda agent: agent.stationed_terminal):
+            roster = json.load(urlopen(Request(info["url"] + "/api/local-roster", headers=auth), timeout=2))
+        self.assertEqual([item["id"] for item in roster["agents"]], ["primary", "scout"])
+        self.assertNotIn("notes/primary", [item["id"] for item in roster["agents"]])
+        self.assertEqual({item["name"] for item in roster["terminals"]}, {"term0", "notes", "com"})
+
+    def test_send_keys_types_into_a_shell_and_rejects_app_terminals(self):
+        sent = []
+        shell = _term("notes", kind="shell")
+        shell.session.send_keys = sent.append
+        app = _term("com", kind="app")
+        with mock.patch("agent_loop.get_terminal", side_effect=lambda name: {"notes": shell, "com": app}.get(name)):
+            status, body = app_host_bridge.send_host_terminal_input({"name": "notes", "text": "echo hi"})
+            self.assertEqual(status, 200)
+            self.assertEqual(sent, ["echo hi\n"])
+            status, body = app_host_bridge.send_host_terminal_input({"name": "com", "text": "echo hi"})
+            self.assertEqual(status, 400)
+            self.assertIn("application", body["error"])
+
     def test_snapshot_reads_existing_output_without_a_query(self):
         term = _term("term0", stationed="primary")
         info = app_host_bridge.start(token="snap-tok", port=0)
@@ -342,6 +384,37 @@ class ComServerSessionTests(unittest.TestCase):
         self.assertEqual([item["id"] for item in roster["agents"]], ["primary"])
         self.assertEqual({item["name"] for item in roster["terminals"]}, {"term0"})
         self.assertEqual(roster["chat_agent_id"], "primary")
+
+    def test_decorate_hides_nested_identities_and_app_terminals(self):
+        handler = self.com.Handler.__new__(self.com.Handler)
+        roster = handler._decorate_roster({
+            "app": "host",
+            "agents": [
+                {"id": "primary", "status": "idle", "busy": False},
+                {"id": "scout", "status": "idle", "busy": False},
+                {"id": "notes/primary", "status": "idle", "busy": False, "remote_terminal": "notes"},
+            ],
+            "terminals": [
+                {"name": "term0", "stationed_agent_id": "primary", "kind": "shell"},
+                {"name": "notes", "stationed_agent_id": None, "kind": "nested_cli"},
+                {"name": "com", "stationed_agent_id": None, "kind": "app"},
+            ],
+        })
+        self.assertEqual([item["id"] for item in roster["agents"]], ["primary", "scout"])
+        self.assertEqual({item["name"] for item in roster["terminals"]}, {"term0", "notes"})
+        self.assertEqual(roster["chat_agent_id"], "primary")
+
+    def test_talk_to_sets_the_session_chat_target(self):
+        status, opened = self.com.open_member_session("duo", ["primary", "scout"])
+        self.assertEqual(status, 200)
+        status, body = self.com.set_talk_target("scout")
+        self.assertEqual(status, 200)
+        self.assertEqual(body["chat_agent_id"], "scout")
+        self.assertEqual(self.com.chat_agent_id(), "scout")
+        status, body = self.com.set_talk_target("notes/primary")
+        self.assertEqual(status, 400)
+        status, body = self.com.set_talk_target("foreman")
+        self.assertEqual(status, 400)
 
 
 class ComHttpTests(unittest.TestCase):

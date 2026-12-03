@@ -443,35 +443,82 @@ class LocalTerminal:
         self.session_id = session_id
         self.buffer = bytearray()
         self.lock = threading.RLock()
+        self._send_lock = threading.Lock()
         self.sock: Optional[socket.socket] = None
         self.closed = threading.Event()
         self.exit_code: Optional[int] = None
         self._detached_at: Optional[float] = time.monotonic()
+        self._proc: Optional[subprocess.Popen] = None
 
-        pid, master_fd = pty.fork()
-        if pid == 0:
-            try:
-                if cwd:
-                    os.chdir(cwd)
-            except OSError:
-                pass
-            os.environ["TERM"] = "xterm-256color"
-            shell = os.environ.get("SHELL") or "/bin/bash"
-            try:
-                os.execvp(shell, [shell])
-            except OSError:
-                pass
-            os._exit(1)
+        shell = os.environ.get("SHELL") or "/bin/bash"
+        env = os.environ.copy()
+        env["TERM"] = "xterm-256color"
+        run_cwd = cwd if (cwd and os.path.isdir(cwd)) else None
+        master_fd, slave_fd = pty.openpty()
+        try:
+            _set_winsize(slave_fd, rows, cols)
+            def _set_ctty():
+                try:
+                    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+                except OSError:
+                    pass
+            proc = subprocess.Popen(
+                [shell],
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                cwd=run_cwd,
+                env=env,
+                start_new_session=True,
+                close_fds=True,
+                preexec_fn=_set_ctty,
+            )
+        except BaseException:
+            for _fd in (slave_fd, master_fd):
+                try:
+                    os.close(_fd)
+                except OSError:
+                    pass
+            raise
+        os.close(slave_fd)
 
-        self.pid = pid
+        self._proc = proc
+        self.pid = proc.pid
         self.master_fd = master_fd
         # A shell that traps SIGHUP outlives the master closing; see
         # child_registry for why that is not enough on its own.
-        child_registry.register(pid, "local-pty")
+        child_registry.register(self.pid, "local-pty")
         _set_winsize(master_fd, rows, cols)
         self._reader = threading.Thread(
             target=self._pump, daemon=True, name=f"local-pty-{session_id[:8]}")
         self._reader.start()
+
+    def _get_send_lock(self) -> threading.Lock:
+        lock = getattr(self, "_send_lock", None)
+        if lock is None:
+            with self.lock:
+                lock = getattr(self, "_send_lock", None)
+                if lock is None:
+                    lock = threading.Lock()
+                    self._send_lock = lock
+        return lock
+
+    def send_ws(self, sock: socket.socket, frame: bytes) -> None:
+        """Serialize every WebSocket frame write on the active client socket."""
+        with self._get_send_lock():
+            sock.sendall(frame)
+
+    def _close_master_fd(self) -> None:
+        """Close master_fd at most once across terminate() and _finish()."""
+        with self.lock:
+            fd = getattr(self, "master_fd", -1)
+            if fd is None or fd < 0:
+                return
+            self.master_fd = -1
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
     # -- output side ------------------------------------------------------
 
@@ -481,14 +528,17 @@ class LocalTerminal:
                 self._reap_if_expired()
                 if self.closed.is_set():
                     break
+                fd = self.master_fd
+                if fd < 0:
+                    break
                 try:
-                    ready, _w, _x = select.select([self.master_fd], [], [], 1.0)
+                    ready, _w, _x = select.select([fd], [], [], 1.0)
                 except (OSError, ValueError):
                     break
                 if not ready:
                     continue
                 try:
-                    data = os.read(self.master_fd, 65536)
+                    data = os.read(fd, 65536)
                 except OSError:
                     break  # EIO — the child exited and closed the slave side
                 if not data:
@@ -507,7 +557,7 @@ class LocalTerminal:
                     del self.buffer[:len(self.buffer) - TERM_BUFFER_BYTES]
                 return
             try:
-                sock.sendall(helpwo_server._ws_frame(data))
+                self.send_ws(sock, helpwo_server._ws_frame(data))
             except OSError:
                 # The viewer vanished mid-write: fall back to buffering so the
                 # shell keeps running and the output is there on reattach.
@@ -524,13 +574,20 @@ class LocalTerminal:
     def _finish(self) -> None:
         import helpwo_server
         code = -1
+        proc = getattr(self, "_proc", None)
         deadline = time.monotonic() + 1.0
         while True:
             try:
-                _pid, status = os.waitpid(self.pid, os.WNOHANG)
-                if _pid:
-                    code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
-                    break
+                if proc is not None:
+                    rc = proc.poll()
+                    if rc is not None:
+                        code = rc if rc >= 0 else -1
+                        break
+                else:
+                    _pid, status = os.waitpid(self.pid, os.WNOHANG)
+                    if _pid:
+                        code = os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1
+                        break
             except (ChildProcessError, OSError):
                 break
             if time.monotonic() >= deadline:
@@ -542,11 +599,15 @@ class LocalTerminal:
                 except (ProcessLookupError, PermissionError, OSError):
                     pass
                 try:
-                    _pid, status = os.waitpid(self.pid, 0)
-                    if _pid:
-                        code = (os.WEXITSTATUS(status)
-                                if os.WIFEXITED(status) else -1)
-                except (ChildProcessError, OSError):
+                    if proc is not None:
+                        rc = proc.wait(timeout=2)
+                        code = rc if rc >= 0 else -1
+                    else:
+                        _pid, status = os.waitpid(self.pid, 0)
+                        if _pid:
+                            code = (os.WEXITSTATUS(status)
+                                    if os.WIFEXITED(status) else -1)
+                except (subprocess.TimeoutExpired, ChildProcessError, OSError):
                     pass
                 break
             time.sleep(0.01)
@@ -558,14 +619,11 @@ class LocalTerminal:
             self.sock = None
         if sock is not None:
             try:
-                sock.sendall(helpwo_server._ws_frame(
+                self.send_ws(sock, helpwo_server._ws_frame(
                     json.dumps({"t": "exit", "code": code}).encode("utf-8"), opcode=0x1))
             except OSError:
                 pass
-        try:
-            os.close(self.master_fd)
-        except OSError:
-            pass
+        self._close_master_fd()
         with _term_lock:
             if _terminals.get(self.session_id) is self:
                 del _terminals[self.session_id]
@@ -581,6 +639,28 @@ class LocalTerminal:
             self.buffer.clear()
         return missed
 
+    def attach_and_open(self, sock: socket.socket, resumed: bool) -> bool:
+        """Atomically send `open` + buffered output before exposing `self.sock` to `_pump`.
+
+        Prevents live output from overtaking the initial `open` and `missed` frames.
+        """
+        import helpwo_server
+        with self.lock:
+            open_frame = helpwo_server._ws_frame(
+                json.dumps({"t": "open", "id": self.session_id, "resumed": resumed})
+                .encode("utf-8"), opcode=0x1)
+            missed = bytes(self.buffer)
+            try:
+                self.send_ws(sock, open_frame)
+                if missed:
+                    self.send_ws(sock, helpwo_server._ws_frame(missed))
+            except OSError:
+                return False
+            self.buffer.clear()
+            self.sock = sock
+            self._detached_at = None
+            return True
+
     def detach(self, sock: socket.socket) -> None:
         with self.lock:
             if self.sock is sock:
@@ -588,13 +668,18 @@ class LocalTerminal:
                 self._detached_at = time.monotonic()
 
     def write(self, data: bytes) -> None:
+        fd = self.master_fd
+        if fd < 0:
+            return
         try:
-            os.write(self.master_fd, data)
+            os.write(fd, data)
         except OSError:
             pass
 
     def resize(self, cols: int, rows: int) -> None:
-        _set_winsize(self.master_fd, rows, cols)
+        fd = self.master_fd
+        if fd >= 0:
+            _set_winsize(fd, rows, cols)
 
     def terminate(self) -> None:
         if self.closed.is_set():
@@ -604,10 +689,7 @@ class LocalTerminal:
             os.killpg(os.getpgid(self.pid), signal.SIGHUP)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-        try:
-            os.close(self.master_fd)
-        except OSError:
-            pass
+        self._close_master_fd()
         with _term_lock:
             if _terminals.get(self.session_id) is self:
                 del _terminals[self.session_id]
@@ -652,14 +734,7 @@ def serve_terminal(term: LocalTerminal, sock: socket.socket, resumed: bool) -> N
     """
     import helpwo_server
 
-    missed = term.attach(sock)
-    try:
-        sock.sendall(helpwo_server._ws_frame(
-            json.dumps({"t": "open", "id": term.session_id, "resumed": resumed})
-            .encode("utf-8"), opcode=0x1))
-        if missed:
-            sock.sendall(helpwo_server._ws_frame(missed))
-    except OSError:
+    if not term.attach_and_open(sock, resumed):
         term.detach(sock)
         return
 
@@ -672,11 +747,12 @@ def serve_terminal(term: LocalTerminal, sock: socket.socket, resumed: bool) -> N
                 return
             if not ready:
                 try:
-                    sock.sendall(helpwo_server._ws_frame(b"", opcode=0x9))  # ping
+                    term.send_ws(sock, helpwo_server._ws_frame(b"", opcode=0x9))  # ping
                 except OSError:
                     return
                 continue
-            frame = helpwo_server._ws_read_frame(sock)
+            frame = helpwo_server._ws_read_frame(
+                sock, send_fn=lambda f: term.send_ws(sock, f))
             if frame is None:
                 return
             opcode, payload = frame
@@ -684,7 +760,7 @@ def serve_terminal(term: LocalTerminal, sock: socket.socket, resumed: bool) -> N
                 return
             if opcode == 0x9:            # ping → pong
                 try:
-                    sock.sendall(helpwo_server._ws_frame(payload, opcode=0xA))
+                    term.send_ws(sock, helpwo_server._ws_frame(payload, opcode=0xA))
                 except OSError:
                     return
                 continue

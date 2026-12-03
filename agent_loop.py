@@ -1478,6 +1478,8 @@ class TerminalInfo:
     # shell | nested_cli | app — how to respawn this terminal after a restart.
     kind: str = "shell"
     app_name: Optional[str] = None
+    # Invitation ID for a newly created nested CLI waiting to auto-accept via terminal_link.
+    link_creation_id: Optional[str] = None
 
     @property
     def stationed_agent_ids(self) -> list:
@@ -1637,6 +1639,7 @@ def restore_persisted_terminals(create_session, root_id: str = "primary") -> lis
                 pass
             return False
         command = str(meta.get("command") or getattr(session, "command", "") or "")
+        link_creation_id = getattr(session, "_laintas_link_creation_id", None)
         try:
             register_terminal(
                 session, command, 0, name=name,
@@ -1647,6 +1650,7 @@ def restore_persisted_terminals(create_session, root_id: str = "primary") -> lis
                 persistent=True,
                 kind=meta.get("kind"),
                 app_name=meta.get("app_name") or None,
+                link_creation_id=link_creation_id,
             )
         except Exception as exc:
             try:
@@ -1879,7 +1883,8 @@ def register_terminal(session, command: str, depth: int, name: str = None,
                       retain_completed: bool = False,
                       persistent: bool = True,
                       kind: str = None,
-                      app_name: str = None) -> str:
+                      app_name: str = None,
+                      link_creation_id: str = None) -> str:
     """Register a terminal under one parent; names are never replaced implicitly."""
     global _terminal_registry, _terminal_counter
     if name != "term0":
@@ -1929,6 +1934,7 @@ def register_terminal(session, command: str, depth: int, name: str = None,
             persistent=bool(persistent),
             kind="",
             app_name=app_name or None,
+            link_creation_id=link_creation_id,
         )
         import terminal_persistence
         info.kind = kind or terminal_persistence.infer_kind(command, app_name or "")
@@ -2087,6 +2093,7 @@ def set_terminal_model_selection(name: str, model: str = "",
             str(provider or "").strip() or None
             if terminal.model_override else None
         )
+        _maybe_persist_terminal(terminal)
         return True
 
 
@@ -2150,6 +2157,7 @@ def set_dialog_agent_for_terminal(name: str, agent_id: str) -> bool:
         if agent_scope_terminal(agent) != terminal.name:
             return False
         terminal.dialog_agent_id = agent.id
+        _maybe_persist_terminal(terminal)
         return True
 
 
@@ -2189,9 +2197,11 @@ def rename_terminal(old_name: str, new_name: str) -> bool:
             _trigger_scan_cursors[new_name] = old_cursor
         info.name = new_name
         _terminal_registry[new_name] = info
+        reparented_children = []
         for child in _terminal_registry.values():
             if child.parent_terminal == old_name:
                 child.parent_terminal = new_name
+                reparented_children.append(child)
         for agent in get_all_agents():
             changed = False
             if agent.stationed_terminal == old_name:
@@ -2214,6 +2224,8 @@ def rename_terminal(old_name: str, new_name: str) -> bool:
         if old_name != new_name:
             _forget_persisted_terminal(old_name)
             _maybe_persist_terminal(_terminal_registry.get(new_name))
+            for child in reparented_children:
+                _maybe_persist_terminal(child)
     return True
 
 
@@ -2251,6 +2263,7 @@ def set_terminal_trigger(name: str, pattern: str, agent_id: str = None,
             info._trigger_last_match_ts = 0.0
             info._trigger_exited = False
             _trigger_scan_cursors.pop(name, None)
+        _maybe_persist_terminal(info)
     return True
 
 
@@ -2364,10 +2377,15 @@ def _scan_terminal_trigger_output(info: TerminalInfo) -> None:
     full = info.session.full_output
     previous = _trigger_scan_cursors.get(info.name, "")
     new_text = _terminal_snapshot_delta(previous, full)
+    debounce_ms = (
+        float(info.trigger_debounce_ms)
+        if getattr(info, "trigger_debounce_ms", None) is not None
+        else float(get_runtime_config("trigger_debounce_ms"))
+    )
+    debounce_s = max(0.0, debounce_ms) / 1000.0
     if not new_text:
         # No new output — check if debounce window has elapsed for buffered matches.
         now = time.time()
-        debounce_s = get_runtime_config("trigger_debounce_ms") / 1000.0
         if (info._trigger_buffer
                 and now - info._trigger_last_match_ts >= debounce_s):
             _dispatch_trigger_matches(info, info._trigger_buffer)
@@ -2378,7 +2396,11 @@ def _scan_terminal_trigger_output(info: TerminalInfo) -> None:
         pat = re.compile(info.trigger_pattern, re.IGNORECASE)
     except re.error:
         return
-    max_per_scan = int(get_runtime_config("trigger_max_per_scan"))
+    max_per_scan = max(
+        1,
+        int(getattr(info, "trigger_max_per_scan", None)
+            or get_runtime_config("trigger_max_per_scan")),
+    )
     now = time.time()
     for line in _strip_ansi(new_text).splitlines():
         match = pat.search(line)
@@ -2393,7 +2415,6 @@ def _scan_terminal_trigger_output(info: TerminalInfo) -> None:
             _dispatch_trigger_matches(info, info._trigger_buffer)
             info._trigger_buffer.clear()
     # Flush if debounce window has already elapsed since the last match.
-    debounce_s = get_runtime_config("trigger_debounce_ms") / 1000.0
     if (info._trigger_buffer
             and now - info._trigger_last_match_ts >= debounce_s):
         _dispatch_trigger_matches(info, info._trigger_buffer)
@@ -2442,6 +2463,11 @@ def _trigger_scanner_loop() -> None:
                             "returncode": info.returncode,
                             "pattern": info.trigger_pattern,
                         })
+            if info.name == "term0":
+                # Never auto-unregister the root terminal: doing so cascades and
+                # kills every child terminal before _ensure_term0_alive() can
+                # replace term0's shell in place.
+                continue
             if (not info.retain_completed
                     or now - info.completed_at >= _COMPLETED_TERMINAL_RETENTION_SECONDS):
                 if get_terminal(info.name) is info:
@@ -4397,6 +4423,28 @@ def get_all_agents() -> list:
                       key=lambda a: (a.role != "primary", a.created_at, a.id))
 
 
+def is_nested_proxy_agent(agent) -> bool:
+    """True for a child-CLI agent imported into the parent registry.
+
+    These are pointers such as ``notes/primary``, not members of the parent
+    team. Work is assigned through the terminal they live in.
+    """
+    if agent is None:
+        return False
+    if getattr(agent, "remote_terminal", None) or getattr(agent, "remote_agent", None):
+        return True
+    return "/" in str(getattr(agent, "id", "") or "")
+
+
+def host_team_agents() -> list:
+    """Parent-team identities: primary, scout, foreman, and local hires."""
+    return [agent for agent in get_all_agents() if not is_nested_proxy_agent(agent)]
+
+
+def host_team_ids() -> set:
+    return {agent.id for agent in host_team_agents()}
+
+
 def get_pool_agents() -> list:
     """Return undeployed pool agents (role='pool', no current shell lease).
 
@@ -5046,6 +5094,9 @@ def station_agent(agent_id: str, terminal_name: str) -> bool:
                   if term.dialog_agent_id else None)
         if dialog is None or agent_scope_terminal(dialog) != terminal_name:
             term.dialog_agent_id = agent_id
+        _maybe_persist_terminal(term)
+        if old_terminal_name and old_terminal_name != terminal_name:
+            _maybe_persist_terminal(_terminal_registry.get(old_terminal_name))
     # Deployment metadata is durable only for explicitly hired employees.
     # Temporary children and the primary agent have separate session state;
     # persisting them here would leak one JSON file per spawned task.
@@ -5073,6 +5124,8 @@ def unstation_agent(agent_id: str, *, persist: bool = True) -> None:
                     term.stationed_agent_id = None
                 if term.dialog_agent_id == agent_id:
                     term.dialog_agent_id = None
+                if persist:
+                    _maybe_persist_terminal(term)
             agent.stationed_terminal = None
             agent.deployment_terminal = None
             if agent.role == "deployed":
@@ -9569,16 +9622,26 @@ def get_terminals_snapshot(state: dict = None) -> str:
     alive_rendered = False
     if alive:
         for t in alive:
-            buf = _term_buffer_lines(t.session.full_output or "")
+            raw_text = t.session.full_output or ""
+            buf = _term_buffer_lines(raw_text)
             buf_len = len(buf)
             start, is_live, height = _term_viewport(state, t.name, buf_len)
             entry = store.setdefault(t.name, {})
-            last_len = int(entry.get("last_len") or 0)
+            total = getattr(t.session, "output_total", None)
+            if isinstance(total, int):
+                sig = ("total", total)
+            else:
+                sig = ("raw", len(raw_text), raw_text[-256:])
             # Live viewport: only inject when new output arrived; a frozen window
             # is always injected because the reader asked to see history.
-            if is_live and buf_len == last_len:
+            # Using a monotonic output signature avoids freezing when buf_len
+            # reaches the terminal_buffer_lines cap.
+            if is_live and (entry.get("last_sig") == sig
+                            or (buf_len == 0 and entry.get("last_sig") is None)):
+                entry["last_sig"] = sig
                 continue
             entry["last_len"] = buf_len
+            entry["last_sig"] = sig
             injected = True
             alive_rendered = True
             window = buf[start:start + height]

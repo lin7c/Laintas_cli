@@ -36,6 +36,7 @@ _token: str = ""
 _agent_id: str = "primary"
 _registry = None
 _our_request_ids: set[str] = set()
+_request_agents: dict[str, str] = {}
 _request_ids_lock = threading.Lock()
 
 
@@ -157,9 +158,12 @@ def _install_event_intercept(registry) -> None:
             if is_ours:
                 prepared = []
                 saw_final = False
+                with _request_ids_lock:
+                    agent_for = _request_agents.get(req_id) or _agent_id
                 for raw in events:
                     event = dict(raw)
                     event.setdefault("reqId", req_id)
+                    event.setdefault("agent_id", agent_for)
                     event.setdefault("meta", {})
                     prepared.append(event)
                     saw_final = saw_final or event.get("type") == "final"
@@ -167,6 +171,7 @@ def _install_event_intercept(registry) -> None:
                 if saw_final:
                     with _request_ids_lock:
                         _our_request_ids.discard(req_id)
+                        _request_agents.pop(req_id, None)
         try:
             return orig(events, req_id=req_id)
         except TypeError:
@@ -495,7 +500,14 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         (getattr(registry, "terminal_meta", None) or {}).get("name")
         if registry and getattr(registry, "depth", 0) > 0 else cli._LOCAL_TERMINAL_NAME
     ) or cli._LOCAL_TERMINAL_NAME
-    if service is not None:
+    requested = str((body or {}).get("kind") or "cli").strip().lower()
+    if requested in {"nested_cli", "cli", "laintas", ""}:
+        requested = "cli"
+    elif requested in {"shell", "bash"}:
+        requested = "shell"
+    else:
+        return 400, {"error": "kind must be 'cli' (a nested laintas-cli terminal) or 'shell'"}
+    if requested == "cli" and service is not None:
         lain_cmd = cli._build_connected_subterminal_cmd(
             name,
             registry.agent_id if registry else None,
@@ -505,7 +517,15 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         )
         command = "laintas-cli"
         kind = "nested_cli"
+    elif requested == "cli" and service is None:
+        return 503, {"error": "A CLI terminal needs the terminal-link service. Create a shell with kind=shell instead."}
     else:
+        if invitation is not None and service is not None:
+            try:
+                service.release(name)
+            except Exception:
+                pass
+            invitation = None
         lain_cmd = cli.DEFAULT_SHELL
         command = cli.DEFAULT_SHELL
         kind = "shell"
@@ -518,12 +538,18 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         if not sub.is_alive():
             raise RuntimeError("Terminal did not start")
         sub.read_output(timeout=0.1)
-        runtime.register_terminal(
-            sub, command, 0, name=name,
-            parent_terminal="term0",
-            kind=kind)
+        reg_kwargs = {
+            "name": name,
+            "parent_terminal": "term0",
+            "kind": kind,
+        }
         if invitation is not None:
-            runtime.get_terminal(name).link_creation_id = invitation["id"]
+            reg_kwargs["link_creation_id"] = invitation["id"]
+        runtime.register_terminal(sub, command, 0, **reg_kwargs)
+        if invitation is not None:
+            term_info = runtime.get_terminal(name)
+            if term_info is not None:
+                term_info.link_creation_id = invitation["id"]
     except BaseException as exc:
         if sub is not None:
             try:
@@ -997,8 +1023,13 @@ def _roster_payload() -> dict:
         import agent_loop as runtime
     except Exception:
         return {"app": "host", "source": "host", "agents": [], "terminals": []}
+    listing = runtime.host_team_agents() if hasattr(runtime, "host_team_agents") else [
+        agent for agent in runtime.get_all_agents()
+        if not (getattr(agent, "remote_terminal", None)
+                or getattr(agent, "remote_agent", None)
+                or "/" in str(getattr(agent, "id", "") or ""))]
     agents = []
-    for agent in runtime.get_all_agents():
+    for agent in listing:
         profile = getattr(agent, "profile", None)
         deployment = None
         try:
@@ -1038,6 +1069,41 @@ def _roster_payload() -> dict:
     return {"app": "host", "source": "host", "agents": agents, "terminals": terminals}
 
 
+def send_host_terminal_input(body: dict) -> tuple[int, dict]:
+    """Type into a host terminal through session.send_keys."""
+    name = str((body or {}).get("name") or "").strip()
+    raw = (body or {}).get("text")
+    if not name:
+        return 400, {"error": "name is required"}
+    if not isinstance(raw, str):
+        return 400, {"error": "text must be a string"}
+    if raw == "":
+        return 400, {"error": "text is required"}
+    try:
+        import agent_loop as runtime
+    except Exception as exc:
+        return 503, {"error": "runtime unavailable: %s" % exc}
+    term = runtime.get_terminal(name)
+    if term is None:
+        return 404, {"error": "unknown terminal '%s'" % name}
+    kind = str(getattr(term, "kind", "") or "shell")
+    if kind == "app":
+        return 400, {"error": "the application process is not a workplace terminal"}
+    session = getattr(term, "session", None)
+    underlying = getattr(session, "underlying", None)
+    target = underlying if underlying is not None else session
+    if target is None or not hasattr(target, "send_keys"):
+        return 409, {"error": "this terminal has no input stream"}
+    if hasattr(target, "is_alive") and not target.is_alive():
+        return 409, {"error": "this terminal is not live"}
+    payload = raw if raw.endswith("\n") else raw + "\n"
+    try:
+        target.send_keys(payload)
+    except Exception as exc:
+        return 502, {"error": "could not write to the terminal: %s" % exc}
+    return 200, {"ok": True, "name": name, "kind": kind}
+
+
 def _transcript_payload(agent_id: str = "primary") -> dict:
     try:
         import agent_loop as runtime
@@ -1065,7 +1131,16 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "laintas-host-bridge/1.0"
 
     def log_message(self, fmt, *args):
-        sys.stderr.write("host-bridge: %s\n" % (fmt % args))
+        # Polling from com would otherwise flood the parent REPL.
+        message = fmt % args
+        verbose = str(os.environ.get("LAINTAS_BRIDGE_LOG") or "").strip().lower() in {"1", "true", "yes", "on"}
+        code = 0
+        try:
+            code = int(str(args[-1]).split()[0]) if args else 0
+        except (TypeError, ValueError, IndexError):
+            code = 0
+        if verbose or code >= 400:
+            sys.stderr.write("host-bridge: %s\n" % message)
 
     def _json(self, status: int, body) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -1149,6 +1224,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/local-term":
             status, payload = create_host_terminal(self._read_json())
             return self._json(status, payload)
+        if path == "/api/local-terminal-input":
+            status, payload = send_host_terminal_input(self._read_json())
+            return self._json(status, payload)
         if path == "/api/local-agent-update":
             status, payload = update_host_agent(self._read_json())
             return self._json(status, payload)
@@ -1174,7 +1252,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(403, {"error": f"kind '{kind}' is not available on the host bridge"})
         refresh_host_session(registry)
         req_id = body.get("reqId") or body.get("id") or f"host-{secrets.token_hex(8)}"
-        payload = body.get("payload") or {}
+        payload = dict(body.get("payload") or {})
+        if kind == "chat":
+            payload["agent_id"] = agent_id
         _install_event_intercept(registry)
         is_control = kind in getattr(registry, "REMOTE_CONTROL_KINDS", ())
         executor = (getattr(registry, "_remote_control_executor", None) if is_control
@@ -1186,7 +1266,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(429, {"error": "host runtime is busy"})
         with _request_ids_lock:
             _our_request_ids.add(req_id)
-        msg = {"reqId": req_id, "kind": kind, "payload": payload}
+            _request_agents[req_id] = agent_id
+        msg = {"reqId": req_id, "kind": kind, "payload": payload, "agent_id": agent_id}
         try:
             executor.submit(
                 registry._run_bounded_remote, msg,
@@ -1197,6 +1278,7 @@ class Handler(BaseHTTPRequestHandler):
         except RuntimeError:
             with _request_ids_lock:
                 _our_request_ids.discard(req_id)
+                _request_agents.pop(req_id, None)
             return self._json(503, {"error": "host executor is shutting down"})
         self._json(200, {"ok": True, "reqId": req_id})
 
