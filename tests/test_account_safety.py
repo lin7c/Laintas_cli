@@ -280,7 +280,7 @@ def test_local_term_works_when_pairing_service_is_unavailable(monkeypatch):
         cli._cmd_term(['/term', 'local'], None, None)
     create.assert_called_once_with(cli.DEFAULT_SHELL, use_tmux=False)
     sub.start.assert_called_once()
-    register.assert_called_once_with(sub, cli.DEFAULT_SHELL, 0, name='local', parent_terminal='term0')
+    register.assert_called_once_with(sub, cli.DEFAULT_SHELL, 0, name='local', parent_terminal='term0', kind='shell')
     connected.assert_not_called()
     assert 'Created local shell' in str(printed.call_args)
 

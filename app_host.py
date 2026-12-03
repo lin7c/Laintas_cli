@@ -95,6 +95,11 @@ def project_manifest_dir(cwd: str) -> Path:
     return Path(cwd) / ".laintas" / "apps"
 
 
+def bundled_manifest_dir() -> Path:
+    """In-tree applications shipped with this CLI (for example studio)."""
+    return Path(__file__).resolve().parent / "bundled_apps"
+
+
 def _ensure_private_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     try:
@@ -492,7 +497,9 @@ def discover_manifests(cwd: str) -> tuple[dict[str, AppManifest], list[str]]:
     """
     found: dict[str, AppManifest] = {}
     problems: list[str] = []
-    for scope, directory in (("user", user_manifest_dir()),
+    # Builtin first, then user, then project: later scopes shadow earlier ones.
+    for scope, directory in (("builtin", bundled_manifest_dir()),
+                             ("user", user_manifest_dir()),
                              ("project", project_manifest_dir(cwd))):
         try:
             files = sorted(directory.glob("*.json"))
@@ -586,6 +593,11 @@ def _load_trust() -> dict:
 
 
 def is_trusted(manifest: AppManifest) -> bool:
+    # Shipped applications are part of this CLI; they do not go through
+    # the /app trust prompt. A project or user file of the same name is a
+    # different scope and still needs trust.
+    if getattr(manifest, "scope", "") == "builtin":
+        return True
     record = _load_trust().get(manifest.name)
     return isinstance(record, dict) and record.get("digest") == manifest.digest()
 

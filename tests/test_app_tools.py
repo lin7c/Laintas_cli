@@ -57,20 +57,24 @@ class AppListTests(_AppToolBase):
         ctx = self._ctx()
         result = tools._bi_app_list({}, ctx)
         self.assertTrue(result["ok"])
-        names = [app["name"] for app in result["apps"]]
-        self.assertEqual(names, ["demo"])
-        entry = result["apps"][0]
+        apps = {app["name"]: app for app in result["apps"]}
+        self.assertIn("demo", apps)
+        self.assertIn("studio", apps)
+        entry = apps["demo"]
         self.assertEqual(entry["scope"], "project")
         self.assertFalse(entry["trusted"])
         self.assertFalse(entry["running"])
         self.assertEqual(entry["persistence"], "none")
+        self.assertEqual(apps["studio"]["scope"], "builtin")
+        self.assertTrue(apps["studio"]["trusted"])
         self.assertTrue(any("broken.json" in p for p in result["problems"]))
 
     def test_marks_running_and_trusted_state(self):
         manifest = app_host.discover_manifests(str(self.work))[0]["demo"]
         app_host.trust(manifest)
         ctx = self._ctx(get_terminal=lambda name: _alive_app_terminal("demo"))
-        entry = tools._bi_app_list({}, ctx)["apps"][0]
+        apps = {app["name"]: app for app in tools._bi_app_list({}, ctx)["apps"]}
+        entry = apps["demo"]
         self.assertTrue(entry["trusted"])
         self.assertTrue(entry["running"])
 

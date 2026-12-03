@@ -16914,7 +16914,8 @@ def _account_restart_args(user_id: str, *, returning=True) -> list:
     flags = {"--account-return"}
     if returning:
         values.update({"--execute", "-e", "--session-id", "--app", "--app-state",
-                       "--app-launch-id", "--app-options", "--agent-id", "--agent-name"})
+                       "--app-launch-id", "--app-options", "--launch-app",
+                       "--agent-id", "--agent-name"})
         flags.update({"--resume", "--continue", "--monitor-only", "--acp"})
     source = sys.argv[1:]
     index = 0
@@ -23973,6 +23974,11 @@ _HOSTED_APP: dict = {}
 # Launches this process started, by application name: {"state_dir", "launch_id"}.
 _APP_LAUNCHES: dict = {}
 
+# Hosted applications (studio and other manifests) open the cockpit once
+# the topology is up, so launch goes straight into the multi-agent UI.
+_OPEN_APP_COCKPIT = False
+_TERMINALS_SAVED = False
+
 
 def _can_open_graphical_browser() -> bool:
     # BROWSER is the standard way an environment names its own opener; one
@@ -24036,6 +24042,177 @@ def _report_app_runtime(app: str, runtime: dict, *, open_url: bool) -> None:
     else:
         console.print(f"[yellow]{escape(label)} is not ready after waiting; "
                       f"/t to look at sub-terminal [bold]{escape(app)}[/bold].[/yellow]")
+
+
+def _create_restored_terminal_session(record: dict, agent_registry=None):
+    """Respawn one persisted terminal's process; the caller registers it."""
+    import terminal_persistence
+    kind = record.get("kind") or terminal_persistence.infer_kind(
+        record.get("command") or "", record.get("app_name") or "")
+    last_cwd = str(record.get("last_cwd") or "") or None
+    if last_cwd and not os.path.isdir(last_cwd):
+        last_cwd = os.getcwd()
+    if kind == terminal_persistence.KIND_APP:
+        app = record.get("app_name") or record.get("name")
+        manifests, _problems = app_host.discover_manifests(last_cwd or os.getcwd())
+        manifest = manifests.get(app)
+        if manifest is None:
+            raise RuntimeError(f"application '{app}' is no longer registered")
+        if not app_host.is_trusted(manifest):
+            raise RuntimeError(f"application '{app}' is not trusted")
+        persistent = manifest.persistence == app_host.PERSISTENCE_WORKSPACE
+        directory, state = app_host.ensure_state(
+            app, last_cwd or os.getcwd(), persistent)
+        parent = None
+        if agent_registry is not None:
+            parent = getattr(agent_registry, "agent_id", None)
+        sub, launch_id = _spawn_app_terminal(
+            record.get("name") or app, app, directory, state, {},
+            remote_parent_id=parent, cwd=last_cwd, register=False)
+        _APP_LAUNCHES[app] = {"state_dir": directory, "launch_id": launch_id}
+        return sub
+    if kind == terminal_persistence.KIND_NESTED_CLI:
+        parent = None
+        if agent_registry is not None:
+            parent = getattr(agent_registry, "agent_id", None)
+        cmd = _build_connected_subterminal_cmd(
+            record.get("name"),
+            parent,
+            parent_terminal=record.get("parent_terminal") or "term0",
+            cwd=last_cwd,
+        )
+        sub = SubTerminalSession(cmd, use_tmux=False)
+        sub.start()
+        time.sleep(0.1)
+        if not sub.is_alive():
+            sub.close()
+            raise RuntimeError(f"could not restore nested CLI '{record.get('name')}'")
+        sub.read_output(timeout=0.1)
+        return sub
+    command = record.get("command") or DEFAULT_SHELL
+    if last_cwd:
+        sub = InteractiveSession(
+            command, timeout=0, stream_output=False, persistent=True, cwd=last_cwd)
+    else:
+        sub = SubTerminalSession(command, use_tmux=False)
+    try:
+        sub.start()
+        time.sleep(0.08)
+        if not sub.is_alive():
+            raise RuntimeError("shell exited during restore")
+        sub.read_output(timeout=0.1)
+        if last_cwd:
+            try:
+                setattr(sub, "_laintas_last_cwd", last_cwd)
+            except Exception:
+                pass
+        return sub
+    except BaseException:
+        try:
+            sub.close()
+        except Exception:
+            pass
+        raise
+
+
+def _save_terminals_once() -> None:
+    """Persist the live terminal tree (and hired employees) once, before teardown."""
+    global _TERMINALS_SAVED
+    if _TERMINALS_SAVED:
+        return
+    try:
+        import agent_loop as runtime
+        import agent_persistence
+        if runtime.terminal_persistence_enabled():
+            for agent in runtime.get_all_agents():
+                if agent.state.get("_persisted_employee"):
+                    try:
+                        agent_persistence.save_agent_state(agent)
+                    except Exception:
+                        pass
+            runtime.save_persisted_terminals()
+            _TERMINALS_SAVED = True
+    except Exception:
+        pass
+
+
+def _open_app_cockpit(agent_registry: Optional[AgentRegistry], session: dict) -> None:
+    """Open the operational agents+terminals view for a hosted application."""
+    import agent_loop as runtime
+    from station_service import service_for
+    from station_ui import show_station
+
+    manifest = (_HOSTED_APP or {}).get("manifest")
+    title = getattr(manifest, "name", None) or (_HOSTED_APP or {}).get("name") or "app"
+    agents = runtime.get_all_agents()
+    terminals = runtime.get_all_terminals()
+    console.print(Panel(
+        f"[bold]{escape(str(title))}[/bold] is ready.\n"
+        f"{len(agents)} agents, {len(terminals)} terminals "
+        f"(including this process's term0).\n"
+        f"Agents and sub-terminals are listed together. Enter opens a terminal "
+        f"or an agent. [bold]v[/bold] cycles the view. Esc returns to the prompt; "
+        f"@name assigns work. /term creates another sub-terminal, /station "
+        f"reopens this cockpit, /agents is the read-only roster.",
+        title="Studio", border_style="cyan"))
+    if not sys.stdin.isatty():
+        return
+    manager = get_current_agent()
+    if manager is None:
+        return
+    events = (lambda items: agent_registry._push_events(items)) if (
+        agent_registry and getattr(agent_registry, "agent_id", None)) else None
+    selected_key = ""
+    while True:
+        outcome = show_station(service_for(runtime), owner_id=manager.id,
+                               deps=get_loop_deps(), session=session,
+                               create_terminal=_station_terminal_factory,
+                               events_cb=events, initial_key=selected_key)
+        if outcome.action != "open" or outcome.item is None:
+            break
+        selected_key = outcome.item.key
+        if selected_key.startswith("terminal:"):
+            terminal = get_terminal(outcome.item.payload.name)
+            if terminal and terminal.session and terminal.session.is_alive():
+                enter_session(terminal.session, display_name=terminal.name,
+                              display_cmd=terminal.command)
+        else:
+            _cmd_agents(["/agents", outcome.item.payload.id], session,
+                        agent_registry=agent_registry)
+
+
+def _launch_app_from_flag(name: str, agent_registry: Optional[AgentRegistry]) -> None:
+    """Top-level entry: start a named /app and open its sub-terminal."""
+    name = str(name or "").strip()
+    if not name:
+        return
+    manifests, problems = app_host.discover_manifests(os.getcwd())
+    for problem in problems:
+        console.print(f"[yellow]Skipped {escape(problem)}[/yellow]")
+    manifest = manifests.get(name)
+    if manifest is None:
+        console.print(f"[red]No application named '{escape(name)}'. /app list[/red]")
+        return
+    if not app_host.is_trusted(manifest):
+        console.print(
+            f"[yellow]'{escape(name)}' is not trusted, or its manifest changed. "
+            f"Review it with /app trust {escape(name)}.[/yellow]")
+        return
+    existing = get_terminal(name)
+    already = bool(existing is not None and app_host.is_app_terminal(existing, name)
+                   and existing.session is not None and existing.session.is_alive())
+    if not already:
+        runtime = _launch_app_subterminal(
+            name, persistent=manifest.persistence == app_host.PERSISTENCE_WORKSPACE,
+            options={}, agent_registry=agent_registry, open_url=False, wait=True)
+        if not runtime or runtime.get("status") not in {"ready", "launching"}:
+            return
+        existing = get_terminal(name)
+    if existing and existing.session and existing.session.is_alive() and sys.stdin.isatty():
+        console.print(
+            f"[dim]Entering {escape(name)}. Esc or exit returns to the main CLI.[/dim]")
+        enter_session(existing.session, display_name=existing.name,
+                      display_cmd=existing.command)
 
 
 def _launch_app_subterminal(app: str, *, persistent: bool, options: dict,
@@ -24131,7 +24308,8 @@ def _subterminal_exit_details(sub) -> dict:
 def _spawn_app_terminal(name: str, app: str, directory, state: dict, options: dict, *,
                         remote_parent_id: Optional[str] = None, depth: int = 1,
                         env: Optional[dict] = None, cwd: Optional[str] = None,
-                        use_tmux: Optional[bool] = None) -> tuple:
+                        use_tmux: Optional[bool] = None,
+                        register: bool = True) -> tuple:
     """Start and register one application sub-terminal. Returns (session, launch_id).
 
     The nested CLI reports back through the runtime file in ``directory``
@@ -24154,12 +24332,13 @@ def _spawn_app_terminal(name: str, app: str, directory, state: dict, options: di
     if not sub.is_alive():
         raise RuntimeError(f"could not start sub-terminal '{name}'")
     sub.read_output(timeout=0.1)
-    try:
-        register_terminal(sub, app_host.terminal_command(name), 0, name=name,
-                          parent_terminal="term0")
-    except Exception as exc:
-        sub.close()
-        raise RuntimeError(f"could not register sub-terminal '{name}': {exc}") from exc
+    if register:
+        try:
+            register_terminal(sub, app_host.terminal_command(name), 0, name=name,
+                              parent_terminal="term0", kind="app", app_name=app)
+        except Exception as exc:
+            sub.close()
+            raise RuntimeError(f"could not register sub-terminal '{name}': {exc}") from exc
     return sub, launch_id
 
 
@@ -24428,6 +24607,17 @@ def _app_start_in_process(name: str, agent_registry: AgentRegistry, session: dic
               "app_url": manifest.app_url,
               "open_url": bridge_open_url, "token": bridge_token,
               "agent_id": agent_id, "message": msg}
+    global _OPEN_APP_COCKPIT
+    _OPEN_APP_COCKPIT = True
+    try:
+        import agent_loop as _studio_rt
+        n_agents = len(_studio_rt.get_all_agents())
+        n_terms = len(_studio_rt.get_all_terminals())
+        console.print(
+            f"[dim]Roster: {n_agents} agents, {n_terms} terminals. "
+            "The cockpit opens next so you can see and manage both.[/dim]")
+    except Exception:
+        pass
     if manifest.command:
         from pathlib import Path
         log_path = Path(state_dir) / "app.log"
@@ -24528,10 +24718,10 @@ def _app_session_start_in_process(name: str, options: dict,
 def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
     """/app list | start <name> | stop <name> | trust <name> | revoke <name>
 
-    Any application described by a manifest (~/.laintas/apps/*.json, or the
-    project's .laintas/apps/*.json) runs the way Helpwow does: in its own
-    sub-terminal, with its own agent. Helpwow itself is not one of them — it
-    has /helpwo.
+    Any application described by a manifest (bundled studio, ~/.laintas/apps/*.json,
+    or the project's .laintas/apps/*.json) runs the way Helpwow does: in its
+    own sub-terminal, with its own agent. Helpwow itself is not one of them —
+    it has /helpwo. `laintas-cli --launch-app studio` starts studio directly.
     """
     sub = parts[1].lower() if len(parts) >= 2 else "list"
     name = parts[2] if len(parts) >= 3 else ""
@@ -24539,7 +24729,8 @@ def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
 
     if sub == "list":
         if not manifests:
-            console.print("[dim]No applications registered. Add a manifest to "
+            console.print("[dim]No applications registered. The shipped studio "
+                          "app should appear here; add your own manifest to "
                           f"{app_host.user_manifest_dir()} or ./.laintas/apps/.[/dim]")
             console.print('[dim]  {"name": "myapp", "description": "…", '
                           '"command": "node server.js", "prompt": "…", '
@@ -24727,7 +24918,8 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                     sub, "laintas-cli" if service is not None else DEFAULT_SHELL, 0, name=name,
                     # Registry keys are local to this CLI; parent_identity
                     # is the public name passed to the nested process.
-                    parent_terminal="term0")
+                    parent_terminal="term0",
+                    kind="nested_cli" if service is not None else "shell")
                 if invitation is not None:
                     get_terminal(name).link_creation_id = invitation["id"]
             except BaseException as exc:
@@ -31429,6 +31621,8 @@ def main():
             _persist_session_state(
                 agent_state, chat_history, _session_start_cwd,
                 current_live_session, tasks=_active_task_export())
+        if args.depth == 0:
+            _save_terminals_once()
         stop_trigger_scanner()
         _terminal_agents.close()
         close_all_terminals()
@@ -31498,6 +31692,23 @@ def main():
     except Exception as _e:
         console.print(f"[dim yellow]term0 bash session init failed: {_e}[/dim yellow]")
         _term0_session = None
+
+    if args.depth == 0 and get_terminal("term0") is not None:
+        try:
+            import agent_loop as _persist_rt
+            _persist_rt.set_terminal_persistence_enabled(True)
+            restored = _persist_rt.restore_persisted_terminals(
+                lambda record, _reg=agent_registry: _create_restored_terminal_session(
+                    record, _reg))
+            if restored:
+                console.print(
+                    f"[dim]Restored {len(restored)} sub-terminal"
+                    f"{'s' if len(restored) != 1 else ''}: "
+                    f"{escape(', '.join(restored))}[/dim]")
+        except Exception as _restore_exc:
+            console.print(
+                f"[dim yellow]Could not restore sub-terminals: "
+                f"{escape(str(_restore_exc))}[/dim yellow]")
 
     try:
         import agent_loop as _term_runtime
@@ -31569,6 +31780,9 @@ def main():
     if args.app and args.app_state and args.depth > 0:
         _bootstrap_hosted_app(args, agent_registry, session)
 
+    if args.depth == 0 and getattr(args, "launch_app", None):
+        _launch_app_from_flag(args.launch_app, agent_registry)
+
     # A task named at launch is the session's first message, submitted the
     # way a typed line is. Injected lines are not echoed, so show it.
     if _startup_first_message and args.depth == 0:
@@ -31584,6 +31798,15 @@ def main():
         # ── term0 health check ──
         _ensure_term0_alive()
         _report_detached_finish()
+        global _OPEN_APP_COCKPIT
+        if _OPEN_APP_COCKPIT:
+            _OPEN_APP_COCKPIT = False
+            try:
+                _open_app_cockpit(agent_registry, session)
+            except Exception as _cockpit_exc:
+                console.print(
+                    f"[dim yellow]Could not open the app cockpit: "
+                    f"{escape(str(_cockpit_exc))}[/dim yellow]")
         try:
             item = _get_input(str(_repl_cwd or paths.live_cwd()))
         except KeyboardInterrupt:

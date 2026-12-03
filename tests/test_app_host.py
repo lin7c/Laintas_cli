@@ -646,7 +646,7 @@ class CommandTests(_Home):
 
         registered = {}
 
-        def _register(sub, command, depth, name=None, parent_terminal=None):
+        def _register(sub, command, depth, name=None, parent_terminal=None, **_kw):
             registered.update(command=command, name=name)
             directory = app_host.state_dir("helpwo", str(self.work))
             launch_id = sub.command.split("--app-launch-id ")[1].split(" ")[0]

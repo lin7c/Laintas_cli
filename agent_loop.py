@@ -1473,6 +1473,11 @@ class TerminalInfo:
     # start an assignment, so they begin in the same directory the stationed
     # agent left behind rather than in the Python process cwd.
     last_cwd: Optional[str] = None
+    # Persist across CLI process restarts unless explicitly ephemeral.
+    persistent: bool = True
+    # shell | nested_cli | app — how to respawn this terminal after a restart.
+    kind: str = "shell"
+    app_name: Optional[str] = None
 
     @property
     def stationed_agent_ids(self) -> list:
@@ -1499,6 +1504,19 @@ _terminal_counter: int = 0
 # One ownership lock covers both terminal and agent registries. Terminal
 # teardown cascades into agents, while deployment mutates both structures.
 _registry_lock = threading.RLock()
+# Off until the top-level CLI enables it, so unit tests do not write the
+# account terminal registry as a side effect of register/unregister.
+_terminal_persist_enabled: bool = False
+
+
+def set_terminal_persistence_enabled(enabled: bool) -> None:
+    """Allow this process to read and write the on-disk terminal registry."""
+    global _terminal_persist_enabled
+    _terminal_persist_enabled = bool(enabled)
+
+
+def terminal_persistence_enabled() -> bool:
+    return bool(_terminal_persist_enabled)
 
 
 def add_debug_log(entry: DebugEntry) -> None:
@@ -1526,6 +1544,212 @@ def _persist_warn(context: str, exc: BaseException) -> None:
     except Exception:
         print(f"(persistence warning: {context}: {type(exc).__name__}: {exc})",
               file=sys.stderr)
+
+
+def _maybe_persist_terminal(info) -> None:
+    """Write one terminal into the registry when persistence is enabled."""
+    if not _terminal_persist_enabled or info is None:
+        return
+    try:
+        import terminal_persistence
+        record = terminal_persistence.serialize_terminal(info)
+        if record:
+            terminal_persistence.upsert_terminal(record)
+    except Exception as exc:
+        _persist_warn("save_terminal", exc)
+
+
+def _forget_persisted_terminal(name: str) -> None:
+    if not _terminal_persist_enabled or not name or name == "term0":
+        return
+    try:
+        import terminal_persistence
+        terminal_persistence.delete_terminal(name)
+    except Exception as exc:
+        _persist_warn("delete_terminal", exc)
+
+
+def save_persisted_terminals() -> bool:
+    """Snapshot every persistable live terminal to disk."""
+    if not _terminal_persist_enabled:
+        return False
+    try:
+        import terminal_persistence
+        records = []
+        with _registry_lock:
+            for info in _terminal_registry.values():
+                record = terminal_persistence.serialize_terminal(info)
+                if record:
+                    records.append(record)
+        return terminal_persistence.save_all(records)
+    except Exception as exc:
+        _persist_warn("save_persisted_terminals", exc)
+        return False
+
+
+def restore_persisted_terminals(create_session, root_id: str = "primary") -> list:
+    """Respawn persisted terminals in parent-first order, then rebind agents.
+
+    ``create_session(record)`` must return a started session (is_alive True)
+    or None/raise to skip that record. This function registers the session
+    and restores metadata; it does not start PTYs itself.
+    """
+    if not _terminal_persist_enabled:
+        return []
+    try:
+        import terminal_persistence
+        records = list(terminal_persistence.load_all())
+    except Exception as exc:
+        _persist_warn("load_persisted_terminals", exc)
+        return []
+
+    leftover = {}
+    for meta in records:
+        if not isinstance(meta, dict):
+            continue
+        name = str(meta.get("name") or "").strip()
+        if not name or name == "term0":
+            continue
+        leftover[name] = meta
+
+    restored: list[str] = []
+
+    def _restore_one(name: str, meta: dict, parent: str) -> bool:
+        if get_terminal(name) is not None:
+            return False
+        if parent and get_terminal(parent) is None:
+            return False
+        try:
+            session = create_session(meta)
+        except Exception as exc:
+            _persist_warn(f"respawn terminal {name}", exc)
+            return False
+        if session is None:
+            return False
+        try:
+            alive = bool(session.is_alive())
+        except Exception:
+            alive = False
+        if not alive:
+            try:
+                session.close()
+            except Exception:
+                pass
+            return False
+        command = str(meta.get("command") or getattr(session, "command", "") or "")
+        try:
+            register_terminal(
+                session, command, 0, name=name,
+                trigger=meta.get("trigger_pattern"),
+                trigger_agent_ids=list(meta.get("trigger_agent_ids") or []),
+                parent_terminal=parent or "term0",
+                retain_completed=bool(meta.get("retain_completed")),
+                persistent=True,
+                kind=meta.get("kind"),
+                app_name=meta.get("app_name") or None,
+            )
+        except Exception as exc:
+            try:
+                session.close()
+            except Exception:
+                pass
+            _persist_warn(f"register restored terminal {name}", exc)
+            return False
+        info = get_terminal(name)
+        if info is None:
+            return False
+        if meta.get("created_at"):
+            try:
+                info.created_at = float(meta["created_at"])
+            except (TypeError, ValueError):
+                pass
+        saved_index = meta.get("index")
+        try:
+            saved_index = int(saved_index)
+        except (TypeError, ValueError):
+            saved_index = None
+        if saved_index and saved_index > 0:
+            taken = {int(getattr(other, "index", 0) or 0)
+                     for other in _terminal_registry.values()
+                     if other.name != name}
+            if saved_index not in taken:
+                info.index = saved_index
+        if meta.get("dialog_agent_id"):
+            info.dialog_agent_id = str(meta["dialog_agent_id"])
+        if meta.get("model_override"):
+            info.model_override = str(meta["model_override"])
+        if meta.get("provider_override"):
+            info.provider_override = str(meta["provider_override"])
+        if meta.get("last_cwd"):
+            info.last_cwd = str(meta["last_cwd"])
+        if meta.get("trigger_debounce_ms") is not None:
+            try:
+                info.trigger_debounce_ms = float(meta["trigger_debounce_ms"])
+            except (TypeError, ValueError):
+                pass
+        _maybe_persist_terminal(info)
+        restored.append(name)
+        return True
+
+    safety = 0
+    while leftover and safety < 10000:
+        safety += 1
+        progress = False
+        for name, meta in list(leftover.items()):
+            parent = str(meta.get("parent_terminal") or "") or "term0"
+            if parent == name:
+                parent = "term0"
+            if parent in leftover:
+                continue
+            if parent != "term0" and get_terminal(parent) is None:
+                meta = dict(meta)
+                meta["parent_terminal"] = "term0"
+                leftover[name] = meta
+                parent = "term0"
+            _restore_one(name, meta, parent)
+            leftover.pop(name, None)
+            progress = True
+        if not progress:
+            for name, meta in list(leftover.items()):
+                _restore_one(name, meta, "term0")
+                leftover.pop(name, None)
+            break
+
+    reattach_employees_to_terminals(root_id)
+    return restored
+
+
+def reattach_employees_to_terminals(root_id: str = "primary") -> list:
+    """Apply pending home/station bindings once terminals exist again."""
+    attached: list[str] = []
+    root = get_agent(root_id)
+    root_home = agent_scope_terminal(root) or "term0"
+    with _registry_lock:
+        agents = list(_agent_registry.values())
+    for agent in agents:
+        if not agent.state.get("_persisted_employee"):
+            continue
+        pending_home = agent.state.pop("_pending_home_terminal", None)
+        if pending_home and get_terminal(pending_home) is not None:
+            agent.home_terminal = pending_home
+            agent.parent_terminal = pending_home
+        elif agent.home_terminal and get_terminal(agent.home_terminal) is None:
+            agent.home_terminal = root_home
+            agent.parent_terminal = root_home
+        pending_station = agent.state.pop("_pending_station_terminal", None)
+        if pending_station and get_terminal(pending_station) is not None:
+            try:
+                station_agent(agent.id, pending_station)
+            except Exception as exc:
+                _persist_warn(f"restation {agent.id}", exc)
+        try:
+            if agent.state.get("_persisted_employee"):
+                import agent_persistence
+                agent_persistence.save_agent_state(agent)
+        except Exception as exc:
+            _persist_warn("save_agent_state(reattach)", exc)
+        attached.append(agent.id)
+    return attached
 
 
 def clear_debug_logs() -> None:
@@ -1652,7 +1876,10 @@ def register_terminal(session, command: str, depth: int, name: str = None,
                       trigger: str = None, trigger_agent_id: str = None,
                       trigger_agent_ids: list = None,
                       parent_terminal: str = None,
-                      retain_completed: bool = False) -> str:
+                      retain_completed: bool = False,
+                      persistent: bool = True,
+                      kind: str = None,
+                      app_name: str = None) -> str:
     """Register a terminal under one parent; names are never replaced implicitly."""
     global _terminal_registry, _terminal_counter
     if name != "term0":
@@ -1699,7 +1926,13 @@ def register_terminal(session, command: str, depth: int, name: str = None,
             trigger_pattern=trigger or None,
             trigger_agent_ids=ids,
             retain_completed=bool(retain_completed),
+            persistent=bool(persistent),
+            kind="",
+            app_name=app_name or None,
         )
+        import terminal_persistence
+        info.kind = kind or terminal_persistence.infer_kind(command, app_name or "")
+        info.app_name = terminal_persistence.infer_app_name(command, app_name or "") or None
         if name == "term0":
             primaries = [
                 agent for agent in _agent_registry.values()
@@ -1714,12 +1947,17 @@ def register_terminal(session, command: str, depth: int, name: str = None,
                 info.stationed_agent_ids = [primary.id]
                 info.dialog_agent_id = primary.id
         _terminal_registry[name] = info
+        _maybe_persist_terminal(info)
     start_trigger_scanner()
     return name
 
 
-def unregister_terminal(name: str) -> bool:
-    """Recursively close a terminal, its descendants, and its deployed agents."""
+def unregister_terminal(name: str, *, forget_persisted: bool = True) -> bool:
+    """Recursively close a terminal, its descendants, and its deployed agents.
+
+    forget_persisted=True is a user close (/terminate): the terminal must not
+    come back after a restart. Process teardown passes False after saving.
+    """
     with _registry_lock:
         info = _terminal_registry.get(name)
         if info is None:
@@ -1730,7 +1968,7 @@ def unregister_terminal(name: str) -> bool:
             if child.parent_terminal == name
         ]
         for child_name in children:
-            unregister_terminal(child_name)
+            unregister_terminal(child_name, forget_persisted=forget_persisted)
 
         owned_agent_ids = list(info.stationed_agent_ids)
         for owned in list(_agent_registry.values()):
@@ -1755,8 +1993,11 @@ def unregister_terminal(name: str) -> bool:
             # undeployed hire whose home terminal closed. Deleting the
             # persisted file here made /hire less durable than it claimed.
             if agent.state.get("_persisted_employee"):
-                unstation_agent(agent_id)
-                if agent.home_terminal == name:
+                unstation_agent(agent_id, persist=forget_persisted)
+                # Only rewrite home membership when the user really closed
+                # this terminal. Process teardown must leave the last saved
+                # home/station intact so restore can put the employee back.
+                if forget_persisted and agent.home_terminal == name:
                     agent.home_terminal = info.parent_terminal
                     agent.parent_terminal = info.parent_terminal
                     try:
@@ -1801,13 +2042,14 @@ def unregister_terminal(name: str) -> bool:
                     pass
                 unregister_agent(scoped.id, delete_persisted=False)
                 continue
-            scoped.home_terminal = info.parent_terminal
-            scoped.parent_terminal = info.parent_terminal
-            if scoped.state.get("_persisted_employee"):
-                try:
-                    agent_persistence.save_agent_state(scoped)
-                except Exception as e:
-                    _persist_warn("save_agent_state(terminal close)", e)
+            if forget_persisted:
+                scoped.home_terminal = info.parent_terminal
+                scoped.parent_terminal = info.parent_terminal
+                if scoped.state.get("_persisted_employee"):
+                    try:
+                        agent_persistence.save_agent_state(scoped)
+                    except Exception as e:
+                        _persist_warn("save_agent_state(terminal close)", e)
 
         _terminal_registry.pop(name, None)
         _trigger_scan_cursors.pop(name, None)
@@ -1816,6 +2058,8 @@ def unregister_terminal(name: str) -> bool:
                 info.session.close()
             except Exception:
                 pass
+        if forget_persisted and name != "term0":
+            _forget_persisted_terminal(name)
     return True
 
 
@@ -1910,16 +2154,21 @@ def set_dialog_agent_for_terminal(name: str, agent_id: str) -> bool:
 
 
 def close_all_terminals() -> None:
-    """Close and remove ALL registered terminals (cascading cleanup)."""
+    """Close and remove ALL registered terminals (cascading cleanup).
+
+    This is process teardown, not a user close: persisted records are kept
+    so the next launch can restore them. Call save_persisted_terminals()
+    first on a clean shutdown.
+    """
     with _registry_lock:
         roots = [
             info.name for info in list(_terminal_registry.values())
             if info.parent_terminal is None
         ]
         for name in roots:
-            unregister_terminal(name)
+            unregister_terminal(name, forget_persisted=False)
         for name in list(_terminal_registry):
-            unregister_terminal(name)
+            unregister_terminal(name, forget_persisted=False)
         _trigger_scan_cursors.clear()
 
 
@@ -1962,6 +2211,9 @@ def rename_terminal(old_name: str, new_name: str) -> bool:
                 changed = True
             if changed and agent.state.get("_persisted_employee"):
                 agent_persistence.save_agent_state(agent)
+        if old_name != new_name:
+            _forget_persisted_terminal(old_name)
+            _maybe_persist_terminal(_terminal_registry.get(new_name))
     return True
 
 
@@ -3686,11 +3938,23 @@ def restore_persisted_employees(root_id: str = "primary") -> list:
             )
         except ValueError:
             return False
-        # Never re-grant a shell lease after a restart.
+        # Do not keep a lease from the previous process until the matching
+        # terminal has been respawned (reattach_employees_to_terminals).
+        intended_home = str(meta.get("home_terminal") or info.home_terminal or "")
+        intended_station = str(
+            meta.get("stationed_terminal")
+            or meta.get("deployment_terminal")
+            or info.stationed_terminal
+            or info.deployment_terminal
+            or "")
         info.deployment_terminal = None
         info.stationed_terminal = None
         if info.role == "deployed":
             info.role = "pool"
+        if intended_home:
+            info.state["_pending_home_terminal"] = intended_home
+        if intended_station:
+            info.state["_pending_station_terminal"] = intended_station
         home = info.home_terminal
         if home and get_terminal(home) is None:
             info.home_terminal = root_home
@@ -4793,7 +5057,7 @@ def station_agent(agent_id: str, terminal_name: str) -> bool:
     return True
 
 
-def unstation_agent(agent_id: str) -> None:
+def unstation_agent(agent_id: str, *, persist: bool = True) -> None:
     """Release a deployment lease without deleting the employee identity."""
     with _registry_lock:
         agent = _agent_registry.get(agent_id)
@@ -4816,7 +5080,7 @@ def unstation_agent(agent_id: str) -> None:
                 agent.status = "idle"
         else:
             agent = None
-    if agent is not None:
+    if agent is not None and persist:
         try:
             agent_persistence.save_agent_state(agent)
         except Exception as e:

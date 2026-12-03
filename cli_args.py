@@ -105,4 +105,7 @@ def build_parser():
     parser.add_argument("--app-state", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--app-launch-id", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--app-options", type=str, default=None, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--launch-app", type=str, default=None, metavar="NAME",
+        help="After startup, start the named /app (for example studio) and open it")
     return parser
