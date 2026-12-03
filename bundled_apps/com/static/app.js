@@ -92,7 +92,9 @@
     if (!panel || !trigger || panel.hidden) return;
     const appBox = els.app.getBoundingClientRect();
     const trig = trigger.getBoundingClientRect();
-    const gap = 10;
+    const bar = document.querySelector(".topbar");
+    const barBox = bar ? bar.getBoundingClientRect() : trig;
+    const gap = 8;
     const pad = 16;
     const width = panel.offsetWidth || Math.min(400, appBox.width - pad * 2);
     const triggerCenter = (trig.left + trig.right) / 2;
@@ -102,7 +104,9 @@
       : trig.left - appBox.left;
     const maxLeft = appBox.width - width - pad;
     left = Math.max(pad, Math.min(left, Math.max(pad, maxLeft)));
-    const top = trig.bottom - appBox.top + gap;
+    // Hang below the whole header so stacked controls in the topbar
+    // stay visible and clickable (session title sits above the workspace cue).
+    const top = barBox.bottom - appBox.top + gap;
     panel.style.top = `${Math.round(top)}px`;
     panel.style.left = `${Math.round(left)}px`;
   }
