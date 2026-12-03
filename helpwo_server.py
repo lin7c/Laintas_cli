@@ -580,6 +580,10 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
             return self._handle_local_pty(parsed)
         if path == "/api/local-runtime":
             return self._handle_local_runtime()
+        if path == "/api/local-roster":
+            return self._handle_local_roster()
+        if path == "/api/local-transcript":
+            return self._handle_local_transcript()
         if path.startswith("/api/local-proxy/"):
             return self._handle_local_proxy(parsed, "GET")
         if path == "/api/agents":
@@ -1168,6 +1172,68 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
     # run a command, and a CLI installed without the optional aiortc extra
     # cannot run one at all — on the very machine hosting the page.
 
+    def _handle_local_roster(self) -> None:
+        """Membership and status for a hosted application's team session."""
+        try:
+            import agent_loop as runtime
+        except Exception:
+            self._json(200, {
+                "app": (_app_profile or {}).get("name") or "",
+                "agents": [], "terminals": [],
+            })
+            return
+        agents = []
+        for agent in runtime.get_all_agents():
+            profile = getattr(agent, "profile", None)
+            deployment = runtime.agent_deployment_terminal(agent)
+            raw_status = str(getattr(agent, "status", "idle") or "idle")
+            busy = raw_status in {"queued", "running", "thinking", "waiting"} or (
+                getattr(agent, "active_assignment", None) is not None)
+            agents.append({
+                "id": agent.id,
+                "name": getattr(agent, "name", agent.id),
+                "title": getattr(profile, "title", "") or "",
+                "description": getattr(profile, "description", "") or "",
+                "profile": getattr(profile, "specialist_role", None),
+                "status": raw_status,
+                "role": getattr(agent, "role", ""),
+                "home_terminal": getattr(agent, "home_terminal", None),
+                "deployment_terminal": deployment,
+                "stationed_terminal": getattr(agent, "stationed_terminal", None),
+                "busy": busy,
+            })
+        terminals = []
+        for terminal in runtime.get_all_terminals():
+            name = getattr(terminal, "name", "")
+            if name == "term0":
+                continue
+            session = getattr(terminal, "session", None)
+            alive = bool(session is not None and session.is_alive())
+            terminals.append({
+                "name": name,
+                "command": getattr(terminal, "command", ""),
+                "parent": getattr(terminal, "parent_terminal", None),
+                "alive": alive,
+                "stationed_agent_id": getattr(terminal, "stationed_agent_id", None),
+                "last_cwd": getattr(terminal, "last_cwd", None),
+                "kind": getattr(terminal, "kind", "shell"),
+            })
+        self._json(200, {
+            "app": (_app_profile or {}).get("name") or "",
+            "agents": agents,
+            "terminals": terminals,
+        })
+
+    def _handle_local_transcript(self) -> None:
+        """Recent team-session turns from the hosted primary conversation."""
+        try:
+            import agent_loop as runtime
+            primary = runtime.get_agent("primary")
+        except Exception:
+            primary = None
+        history = getattr(primary, "chat_history", None) if primary is not None else None
+        self._json(200, {"messages": _flatten_transcript(history)})
+
     def _handle_local_runtime(self) -> None:
         """What this bridge can do — the frontend's topology negotiation.
 
@@ -1742,6 +1808,38 @@ def _server_port() -> int:
 def _local_root() -> Optional[Path]:
     return _local_root_ref
 
+
+
+def _flatten_transcript(history, limit: int = 80) -> list:
+    """Reduce a chat history to displayable user/assistant text turns."""
+    messages = []
+    for item in history or []:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        content = item.get("content")
+        text = ""
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            parts = []
+            for part in content:
+                if isinstance(part, str):
+                    parts.append(part)
+                elif isinstance(part, dict):
+                    if part.get("type") in {"text", "output_text"}:
+                        parts.append(str(part.get("text") or part.get("content") or ""))
+            text = "".join(parts)
+        text = text.strip()
+        if not text:
+            continue
+        entry = {"role": role, "content": text}
+        if item.get("message_kind"):
+            entry["kind"] = item["message_kind"]
+        messages.append(entry)
+    return messages[-limit:]
 
 def _effective_agent_id(registry: Any = None) -> str:
     reg = registry if registry is not None else _registry_ref

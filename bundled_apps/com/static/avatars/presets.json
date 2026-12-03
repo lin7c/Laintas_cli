@@ -1,0 +1,20 @@
+{
+  "styles": [
+    "ink",
+    "bloom",
+    "cedar",
+    "tide",
+    "ember",
+    "glen"
+  ],
+  "states": [
+    "idle",
+    "working",
+    "success"
+  ],
+  "labels": {
+    "idle": "Idle",
+    "working": "Working",
+    "success": "Complete"
+  }
+}

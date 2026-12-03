@@ -168,6 +168,7 @@
   },
   "data_dirs": [
     "default_skills",
+    "bundled_apps",
     "docs",
     "shell_probe",
     "extensions/issues"

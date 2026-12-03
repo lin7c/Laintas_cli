@@ -706,6 +706,10 @@ def spawn_app_process(command: str, *, cwd: str, env_extra: dict,
     """
     env = dict(os.environ)
     env.update({key: str(value) for key, value in env_extra.items()})
+    # Bundled app commands run in the user's workspace; these let them find
+    # files shipped next to the CLI without changing the user's cwd.
+    env.setdefault("LAINTAS_CLI_ROOT", str(Path(__file__).resolve().parent))
+    env.setdefault("LAINTAS_PYTHON", sys.executable)
     _ensure_private_dir(Path(log_path).parent)
     log = open(log_path, "ab", buffering=0)
     kwargs: dict = {"cwd": cwd, "env": env, "stdin": subprocess.DEVNULL,

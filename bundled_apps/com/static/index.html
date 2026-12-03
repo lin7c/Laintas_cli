@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>com</title>
+  <link rel="icon" href="/avatars/preset/ink/idle.svg" type="image/svg+xml">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">com</div>
+
+      <div class="session-head">
+        <button type="button" class="team-trigger" id="team-trigger" aria-expanded="false" aria-controls="team-panel" title="Open team">
+          <span class="avatar-stack" id="avatar-stack"></span>
+        </button>
+        <div class="session-titles">
+          <h1>Team session</h1>
+          <button type="button" class="workspace-cue" id="workspace-trigger" aria-expanded="false" aria-controls="workspace-panel">
+            <span id="workspace-cue-text">Everyone is idle</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="top-actions">
+        <button type="button" class="icon-btn" id="settings-trigger" aria-expanded="false" aria-controls="settings-panel" title="Settings">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"></circle>
+            <path d="M12 3v2m0 14v2M5.6 5.6l1.4 1.4m10 10 1.4 1.4M3 12h2m14 0h2M5.6 18.4 7 17m10-10 1.4-1.4"></path>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="overlay-layer" id="overlay-layer" hidden>
+      <div class="panel team-panel" id="team-panel" hidden role="dialog" aria-label="Team">
+        <div class="panel-head">
+          <h2>Team</h2>
+          <button type="button" class="icon-btn close-panel" data-close="team" aria-label="Close">×</button>
+        </div>
+        <ul class="team-list" id="team-list"></ul>
+      </div>
+
+      <div class="panel workspace-panel" id="workspace-panel" hidden role="dialog" aria-label="Workspace">
+        <div class="panel-head">
+          <h2>Workspace</h2>
+          <button type="button" class="icon-btn close-panel" data-close="workspace" aria-label="Close">×</button>
+        </div>
+        <div class="term-tabs" id="term-tabs"></div>
+        <div class="term-frame">
+          <pre class="term-output" id="term-output">Select a workplace to read its latest output.</pre>
+        </div>
+        <div class="term-meta" id="term-meta"></div>
+      </div>
+
+      <div class="panel settings-panel" id="settings-panel" hidden role="dialog" aria-label="Settings">
+        <div class="panel-head">
+          <h2>Avatars</h2>
+          <button type="button" class="icon-btn close-panel" data-close="settings" aria-label="Close">×</button>
+        </div>
+        <p class="hint">Choose a preset for each teammate. Generated and photo-based avatars can be added later; bindings already live in this app’s state, not in core agent records.</p>
+        <div id="settings-body"></div>
+      </div>
+    </div>
+
+    <main class="canvas">
+      <div class="thread" id="thread"></div>
+    </main>
+
+    <form class="composer" id="composer">
+      <input id="composer-input" type="text" autocomplete="off" placeholder="Message the team" aria-label="Message the team">
+      <button type="submit" class="send" title="Send" aria-label="Send">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3.4 20.6 21 12 3.4 3.4 3 10.5 15 12 3 13.5z"></path></svg>
+      </button>
+    </form>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
