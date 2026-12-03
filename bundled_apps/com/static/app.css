@@ -1134,3 +1134,14 @@ html[data-theme="dark"] .composer input {
   border-color: var(--line);
 }
 html[data-theme="dark"] .ghost-btn { background: var(--surface); }
+html[data-theme="dark"] .send,
+html[data-theme="dark"] .hire-form .create-actions button[type="submit"],
+html[data-theme="dark"] .create-form button[type="submit"],
+html[data-theme="dark"] .approval-actions button[data-decision="approve"] {
+  background: #f5f5f4;
+  color: #1c1917;
+}
+html[data-theme="dark"] .send:hover,
+html[data-theme="dark"] .hire-form .create-actions button[type="submit"]:hover {
+  background: #e7e5e4;
+}
