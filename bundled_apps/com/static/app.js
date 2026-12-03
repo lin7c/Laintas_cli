@@ -163,8 +163,8 @@
     Object.entries(triggers).forEach(([key, node]) => {
       node.setAttribute("aria-expanded", String(state.open === key));
     });
-    if (state.open !== "team" && els.teamPanel) {
-      els.teamPanel.classList.remove("is-hiring");
+    if (state.open !== "team") {
+      setHiringMode(false);
       if (els.hireForm) els.hireForm.hidden = true;
     }
     if (state.open === "workspace") refreshSnapshot();
@@ -908,8 +908,22 @@
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group).push(tool);
     });
+    const ordered = [...groups.entries()].sort((left, right) => {
+      const leftSel = anySelected(left[1], selected);
+      const rightSel = anySelected(right[1], selected);
+      if (leftSel !== rightSel) return leftSel ? -1 : 1;
+      return 0;
+    });
     els.hireToolPicker.innerHTML = "";
-    groups.forEach((items, group) => {
+    const meta = document.createElement("div");
+    meta.className = "tool-picker-meta";
+    els.hireToolPicker.appendChild(meta);
+    const updateMeta = () => {
+      const boxes = els.hireToolPicker.querySelectorAll('input[type="checkbox"]');
+      const n = Array.from(boxes).filter((box) => box.checked).length;
+      meta.textContent = `${n} of ${boxes.length} tools selected`;
+    };
+    ordered.forEach(([group, items]) => {
       const wrap = document.createElement("div");
       wrap.className = "tool-group";
       const head = document.createElement("div");
@@ -923,6 +937,7 @@
         const boxes = wrap.querySelectorAll('input[type="checkbox"]');
         const allOn = Array.from(boxes).every((box) => box.checked);
         boxes.forEach((box) => { box.checked = !allOn; });
+        updateMeta();
       });
       head.append(title, toggle);
       wrap.appendChild(head);
@@ -934,6 +949,7 @@
         box.type = "checkbox";
         box.value = tool.name;
         box.checked = selected.has(tool.name);
+        box.addEventListener("change", updateMeta);
         const span = document.createElement("span");
         span.textContent = tool.name;
         label.append(box, span);
@@ -941,6 +957,18 @@
       });
       els.hireToolPicker.appendChild(wrap);
     });
+    updateMeta();
+  }
+
+  function anySelected(items, selected) {
+    return items.some((tool) => selected.has(tool.name));
+  }
+
+  function setHiringMode(on) {
+    if (!els.teamPanel) return;
+    els.teamPanel.classList.toggle("is-hiring", Boolean(on));
+    const heading = els.teamPanel.querySelector(".panel-head h2");
+    if (heading) heading.textContent = on ? "Hire teammate" : "Team";
   }
 
   function syncHireToolPicker() {
@@ -1058,11 +1086,11 @@
 
   if (els.hireOpen) els.hireOpen.addEventListener("click", () => {
     resetHireForm();
-    if (els.teamPanel) els.teamPanel.classList.add("is-hiring");
+    setHiringMode(true);
     toggleForm(els.hireForm, true);
   });
   if (els.hireCancel) els.hireCancel.addEventListener("click", () => {
-    if (els.teamPanel) els.teamPanel.classList.remove("is-hiring");
+    setHiringMode(false);
     toggleForm(els.hireForm, false);
   });
   if (els.hireProfile) {
@@ -1122,7 +1150,7 @@
           }),
         });
         resetHireForm();
-        if (els.teamPanel) els.teamPanel.classList.remove("is-hiring");
+        setHiringMode(false);
         toggleForm(els.hireForm, false);
         await loadRoster();
         await loadSessions();

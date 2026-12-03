@@ -785,6 +785,19 @@ button:focus-visible, input:focus-visible {
   max-height: min(84vh, 760px);
   overflow: auto;
 }
+.team-panel.is-hiring > .hint,
+.team-panel.is-hiring .team-list,
+.team-panel.is-hiring #hire-open {
+  display: none;
+}
+.team-panel.is-hiring .create-block {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
+}
+.team-panel.is-hiring .hire-form-head h3 {
+  display: none;
+}
 
 .hire-form { gap: 14px; }
 .hire-form-head h3 {
@@ -851,9 +864,15 @@ button:focus-visible, input:focus-visible {
   cursor: pointer;
 }
 .choice input { margin: 3px 0 0; accent-color: var(--ink); }
+.tool-picker-meta {
+  margin: 2px 4px 6px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
 .tool-picker {
   margin-top: 4px;
-  max-height: 220px;
+  max-height: 240px;
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: 12px;
