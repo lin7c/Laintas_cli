@@ -246,6 +246,93 @@ class MCPManager:
         except OSError as e:
             return False, str(e)
 
+    # ── Config mutation (raw) ────────────────────────────────────
+    # load_config() normalizes and silently drops entries it cannot
+    # validate; edits must work on the raw document so unknown fields and
+    # not-yet-valid entries survive a remove/enable/disable untouched.
+    @staticmethod
+    def load_raw_config() -> dict:
+        try:
+            with CONFIG_PATH.open("r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return {"servers": {}}
+        if not isinstance(data, dict) or not isinstance(data.get("servers"), dict):
+            return {"servers": {}}
+        return data
+
+    @staticmethod
+    def save_raw_config(data: dict) -> tuple[bool, str]:
+        try:
+            CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = CONFIG_PATH.with_name(CONFIG_PATH.name + ".tmp")
+            tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n",
+                           encoding="utf-8")
+            try:
+                tmp.chmod(0o600)
+            except OSError:
+                pass
+            os.replace(tmp, CONFIG_PATH)
+            return True, str(CONFIG_PATH)
+        except OSError as e:
+            return False, str(e)
+
+    def trusted_server_names(self) -> list[str]:
+        """Servers whose current config hash carries a trust approval."""
+        names = []
+        for name in self.load_config().get("servers", {}):
+            status = trust_store.extension_status("mcp", name, CONFIG_PATH)
+            if status.get("trusted"):
+                names.append(name)
+        return names
+
+    def remove_server(self, name: str) -> tuple[bool, str, list[str]]:
+        """Delete one server entry from the config file.
+
+        Also disconnects the server and revokes its trust record. Trust is
+        granted against the hash of the whole config file, so every other
+        previously trusted server goes stale the moment the file changes;
+        their names come back in the third element so the caller can warn.
+        """
+        data = self.load_raw_config()
+        servers = data.get("servers", {})
+        if name not in servers:
+            return False, f"no server '{name}' in config", []
+        stale = [n for n in self.trusted_server_names() if n != name]
+        del servers[name]
+        ok, msg = self.save_raw_config(data)
+        if not ok:
+            return False, msg, []
+        self.disconnect(name)
+        trust_store.revoke_extension("mcp", name)
+        return True, f"removed '{name}' from {CONFIG_PATH}", stale
+
+    def set_server_enabled(self, name: str, enabled: bool) -> tuple[bool, str, list[str]]:
+        """Flip one server's `enabled` flag in the config file.
+
+        Same whole-file trust caveat as remove_server: previously trusted
+        servers (other than the one being enabled, which needs a fresh
+        trust approval anyway) are returned so the caller can warn.
+        Disabling also disconnects the server if it is running.
+        """
+        data = self.load_raw_config()
+        servers = data.get("servers", {})
+        entry = servers.get(name)
+        if not isinstance(entry, dict):
+            return False, f"no server '{name}' in config", []
+        if bool(entry.get("enabled", True)) == enabled:
+            state = "enabled" if enabled else "disabled"
+            return True, f"'{name}' is already {state}", []
+        stale = [n for n in self.trusted_server_names() if n != name]
+        entry["enabled"] = enabled
+        ok, msg = self.save_raw_config(data)
+        if not ok:
+            return False, msg, []
+        if not enabled:
+            self.disconnect(name)
+        state = "enabled" if enabled else "disabled"
+        return True, f"'{name}' {state}", stale
+
     # ── Connect / Disconnect ─────────────────────────────────────────
     def connect_all_enabled(self) -> list[tuple[str, bool, str]]:
         if not MCP_AVAILABLE:
