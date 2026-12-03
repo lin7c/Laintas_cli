@@ -28,6 +28,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -104,9 +105,39 @@ def project_manifest_dir(cwd: str) -> Path:
     return Path(cwd) / ".laintas" / "apps"
 
 
+def _cli_install_root() -> Path:
+    """Directory that holds bundled_apps and other files shipped with this CLI.
+
+    In a frozen standalone build those files live in the PyInstaller
+    extraction directory (sys._MEIPASS), not next to the executable.
+    """
+    if getattr(sys, "frozen", False):
+        meipass = getattr(sys, "_MEIPASS", None)
+        if meipass:
+            return Path(meipass)
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
 def bundled_manifest_dir() -> Path:
     """In-tree applications shipped with this CLI (for example studio)."""
-    return Path(__file__).resolve().parent / "bundled_apps"
+    return _cli_install_root() / "bundled_apps"
+
+
+def _python_for_app_commands() -> str:
+    """Python interpreter used to run a manifest command that starts as a script.
+
+    A frozen laintas-cli executable is not a Python interpreter. Official
+    bundled servers such as com are stdlib-only, so a system Python is enough
+    when this CLI is a standalone binary.
+    """
+    if not getattr(sys, "frozen", False):
+        return sys.executable
+    for name in ("python3", "python"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return "python3"
 
 
 def _ensure_private_dir(path: Path) -> None:
@@ -727,8 +758,8 @@ def spawn_app_process(command: str, *, cwd: str, env_extra: dict,
     env.update({key: str(value) for key, value in env_extra.items()})
     # Bundled app commands run in the user's workspace; these let them find
     # files shipped next to the CLI without changing the user's cwd.
-    env.setdefault("LAINTAS_CLI_ROOT", str(Path(__file__).resolve().parent))
-    env.setdefault("LAINTAS_PYTHON", sys.executable)
+    env.setdefault("LAINTAS_CLI_ROOT", str(_cli_install_root()))
+    env.setdefault("LAINTAS_PYTHON", _python_for_app_commands())
     app_name = str(env_extra.get("LAINTAS_APP_NAME") or env.get("LAINTAS_APP_NAME") or "")
     if APP_NAME_RE.fullmatch(app_name):
         installed = package_dir(app_name)

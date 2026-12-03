@@ -738,6 +738,55 @@ class CommandTests(_Home):
             laintas_cli._validate_slash_args(action, parts[1:])
 
 
+
+class FrozenInstallRootTests(unittest.TestCase):
+    def test_source_checkout_uses_the_module_directory(self):
+        root = app_host._cli_install_root()
+        self.assertEqual(root, Path(app_host.__file__).resolve().parent)
+        self.assertEqual(app_host.bundled_manifest_dir(), root / "bundled_apps")
+        self.assertEqual(app_host._python_for_app_commands(), sys.executable)
+
+    def test_frozen_binary_uses_meipass_and_system_python(self):
+        meipass = Path(tempfile.mkdtemp()) / "meipass"
+        meipass.mkdir()
+        (meipass / "bundled_apps").mkdir()
+        system_python = "/usr/bin/python3"
+        with mock.patch.object(sys, "frozen", True, create=True), \
+             mock.patch.object(sys, "_MEIPASS", str(meipass), create=True), \
+             mock.patch("app_host.shutil.which", side_effect=lambda name: system_python if name == "python3" else None):
+            self.assertEqual(app_host._cli_install_root(), meipass)
+            self.assertEqual(app_host.bundled_manifest_dir(), meipass / "bundled_apps")
+            self.assertEqual(app_host._python_for_app_commands(), system_python)
+
+    def test_frozen_spawn_does_not_use_the_cli_binary_as_python(self):
+        meipass = Path(tempfile.mkdtemp()) / "meipass"
+        meipass.mkdir()
+        system_python = "/usr/bin/python3"
+        frozen_exe = "/opt/laintas/laintas-cli"
+        log_path = Path(tempfile.mkdtemp()) / "app.log"
+        captured = {}
+
+        def fake_popen(command, **kwargs):
+            captured["env"] = kwargs["env"]
+            return SimpleNamespace(pid=4242, poll=lambda: 0)
+
+        with mock.patch.object(sys, "frozen", True, create=True), \
+             mock.patch.object(sys, "_MEIPASS", str(meipass), create=True), \
+             mock.patch.object(sys, "executable", frozen_exe), \
+             mock.patch("app_host.shutil.which", side_effect=lambda name: system_python if name == "python3" else None), \
+             mock.patch("app_host.subprocess.Popen", side_effect=fake_popen), \
+             mock.patch("app_host.child_registry.register"):
+            app_host.spawn_app_process(
+                "true",
+                cwd=str(Path(tempfile.mkdtemp())),
+                env_extra={"LAINTAS_APP_NAME": "com"},
+                log_path=log_path,
+            )
+        self.assertEqual(captured["env"]["LAINTAS_PYTHON"], system_python)
+        self.assertEqual(captured["env"]["LAINTAS_CLI_ROOT"], str(meipass))
+        self.assertNotEqual(captured["env"]["LAINTAS_PYTHON"], frozen_exe)
+
+
 if __name__ == "__main__":
     unittest.main()
 
