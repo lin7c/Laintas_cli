@@ -370,6 +370,14 @@ button:focus-visible, input:focus-visible {
   margin-left: auto;
   grid-template-columns: minmax(0, 1fr);
 }
+.msg.agent {
+  grid-template-columns: 36px max-content;
+}
+.msg.agent .msg-body {
+  width: max-content;
+  max-width: min(36rem, calc(100vw - 8rem));
+}
+
 .msg-av {
   width: 36px;
   height: 36px;
