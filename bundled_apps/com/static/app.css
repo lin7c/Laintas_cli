@@ -798,6 +798,14 @@ button:focus-visible, input:focus-visible {
 .team-panel.is-hiring .hire-form-head h3 {
   display: none;
 }
+.team-panel.is-hiring .panel-head {
+  position: sticky;
+  top: -6px;
+  z-index: 3;
+  background: var(--surface);
+  padding-top: 12px;
+  padding-bottom: 8px;
+}
 
 .hire-form { gap: 10px; }
 .hire-form-head h3 {
