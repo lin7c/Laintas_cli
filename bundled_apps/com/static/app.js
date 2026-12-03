@@ -77,7 +77,7 @@
   const agentLabel = (agent) => (agent && (agent.name || agent.id)) || "agent";
   const agentRole = (agent) => (agent && (agent.title || agent.description)) || "";
   const workplaceOf = (agent) =>
-    (agent && (agent.stationed_terminal || agent.deployment_terminal || agent.home_terminal)) || "";
+    (agent && (agent.stationed_terminal || agent.deployment_terminal)) || "";
   const byId = (id) => state.agents.find((agent) => agent.id === id);
   const presentationOf = (agent) => (agent && agent.presentation) || "idle";
   const styleLabel = (style) => (state.presets.style_labels && state.presets.style_labels[style]) || style;
@@ -213,15 +213,17 @@
       const editing = state.editingAvatar === agent.id;
       li.className = "team-card" + (status === "working" ? " active" : "");
       li.innerHTML = `
-        <button type="button" class="portrait" aria-label="Change portrait for ${escapeText(agentLabel(agent))}">
-          <img alt="" src="${avatarUrl(agent, status)}">
-        </button>
-        <div class="team-copy">
-          <div class="name"></div>
-          <div class="role"></div>
-          <button type="button" class="portrait-toggle"></button>
+        <div class="team-main">
+          <button type="button" class="portrait" aria-label="Change portrait for ${escapeText(agentLabel(agent))}">
+            <img alt="" src="${avatarUrl(agent, status)}">
+          </button>
+          <div class="team-copy">
+            <div class="name"></div>
+            <div class="role"></div>
+            <button type="button" class="portrait-toggle"></button>
+          </div>
+          <span class="badge ${status}"></span>
         </div>
-        <span class="badge ${status}"></span>
         <div class="avatar-editor" ${editing ? "" : "hidden"}></div>`;
       li.querySelector(".name").textContent = agentLabel(agent);
       const subtitle = [role, place ? `Stationed in ${place}` : ""]
@@ -298,7 +300,8 @@
         const owner = workplaceOwner(term);
         return owner && presentationOf(owner) === "working";
       });
-      state.activeTerminal = (busy || terminals[0]).name;
+      const term0 = terminals.find((term) => term.name === "term0");
+      state.activeTerminal = (busy || term0 || terminals[0]).name;
     }
     els.termTabs.innerHTML = "";
     terminals.forEach((term) => {

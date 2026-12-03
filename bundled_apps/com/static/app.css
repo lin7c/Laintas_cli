@@ -218,16 +218,22 @@ button:focus-visible, input:focus-visible {
 
 .team-list { list-style: none; margin: 0; padding: 0 4px 4px; }
 .team-card {
-  display: grid;
-  grid-template-columns: 56px minmax(0, 1fr) auto;
-  gap: 10px 12px;
-  align-items: center;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
   padding: 8px;
   border-radius: 14px;
 }
 .team-card + .team-card { margin-top: 2px; }
 .team-card.active,
 .team-card:hover { background: var(--soft); }
+.team-main {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr) auto;
+  gap: 12px;
+  align-items: center;
+  width: 100%;
+}
 .team-card .portrait {
   width: 56px;
   height: 62px;
@@ -250,8 +256,8 @@ button:focus-visible, input:focus-visible {
 }
 .team-card .portrait-toggle:hover { color: var(--ink); }
 .team-card .avatar-editor {
-  grid-column: 1 / -1;
-  padding: 2px 0 2px;
+  width: 100%;
+  padding: 2px 2px 4px 68px;
 }
 .badge {
   font-size: 11px;
