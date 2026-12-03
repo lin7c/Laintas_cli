@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "name": "com",
+  "version": "0.1.0",
+  "entrypoint": "server.py",
+  "description": "A web workspace over the existing CLI team: agents, sub-terminals, and application sessions.",
+  "command": "\"$LAINTAS_PYTHON\" \"$LAINTAS_APP_ROOT/server.py\"",
+  "app_url": "http://127.0.0.1:8787",
+  "persistence": "workspace",
+  "prompt": "This process hosts the com web application and its session tools. The visible team is the parent CLI roster (primary, scout, foreman, and any hired agents). Sub-terminals belong to that parent tree. Do not invent a parallel team or a replacement set of workplaces.",
+  "session_tools": ["*"],
+  "auto_approve": false,
+  "agent": {
+    "title": "com runtime",
+    "description": "Hosts the com web app and application session tools. It is not a member of the visible team.",
+    "prompt": "You host the com web application. The visible team and terminals live in the parent CLI. Session-open, session-close, and session-list are your job. Do not invent a second team.",
+    "tools": ["*"]
+  }
+}

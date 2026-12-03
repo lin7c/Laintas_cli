@@ -12,6 +12,7 @@ import { useLanguage } from './contexts/LanguageContext';
 import { useMotionPreference } from './hooks/useMotionPreference';
 
 const ExtensionsPage = lazy(() => import('./pages/ExtensionsPage'));
+const AppsPage = lazy(() => import('./pages/AppsPage'));
 const DocsPage = lazy(() => import('./pages/DocsPage'));
 const LoginPage = lazy(() => import('./pages/LoginPage'));
 const RegisterPage = lazy(() => import('./pages/RegisterPage'));
@@ -38,6 +39,13 @@ function AppContent() {
         <Route path="/plugins" element={
           <div className="relative min-h-screen">
             <ExtensionsPage />
+          </div>
+        } />
+        {/* /apps is the page; packages are served from /applications/
+            so a refresh or shared link does not collide with the catalog. */}
+        <Route path="/apps" element={
+          <div className="relative min-h-screen">
+            <AppsPage />
           </div>
         } />
         <Route path="/docs" element={

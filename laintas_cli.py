@@ -4095,10 +4095,16 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("/term", "Create, enter and link terminals", "Agents & Terminals", "/term [name|peers|adopt <id> --name <name>|accept <invite>|release [name]|rename <old> <new>]", aliases=("/t",), subcommands=("peers", "adopt", "accept", "release", "rename")),
     CommandSpec(
         "/app", "Run a registered application in its own sub-terminal with its own agent",
-        "Agents & Terminals", "/app [list|start <name>|stop <name>|trust <name>|revoke <name>]",
-        subcommands=("list", "start", "stop", "trust", "revoke"),
+        "Agents & Terminals",
+        "/app [list|available [all|official|community]|search <keyword>|install <src>|remove <name>|start <name>|stop <name>|trust <name>|revoke <name>]",
+        subcommands=("list", "available", "search", "install", "remove",
+                     "start", "stop", "trust", "revoke"),
         completion_descriptions=(
             ("list", "List registered applications and their state"),
+            ("available", "Browse the application marketplace"),
+            ("search", "Search official and community applications"),
+            ("install", "Install an application from the market, a URL, or a .lapp"),
+            ("remove", "Uninstall a market-installed application"),
             ("start", "Start a trusted application in its own sub-terminal"),
             ("stop", "Stop an application and close its sub-terminal"),
             ("trust", "Trust an application (required before first start)"),
@@ -4107,14 +4113,18 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         help_text=(
             "Applications are described by manifests in ~/.laintas/apps/*.json or "
             "./.laintas/apps/*.json: name, description, command, prompt, "
-            "persistence (none|workspace), port. Starting one creates a "
-            "sub-terminal of the same name whose agent serves only that "
-            "application, and a loopback bridge that exposes nothing but the "
-            "conversation (send chat/abort/approval-response, poll updates). "
-            "The manifest's command is started with LAINTAS_APP_BRIDGE_URL, "
-            "LAINTAS_APP_TOKEN and LAINTAS_APP_AGENT_ID in its environment. "
-            "A manifest must be trusted before it can start, and again after "
-            "it changes."
+            "persistence (none|workspace), port. Official apps are listed in "
+            "the app market at https://cli.laintas.com/apps and installed with "
+            "/app install laintas/<name>, which unpacks the package into "
+            "~/.laintas/app-packages/<name>/ and writes the user manifest. "
+            "Starting one creates a sub-terminal of the same name whose agent "
+            "serves only that application, and a loopback bridge that exposes "
+            "nothing but the conversation (send chat/abort/approval-response, "
+            "poll updates). The manifest's command is started with "
+            "LAINTAS_APP_BRIDGE_URL, LAINTAS_APP_TOKEN, LAINTAS_APP_AGENT_ID "
+            "and, for market installs, LAINTAS_APP_ROOT in its environment. "
+            "A non-builtin manifest must be trusted with /app trust before it "
+            "can start, and again after it changes. Install does not grant trust."
         )),
     CommandSpec(
         "/station", "Manage agents and terminals; route or assign work",
@@ -4672,9 +4682,15 @@ _ARG_COMPLETIONS: dict[str, tuple] = {
         ("export", "Write the local store to a .jsonl file"))),),
     "/term": ((("rename",), _terminal_candidates()),),
     "/terminate": (((), _terminal_candidates()),),
-    "/app": ((("start", "stop", "trust", "revoke"), _cached_provider("apps", lambda: [
-        (manifest.name, manifest.description or manifest.scope)
-        for manifest in app_host.discover_manifests(os.getcwd())[0].values()])),),
+    "/app": (
+        (("available",), _static_candidates(
+            ("all", "Official and community listings"),
+            ("official", "Official marketplace listings"),
+            ("community", "Community marketplace listings"))),
+        (("start", "stop", "trust", "revoke", "remove"), _cached_provider("apps", lambda: [
+            (manifest.name, manifest.description or manifest.scope)
+            for manifest in app_host.discover_manifests(os.getcwd())[0].values()])),
+    ),
     "/send": (
         ((), _terminal_candidates(include_primary=True, alive_only=True)),
         (("*",), _static_candidates(("--wait", "Seconds to wait for output (0-30)"))),
@@ -14532,8 +14548,15 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     # its rule is deliberately looser than its siblings'.
     ("/training", "local"): _arg_rule(
         3, "/training local [status|on|off|purge|export <file>]"),
-    ("/app",): _arg_rule(2, "/app [list|start <name>|stop <name>|trust <name>|revoke <name>]"),
+    ("/app",): _arg_rule(2, "/app [list|available [all|official|community]|search <keyword>|install <src>|remove <name>|start <name>|stop <name>|trust <name>|revoke <name>]"),
     ("/app", "list"): _arg_rule(1, "/app list"),
+    ("/app", "available"): _arg_rule(
+        2, "/app available [all|official|community]"),
+    ("/app", "search"): _arg_rule(2, "/app search <keyword>"),
+    ("/app", "install"): _arg_rule(
+        3, "/app install <src> [--force]",
+        flag_start=2, allowed_flags=("--force", "-f")),
+    ("/app", "remove"): _arg_rule(2, "/app remove <name>"),
     ("/app", "start"): _arg_rule(2, "/app start <name>"),
     ("/app", "stop"): _arg_rule(2, "/app stop <name>"),
     ("/app", "trust"): _arg_rule(2, "/app trust <name>"),
@@ -24715,8 +24738,94 @@ def _app_session_start_in_process(name: str, options: dict,
             "token": helpwo_server.auth_token(), "message": msg}
 
 
+
+def _cmd_app_marketplace(sub: str, rest: list) -> None:
+    """Browse, install, or remove marketplace applications without granting trust."""
+    import app_marketplace
+    mgr = app_marketplace.AppMarketplace(console=console)
+    if sub in {"available", "search"}:
+        if sub == "available":
+            source = rest[0].lower() if rest else "all"
+            if source not in {"all", "official", "community"}:
+                console.print(
+                    "[yellow]Usage: /app available "
+                    "[all|official|community][/yellow]")
+                return
+            query = ""
+        else:
+            if not rest or not str(rest[0]).strip():
+                console.print("[yellow]Usage: /app search <keyword>[/yellow]")
+                return
+            source, query = "all", rest[0]
+        try:
+            entries = mgr.list_available(source=source, query=query)
+        except Exception as exc:
+            console.print(
+                f"[red]Could not load the application marketplace: "
+                f"{escape(str(exc))}[/red]")
+            return
+        if not entries:
+            message = (f"No applications matched {query!r}." if query
+                       else "No applications are currently available.")
+            console.print(f"[dim]{escape(message)}[/dim]")
+            return
+        current_source = ""
+        for entry in entries:
+            if entry["source"] != current_source:
+                current_source = entry["source"]
+                heading = ("OFFICIAL APPS" if current_source == "official"
+                           else "COMMUNITY APPS")
+                style = "bold green" if current_source == "official" else "bold yellow"
+                console.print(f"\n[{style}]{heading}[/{style}]")
+            identifier = escape(entry["id"])
+            name = escape(entry["name"])
+            version = escape(entry["version"])
+            description = escape(entry["description"])
+            console.print(
+                f"  [cyan]{identifier}[/cyan]  [bold]{name}[/bold]  v{version}")
+            if description:
+                console.print(f"    {description}")
+            console.print(f"    [dim]/app install {identifier}[/dim]")
+        console.print(
+            "\n[dim]Installation does not grant trust. "
+            "Review a non-builtin app with /app trust <name> before "
+            "/app start.[/dim]")
+        return
+
+    if sub == "install":
+        if not rest:
+            console.print(
+                "[yellow]Usage: /app install <path|url|.lapp|laintas/name> "
+                "[--force][/yellow]")
+            return
+        force = "--force" in rest or "-f" in rest
+        source = next((arg for arg in rest if not arg.startswith("-")), "")
+        if not source:
+            console.print(
+                "[yellow]Usage: /app install <path|url|.lapp|laintas/name> "
+                "[--force][/yellow]")
+            return
+        result = mgr.install(source, force=force)
+        if result.ok:
+            console.print(f"[green]{result.message}[/green]")
+        else:
+            console.print(f"[red]{result.message}[/red]")
+        return
+
+    if sub == "remove":
+        if not rest:
+            console.print("[yellow]Usage: /app remove <name>[/yellow]")
+            return
+        removed, message = mgr.uninstall(rest[0])
+        if removed:
+            console.print(f"[green]{escape(message)}[/green]")
+        else:
+            console.print(f"[dim]{escape(message)}[/dim]")
+        return
+
+
 def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
-    """/app list | start <name> | stop <name> | trust <name> | revoke <name>
+    """/app list | available | search | install | remove | start | stop | trust | revoke
 
     Any application described by a manifest (bundled studio, ~/.laintas/apps/*.json,
     or the project's .laintas/apps/*.json) runs the way Helpwow does: in its
@@ -24724,8 +24833,13 @@ def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
     it has /helpwo. `laintas-cli --launch-app studio` starts studio directly.
     """
     sub = parts[1].lower() if len(parts) >= 2 else "list"
-    name = parts[2] if len(parts) >= 3 else ""
+    rest = parts[2:]
+    name = rest[0] if rest else ""
     manifests, problems = app_host.discover_manifests(os.getcwd())
+
+    if sub in {"available", "search", "install", "remove"}:
+        _cmd_app_marketplace(sub, rest)
+        return
 
     if sub == "list":
         if not manifests:
@@ -24754,8 +24868,9 @@ def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
         return
 
     if sub not in ("start", "stop", "trust", "revoke"):
-        console.print("[yellow]Usage: /app \\[list|start <name>|stop <name>|"
-                      "trust <name>|revoke <name>][/yellow]")
+        console.print("[yellow]Usage: /app \\[list|available|search|install|"
+                      "remove|start <name>|stop <name>|trust <name>|"
+                      "revoke <name>][/yellow]")
         return
     if not name:
         console.print(f"[yellow]Usage: /app {sub} <name>[/yellow]")

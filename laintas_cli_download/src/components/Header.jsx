@@ -12,8 +12,8 @@ import BrandMark from './BrandMark';
 
 const NavigationPreferences = createNavigationPreferences(NavReact);
 const NAV = {
-  zh: [['功能', '/#operations'], ['安全', '/#security'], ['价格', '/#pricing'], ['下载', '/#download'], ['文档', '/docs'], ['插件市场', '/plugins']],
-  en: [['Features', '/#operations'], ['Security', '/#security'], ['Pricing', '/#pricing'], ['Download', '/#download'], ['Docs', '/docs'], ['Plugins', '/plugins']],
+  zh: [['功能', '/#operations'], ['安全', '/#security'], ['价格', '/#pricing'], ['下载', '/#download'], ['文档', '/docs'], ['插件市场', '/plugins'], ['应用市场', '/apps']],
+  en: [['Features', '/#operations'], ['Security', '/#security'], ['Pricing', '/#pricing'], ['Download', '/#download'], ['Docs', '/docs'], ['Plugins', '/plugins'], ['Apps', '/apps']],
 };
 
 export default function Header() {

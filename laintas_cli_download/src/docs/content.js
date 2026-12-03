@@ -901,8 +901,28 @@ export const GROUPS = [
         title: L('托管应用', 'Hosted applications'),
         blocks: [
           {
-            t: 'p', ...L('`/app` 在独立的子终端里运行一个已登记的应用，并给它配一个专属 Agent。应用清单放在 `~/.laintas/apps/*.json` 或 `./.laintas/apps/*.json`，启动前必须用 `/app trust <name>` 信任，清单一改就要重新信任。',
-              '`/app` runs a registered application in its own sub-terminal with a dedicated agent. Manifests live in `~/.laintas/apps/*.json` or `./.laintas/apps/*.json`; each must be trusted with `/app trust <name>` before it starts, and again after it changes.'),
+            t: 'p', ...L('`/app` 在独立的子终端里运行一个已登记的应用，并给它配一个专属 Agent。官方应用在 [应用市场](/apps) 中浏览，用 `/app install laintas/<name>` 安装：包解压到 `~/.laintas/app-packages/<name>/`，清单写入 `~/.laintas/apps/<name>.json`。你也可以继续手工把清单放到 `~/.laintas/apps/*.json` 或 `./.laintas/apps/*.json`。非内置应用在启动前必须用 `/app trust <name>` 信任，清单一改就要重新信任。安装本身不会授予信任。',
+              '`/app` runs a registered application in its own sub-terminal with a dedicated agent. Browse official apps in the [app market](/apps) and install with `/app install laintas/<name>`: the package unpacks into `~/.laintas/app-packages/<name>/` and the manifest is written to `~/.laintas/apps/<name>.json`. You can still place a manifest yourself in `~/.laintas/apps/*.json` or `./.laintas/apps/*.json`. A non-builtin app must be trusted with `/app trust <name>` before it starts, and again after it changes. Installation does not grant trust.'),
+          },
+          {
+            t: 'table',
+            head: L(['命令', '作用'], ['Command', 'Effect']),
+            rows: L([
+              ['`/app available [official|community]`', '浏览市场中的应用'],
+              ['`/app search <keyword>`', '在官方（以及将来的社区）应用中搜索'],
+              ['`/app install laintas/<name>`', '从官方市场安装；也可使用路径、URL 或 `.lapp`'],
+              ['`/app remove <name>`', '卸载市场安装的应用及其用户清单'],
+              ['`/app trust <name>`、`start`、`stop`、`revoke`', '信任、启动、停止、撤销信任'],
+            ], [
+              ['`/app available [official|community]`', 'Browse the market'],
+              ['`/app search <keyword>`', 'Search official (and, later, community) apps'],
+              ['`/app install laintas/<name>`', 'Install from the official market; a path, URL, or `.lapp` also works'],
+              ['`/app remove <name>`', 'Uninstall a market-installed app and its user manifest'],
+              ['`/app trust <name>`, `start`, `stop`, `revoke`', 'Trust, start, stop, or revoke trust'],
+            ]),
+          },
+          {
+            t: 'code', label: L('安装示例', 'Example'), code: '/app install laintas/com\n/app trust com\n/app start com',
           },
           {
             t: 'code', label: L('应用清单', 'Manifest'), code: `{"name": "notes", "description": "…", "command": "node server.js",

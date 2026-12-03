@@ -91,6 +91,15 @@ def user_manifest_dir() -> Path:
     return _home() / "apps"
 
 
+def package_dir(name: str = "") -> Path:
+    """Durable location for market-installed application files.
+
+    Independent of the CLI git checkout's bundled_apps/ tree.
+    """
+    root = _home() / "app-packages"
+    return root / name if name else root
+
+
 def project_manifest_dir(cwd: str) -> Path:
     return Path(cwd) / ".laintas" / "apps"
 
@@ -720,6 +729,11 @@ def spawn_app_process(command: str, *, cwd: str, env_extra: dict,
     # files shipped next to the CLI without changing the user's cwd.
     env.setdefault("LAINTAS_CLI_ROOT", str(Path(__file__).resolve().parent))
     env.setdefault("LAINTAS_PYTHON", sys.executable)
+    app_name = str(env_extra.get("LAINTAS_APP_NAME") or env.get("LAINTAS_APP_NAME") or "")
+    if APP_NAME_RE.fullmatch(app_name):
+        installed = package_dir(app_name)
+        if installed.is_dir():
+            env.setdefault("LAINTAS_APP_ROOT", str(installed.resolve()))
     try:
         import app_host_bridge
         app_host_bridge.inject_env(env)

@@ -82,6 +82,7 @@ const COPY = {
     eco: [
       ['Helpwow', 'https://helpwow.laintas.com/'],
       ['插件市场', '/plugins'],
+      ['应用市场', '/apps'],
       ['Laintas 账户', 'https://laintas.com/dashboard'],
     ],
 
@@ -122,6 +123,7 @@ const COPY = {
     eco: [
       ['Helpwow', 'https://helpwow.laintas.com/'],
       ['Plugin market', '/plugins'],
+      ['App market', '/apps'],
       ['Laintas account', 'https://laintas.com/dashboard'],
     ],
 
