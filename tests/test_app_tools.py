@@ -59,14 +59,15 @@ class AppListTests(_AppToolBase):
         self.assertTrue(result["ok"])
         apps = {app["name"]: app for app in result["apps"]}
         self.assertIn("demo", apps)
-        self.assertIn("studio", apps)
+        self.assertIn("com", apps)
+        self.assertNotIn("studio", apps)
         entry = apps["demo"]
         self.assertEqual(entry["scope"], "project")
         self.assertFalse(entry["trusted"])
         self.assertFalse(entry["running"])
         self.assertEqual(entry["persistence"], "none")
-        self.assertEqual(apps["studio"]["scope"], "builtin")
-        self.assertTrue(apps["studio"]["trusted"])
+        self.assertEqual(apps["com"]["scope"], "builtin")
+        self.assertTrue(apps["com"]["trusted"])
         self.assertTrue(any("broken.json" in p for p in result["problems"]))
 
     def test_marks_running_and_trusted_state(self):

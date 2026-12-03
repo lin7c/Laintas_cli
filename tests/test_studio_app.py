@@ -1,6 +1,7 @@
-"""Bundled studio /app: manifest, discovery, topology, and launch entry."""
+"""The official bundled /app is com; studio is no longer shipped as a builtin."""
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ import agent_persistence
 import app_host
 import cli_args
 import laintas_cli
+import updater
 
 
 class StudioAppTests(unittest.TestCase):
@@ -34,31 +36,70 @@ class StudioAppTests(unittest.TestCase):
         self.shell = mock.Mock(command="bash", full_output="")
         self.shell.is_alive.return_value = True
 
-    def test_bundled_manifest_parses_and_is_trusted(self):
+    def test_studio_is_not_a_shipped_builtin(self):
         path = app_host.bundled_manifest_dir() / "studio.json"
-        self.assertTrue(path.is_file())
-        import json
-        data = json.loads(path.read_text())
-        manifest, error = app_host.parse_manifest(data, str(path), scope="builtin")
-        self.assertEqual(error, "", error)
-        self.assertEqual(manifest.name, "studio")
-        self.assertEqual(manifest.persistence, app_host.PERSISTENCE_WORKSPACE)
-        self.assertEqual(len(manifest.terminals), 2)
-        self.assertEqual({spec["name"] for spec in manifest.terminals},
-                         {"work", "explore"})
-        self.assertEqual({spec["name"] for spec in manifest.agents},
-                         {"operator", "explorer"})
-        self.assertTrue(app_host.is_trusted(manifest))
-
-    def test_discover_lists_builtin_studio(self):
+        self.assertFalse(path.exists())
         manifests, problems = app_host.discover_manifests(tempfile.gettempdir())
-        self.assertIn("studio", manifests, problems)
-        self.assertEqual(manifests["studio"].scope, "builtin")
-        self.assertTrue(app_host.is_trusted(manifests["studio"]))
+        self.assertNotIn("studio", manifests, problems)
+        self.assertIn("com", manifests, problems)
+        self.assertEqual(manifests["com"].scope, "builtin")
+        self.assertTrue(app_host.is_trusted(manifests["com"]))
+        self.assertEqual(
+            app_host.WITHDRAWN_BUNDLED_APPS, frozenset({"studio"}))
+
+    def test_leftover_bundled_studio_is_not_listed(self):
+        bundled = Path(tempfile.mkdtemp()) / "bundled_apps"
+        bundled.mkdir()
+        real_com = Path(app_host.__file__).resolve().parent / "bundled_apps" / "com.json"
+        (bundled / "com.json").write_text(real_com.read_text(encoding="utf-8"), encoding="utf-8")
+        (bundled / "studio.json").write_text(
+            '{"name": "studio", "description": "leftover", '
+            '"persistence": "workspace"}',
+            encoding="utf-8",
+        )
+        with mock.patch.object(app_host, "bundled_manifest_dir", return_value=bundled):
+            manifests, problems = app_host.discover_manifests(tempfile.gettempdir())
+        self.assertNotIn("studio", manifests, problems)
+        self.assertIn("com", manifests)
 
     def test_configure_runtime_stations_specialists_on_named_terminals(self):
-        manifests, _ = app_host.discover_manifests(tempfile.gettempdir())
-        manifest = manifests["studio"]
+        data = {
+            "name": "workspace",
+            "description": "Test workspace",
+            "persistence": "workspace",
+            "prompt": "You coordinate the workspace.",
+            "terminals": [
+                {"name": "work", "command": "bash", "cwd": "."},
+                {"name": "explore", "command": "bash", "cwd": "."},
+            ],
+            "agents": [
+                {
+                    "name": "operator",
+                    "parent": "primary",
+                    "terminal": "work",
+                    "title": "Operator",
+                    "prompt": "Do concrete work.",
+                    "tools": ["*"],
+                },
+                {
+                    "name": "explorer",
+                    "parent": "primary",
+                    "terminal": "explore",
+                    "profile": "explorer",
+                    "title": "Explorer",
+                    "prompt": "Investigate the workspace.",
+                    "tools": ["*"],
+                },
+            ],
+            "agent": {
+                "title": "Workspace conductor",
+                "prompt": "Coordinate the roster.",
+                "tools": ["*"],
+            },
+        }
+        manifest, error = app_host.parse_manifest(
+            data, "workspace.json", scope="project")
+        self.assertEqual(error, "", error)
         rollback = app_host.configure_runtime(
             manifest, runtime, lambda spec: self.shell)
         self.addCleanup(rollback)
@@ -72,14 +113,23 @@ class StudioAppTests(unittest.TestCase):
         self.assertEqual(runtime.agent_deployment_terminal(explorer), "explore")
         self.assertEqual(runtime.get_terminal("work").stationed_agent_id, "operator")
         self.assertEqual(runtime.get_terminal("explore").stationed_agent_id, "explorer")
-        self.assertEqual(self.primary.profile.title, "Studio conductor")
-        # Agent identity is not collapsed into the terminal name.
+        self.assertEqual(self.primary.profile.title, "Workspace conductor")
         self.assertNotEqual(operator.id, "work")
         self.assertNotEqual(explorer.id, "explore")
 
     def test_launch_app_flag_is_parsed(self):
-        args = cli_args.build_parser().parse_args(["--launch-app", "studio"])
-        self.assertEqual(args.launch_app, "studio")
+        args = cli_args.build_parser().parse_args(["--launch-app", "com"])
+        self.assertEqual(args.launch_app, "com")
         self.assertTrue(hasattr(laintas_cli, "_launch_app_from_flag"))
         self.assertTrue(hasattr(laintas_cli, "_open_app_cockpit"))
         self.assertTrue(hasattr(laintas_cli, "_create_restored_terminal_session"))
+
+    def test_source_update_removes_leftover_bundled_studio(self):
+        root = Path(tempfile.mkdtemp())
+        leftover = root / "bundled_apps" / "studio.json"
+        leftover.parent.mkdir(parents=True)
+        leftover.write_text('{"name": "studio"}', encoding="utf-8")
+        notes = []
+        updater.remove_withdrawn_bundled_apps(str(root), notes.append)
+        self.assertFalse(leftover.exists())
+        self.assertTrue(any("studio.json" in line for line in notes))

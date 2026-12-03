@@ -383,6 +383,28 @@ def plan_changed_files(manifest: dict) -> list:
 
 # ── apply ────────────────────────────────────────────────────────────────
 
+
+def remove_withdrawn_bundled_apps(base: str, log=None) -> None:
+    """Delete leftover official bundled apps that this release no longer ships.
+
+    Source updates only copy files listed in the new manifest, so a withdrawn
+    builtin such as studio.json would otherwise stay on disk and keep showing
+    up in /app list.
+    """
+    withdrawn = ("studio.json",)
+    for name in withdrawn:
+        path = os.path.join(base, "bundled_apps", name)
+        if not os.path.isfile(path):
+            continue
+        try:
+            os.remove(path)
+            if log:
+                log(f"[dim]Removed withdrawn bundled app {name}.[/dim]")
+        except OSError as exc:
+            if log:
+                log(f"[yellow]Could not remove withdrawn bundled app {name}: {exc}[/yellow]")
+
+
 def apply_source_update(manifest: dict, changed_files: list, channel_dir: str,
                         log, allow_checkout: bool = False) -> bool:
     """Download the source bundle once, extract, verify, and swap in the changed
@@ -508,6 +530,7 @@ def apply_source_update(manifest: dict, changed_files: list, channel_dir: str,
                     f"{', '.join(missing)}.[/yellow]")
                 log("[yellow]Install them with:[/yellow] "
                     f"pip install {' '.join(missing)}")
+        remove_withdrawn_bundled_apps(base, log)
         return True
     finally:
         shutil.rmtree(tmpdir, ignore_errors=True)

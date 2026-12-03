@@ -119,8 +119,13 @@ def _cli_install_root() -> Path:
     return Path(__file__).resolve().parent
 
 
+# Official bundled apps that must not ship or appear as builtins, even if a
+# leftover manifest is still on disk from an earlier install.
+WITHDRAWN_BUNDLED_APPS = frozenset({"studio"})
+
+
 def bundled_manifest_dir() -> Path:
-    """In-tree applications shipped with this CLI (for example studio)."""
+    """In-tree applications shipped with this CLI (for example com)."""
     return _cli_install_root() / "bundled_apps"
 
 
@@ -556,6 +561,8 @@ def discover_manifests(cwd: str) -> tuple[dict[str, AppManifest], list[str]]:
         except OSError:
             continue
         for path in files:
+            if scope == "builtin" and path.stem in WITHDRAWN_BUNDLED_APPS:
+                continue
             try:
                 with open(path, "r", encoding="utf-8") as handle:
                     data = json.load(handle)

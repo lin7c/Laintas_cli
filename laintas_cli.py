@@ -24827,7 +24827,7 @@ def _cmd_app_marketplace(sub: str, rest: list) -> None:
 def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
     """/app list | available | search | install | remove | start | stop | trust | revoke
 
-    Any application described by a manifest (bundled studio, ~/.laintas/apps/*.json,
+    Any application described by a manifest (bundled com, ~/.laintas/apps/*.json,
     or the project's .laintas/apps/*.json) runs the way Helpwow does: in its
     own sub-terminal, with its own agent. Helpwow itself is not one of them —
     it has /helpwo. `laintas-cli --launch-app studio` starts studio directly.
@@ -24843,7 +24843,7 @@ def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
 
     if sub == "list":
         if not manifests:
-            console.print("[dim]No applications registered. The shipped studio "
+            console.print("[dim]No applications registered. The shipped com "
                           "app should appear here; add your own manifest to "
                           f"{app_host.user_manifest_dir()} or ./.laintas/apps/.[/dim]")
             console.print('[dim]  {"name": "myapp", "description": "…", '
