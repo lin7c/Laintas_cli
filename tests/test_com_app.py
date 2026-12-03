@@ -560,3 +560,34 @@ class HostBridgeHireTests(unittest.TestCase):
         import app_host_bridge
         status, body = app_host_bridge.set_host_mode({})
         self.assertEqual(status, 400)
+
+    def test_com_supports_ssh_and_ssh_cli_terminals_in_ui_and_roster(self):
+        com = _load_com_server()
+        handler = com.Handler.__new__(com.Handler)
+        roster = handler._decorate_roster({
+            "app": "host",
+            "agents": [
+                {"id": "primary", "status": "idle", "busy": False},
+                {"id": "prod/primary", "status": "idle", "busy": False, "remote_terminal": "prod"},
+            ],
+            "terminals": [
+                {"name": "term0", "stationed_agent_id": "primary", "kind": "shell"},
+                {"name": "jump", "stationed_agent_id": None, "kind": "ssh", "ssh_target": "ops@jump.local", "ssh_port": 2222},
+                {"name": "prod", "stationed_agent_id": "prod/primary", "kind": "ssh_cli", "ssh_target": "ops@prod.local", "ssh_remote_cli": "laintas-cli"},
+                {"name": "com", "stationed_agent_id": None, "kind": "app"},
+            ],
+        })
+        self.assertEqual([a["id"] for a in roster["agents"]], ["primary"])
+        terms = {t["name"]: t for t in roster["terminals"]}
+        self.assertEqual(set(terms), {"term0", "jump", "prod"})
+        self.assertEqual(terms["jump"]["ssh_target"], "ops@jump.local")
+        self.assertEqual(terms["prod"]["kind"], "ssh_cli")
+        self.assertEqual(terms["prod"]["ssh_remote_cli"], "laintas-cli")
+
+        static_dir = Path(__file__).resolve().parent.parent / "bundled_apps" / "com" / "static"
+        html = (static_dir / "index.html").read_text(encoding="utf-8")
+        js = (static_dir / "app.js").read_text(encoding="utf-8")
+        for token in ('value="ssh"', 'value="ssh_cli"', 'id="term-ssh-target"', 'id="term-ssh-port"', 'id="term-ssh-identity"', 'id="term-ssh-remote-cli"'):
+            self.assertIn(token, html)
+        for token in ('"SSH·CLI"', '"Remote SSH CLI"', "payload.ssh_target", "payload.ssh_remote_cli"):
+            self.assertIn(token, js)

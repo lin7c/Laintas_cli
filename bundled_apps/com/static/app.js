@@ -93,6 +93,12 @@
     termOpen: document.getElementById("term-open"),
     termForm: document.getElementById("term-form"),
     termName: document.getElementById("term-name"),
+    termSshFields: document.getElementById("term-ssh-fields"),
+    termSshTarget: document.getElementById("term-ssh-target"),
+    termSshPort: document.getElementById("term-ssh-port"),
+    termSshIdentity: document.getElementById("term-ssh-identity"),
+    termSshRemoteCliWrap: document.getElementById("term-ssh-remote-cli-wrap"),
+    termSshRemoteCli: document.getElementById("term-ssh-remote-cli"),
     termCancel: document.getElementById("term-cancel"),
     termBack: document.getElementById("term-back"),
     workspaceHeading: document.getElementById("workspace-heading"),
@@ -486,6 +492,8 @@
   function kindLabel(term) {
     const kind = (term && term.kind) || "shell";
     if (kind === "nested_cli") return "CLI";
+    if (kind === "ssh_cli") return "SSH·CLI";
+    if (kind === "ssh") return "SSH";
     if (kind === "shell") return "shell";
     return kind;
   }
@@ -493,6 +501,8 @@
   function kindTitle(term) {
     const kind = (term && term.kind) || "shell";
     if (kind === "nested_cli") return "CLI terminal";
+    if (kind === "ssh_cli") return "Remote SSH CLI";
+    if (kind === "ssh") return "SSH terminal";
     if (kind === "shell") return "Shell terminal";
     return kind;
   }
@@ -605,7 +615,9 @@
           const cached = state.snapshotByName[term.name];
           card.querySelector("pre").textContent = previewLines(cached || "Waiting for live output…");
           const foot = card.querySelectorAll(".term-preview-foot span");
-          foot[0].textContent = kindTitle(term);
+          foot[0].textContent = term.ssh_target
+            ? `${kindTitle(term)} · ${term.ssh_target}`
+            : kindTitle(term);
           foot[1].textContent = term.alive === false ? "Not live" : "Live";
           card.addEventListener("click", (event) => {
             event.stopPropagation();
@@ -625,11 +637,21 @@
       }
       const owner = workplaceOwner(current);
       const kind = current.kind || "shell";
+      const isSsh = kind === "ssh" || kind === "ssh_cli";
       const cwd = current.last_cwd || "the current project folder";
-      const bits = [
-        `<span>CWD: ${escapeText(cwd)}</span>`,
-        `<span>Stationed: ${escapeText(owner ? agentLabel(owner) : "none")}</span>`,
-      ];
+      const bits = [];
+      if (isSsh && current.ssh_target) {
+        const sshLoc = current.ssh_port
+          ? `${current.ssh_target}:${current.ssh_port}`
+          : current.ssh_target;
+        bits.push(`<span>SSH: ${escapeText(sshLoc)}</span>`);
+        if (kind === "ssh_cli" && current.ssh_remote_cli) {
+          bits.push(`<span>Remote CLI: ${escapeText(current.ssh_remote_cli)}</span>`);
+        }
+      } else {
+        bits.push(`<span>CWD: ${escapeText(cwd)}</span>`);
+      }
+      bits.push(`<span>Stationed: ${escapeText(owner ? agentLabel(owner) : "none")}</span>`);
       if (current.parent) bits.push(`<span>Parent: ${escapeText(current.parent)}</span>`);
       bits.push(`<span>${escapeText(kindTitle(current))}</span>`);
       bits.push(`<span>${current.alive === false ? "Not live" : "Live"}</span>`);
@@ -642,7 +664,11 @@
       if (els.termFocusHint) {
         els.termFocusHint.textContent = kind === "nested_cli"
           ? "Type to use the inner CLI"
-          : "Type to use this shell";
+          : kind === "ssh_cli"
+            ? "Type to use the remote CLI"
+            : kind === "ssh"
+              ? "Type to use this SSH shell"
+              : "Type to use this shell";
         if (current.alive === false) els.termFocusHint.textContent = "This terminal is not live";
       }
       if (els.termOutput) {
@@ -1740,20 +1766,56 @@
     });
   }
 
+  function syncTermFormFields() {
+    if (!els.termForm) return;
+    const kindInput = els.termForm.querySelector('input[name="term-kind"]:checked');
+    const kind = (kindInput && kindInput.value) || "cli";
+    const isSsh = kind === "ssh" || kind === "ssh_cli";
+    if (els.termSshFields) els.termSshFields.hidden = !isSsh;
+    if (els.termSshTarget) els.termSshTarget.required = isSsh;
+    if (els.termSshRemoteCliWrap) els.termSshRemoteCliWrap.hidden = kind !== "ssh_cli";
+  }
+
   if (els.termForm) {
+    els.termForm.querySelectorAll('input[name="term-kind"]').forEach((radio) => {
+      radio.addEventListener("change", syncTermFormFields);
+    });
+    syncTermFormFields();
     els.termForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const name = els.termName.value.trim();
       if (!name) return;
       const kindInput = els.termForm.querySelector('input[name="term-kind"]:checked');
       const kind = (kindInput && kindInput.value) || "cli";
+      const payload = { name, kind };
+      if (kind === "ssh" || kind === "ssh_cli") {
+        const sshTarget = els.termSshTarget ? els.termSshTarget.value.trim() : "";
+        if (!sshTarget) {
+          appendSystem("Enter an SSH target such as user@host.");
+          if (els.termSshTarget) els.termSshTarget.focus();
+          return;
+        }
+        payload.ssh_target = sshTarget;
+        const sshPortRaw = els.termSshPort ? els.termSshPort.value.trim() : "";
+        if (sshPortRaw) payload.ssh_port = Number(sshPortRaw);
+        const sshIdentity = els.termSshIdentity ? els.termSshIdentity.value.trim() : "";
+        if (sshIdentity) payload.ssh_identity = sshIdentity;
+        if (kind === "ssh_cli") {
+          const remoteCli = els.termSshRemoteCli ? els.termSshRemoteCli.value.trim() : "";
+          if (remoteCli) payload.ssh_remote_cli = remoteCli;
+        }
+      }
       try {
         await json("/api/terminals", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, kind }),
+          body: JSON.stringify(payload),
         });
         els.termName.value = "";
+        if (els.termSshTarget) els.termSshTarget.value = "";
+        if (els.termSshPort) els.termSshPort.value = "";
+        if (els.termSshIdentity) els.termSshIdentity.value = "";
+        if (els.termSshRemoteCli) els.termSshRemoteCli.value = "";
         toggleForm(els.termForm, false);
         state.workspaceView = "grid";
         await loadRoster();

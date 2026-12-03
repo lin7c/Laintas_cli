@@ -1475,11 +1475,16 @@ class TerminalInfo:
     last_cwd: Optional[str] = None
     # Persist across CLI process restarts unless explicitly ephemeral.
     persistent: bool = True
-    # shell | nested_cli | app — how to respawn this terminal after a restart.
+    # shell | nested_cli | app | ssh | ssh_cli — how to respawn after a restart.
     kind: str = "shell"
     app_name: Optional[str] = None
     # Invitation ID for a newly created nested CLI waiting to auto-accept via terminal_link.
     link_creation_id: Optional[str] = None
+    # Remote SSH metadata when kind in ("ssh", "ssh_cli").
+    ssh_target: Optional[str] = None
+    ssh_port: Optional[int] = None
+    ssh_identity: Optional[str] = None
+    ssh_remote_cli: Optional[str] = None
 
     @property
     def stationed_agent_ids(self) -> list:
@@ -1651,6 +1656,10 @@ def restore_persisted_terminals(create_session, root_id: str = "primary") -> lis
                 kind=meta.get("kind"),
                 app_name=meta.get("app_name") or None,
                 link_creation_id=link_creation_id,
+                ssh_target=meta.get("ssh_target") or None,
+                ssh_port=meta.get("ssh_port"),
+                ssh_identity=meta.get("ssh_identity") or None,
+                ssh_remote_cli=meta.get("ssh_remote_cli") or None,
             )
         except Exception as exc:
             try:
@@ -1884,7 +1893,11 @@ def register_terminal(session, command: str, depth: int, name: str = None,
                       persistent: bool = True,
                       kind: str = None,
                       app_name: str = None,
-                      link_creation_id: str = None) -> str:
+                      link_creation_id: str = None,
+                      ssh_target: str = None,
+                      ssh_port: int = None,
+                      ssh_identity: str = None,
+                      ssh_remote_cli: str = None) -> str:
     """Register a terminal under one parent; names are never replaced implicitly."""
     global _terminal_registry, _terminal_counter
     if name != "term0":
@@ -1935,9 +1948,15 @@ def register_terminal(session, command: str, depth: int, name: str = None,
             kind="",
             app_name=app_name or None,
             link_creation_id=link_creation_id,
+            ssh_target=ssh_target or None,
+            ssh_port=int(ssh_port) if ssh_port is not None else None,
+            ssh_identity=ssh_identity or None,
+            ssh_remote_cli=ssh_remote_cli or None,
         )
         import terminal_persistence
-        info.kind = kind or terminal_persistence.infer_kind(command, app_name or "")
+        inferred_ssh = terminal_persistence.infer_ssh_target(command, ssh_target or "")
+        info.ssh_target = inferred_ssh or None
+        info.kind = kind or terminal_persistence.infer_kind(command, app_name or "", inferred_ssh)
         info.app_name = terminal_persistence.infer_app_name(command, app_name or "") or None
         if name == "term0":
             primaries = [

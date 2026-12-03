@@ -211,7 +211,35 @@
               <input type="radio" name="term-kind" value="shell">
               Shell terminal — a plain shell. Type into it after opening the preview.
             </label>
+            <label>
+              <input type="radio" name="term-kind" value="ssh">
+              SSH terminal — a remote shell over SSH.
+            </label>
+            <label>
+              <input type="radio" name="term-kind" value="ssh_cli">
+              Remote SSH CLI — a remote laintas-cli linked over SSH tunnels.
+            </label>
           </fieldset>
+          <div class="term-ssh-fields" id="term-ssh-fields" hidden>
+            <label class="term-ssh-field">
+              <span>SSH target</span>
+              <input id="term-ssh-target" type="text" placeholder="user@host" autocomplete="off">
+            </label>
+            <div class="term-ssh-row">
+              <label class="term-ssh-field">
+                <span>Port (optional)</span>
+                <input id="term-ssh-port" type="number" min="1" max="65535" placeholder="22" autocomplete="off">
+              </label>
+              <label class="term-ssh-field">
+                <span>Identity key (optional)</span>
+                <input id="term-ssh-identity" type="text" placeholder="~/.ssh/id_ed25519" autocomplete="off">
+              </label>
+            </div>
+            <label class="term-ssh-field" id="term-ssh-remote-cli-wrap" hidden>
+              <span>Remote CLI command (optional)</span>
+              <input id="term-ssh-remote-cli" type="text" placeholder="laintas-cli" autocomplete="off">
+            </label>
+          </div>
           <button type="button" class="text-btn" id="term-cancel">Cancel</button>
         </form>
         <div class="term-grid" id="term-grid"></div>

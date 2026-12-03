@@ -478,8 +478,48 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         requested = "cli"
     elif requested in {"shell", "bash"}:
         requested = "shell"
+    elif requested in {"ssh_cli", "ssh-cli"}:
+        requested = "ssh_cli"
+    elif requested == "ssh":
+        requested = "ssh_cli" if bool((body or {}).get("ssh_cli")) else "ssh"
     else:
-        return 400, {"error": "kind must be 'cli' (a nested laintas-cli terminal) or 'shell'"}
+        return 400, {"error": "kind must be 'cli' (a nested laintas-cli terminal), 'shell', 'ssh', or 'ssh_cli'"}
+    ssh_target = None
+    ssh_port = None
+    ssh_identity = None
+    ssh_remote_cli = None
+    ssh_cmd = None
+    if requested in {"ssh", "ssh_cli"}:
+        import shutil as _shutil
+        import terminal_persistence as _tp
+        if not _shutil.which("ssh"):
+            return 503, {"error": "OpenSSH client ('ssh') was not found in PATH."}
+        raw_target = (
+            (body or {}).get("ssh_target")
+            or (body or {}).get("ssh")
+            or (body or {}).get("target")
+            or ""
+        )
+        raw_port = (body or {}).get("ssh_port")
+        if raw_port is None:
+            raw_port = (body or {}).get("port")
+        raw_identity = (body or {}).get("ssh_identity")
+        if raw_identity is None:
+            raw_identity = (body or {}).get("identity")
+        raw_remote_cli = (body or {}).get("ssh_remote_cli")
+        if raw_remote_cli is None:
+            raw_remote_cli = (body or {}).get("remote_cli")
+        try:
+            ssh_target = _tp.validate_ssh_target(raw_target)
+            ssh_port = _tp.validate_ssh_port(raw_port)
+            ssh_identity = _tp.validate_ssh_identity(raw_identity, must_exist=True)
+            if requested == "ssh_cli":
+                ssh_remote_cli = _tp.validate_ssh_remote_cli(raw_remote_cli)
+            else:
+                ssh_cmd = _tp.build_ssh_command(
+                    ssh_target, port=ssh_port, identity=ssh_identity)
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
     try:
         import agent_loop as runtime
         import laintas_cli as cli
@@ -497,25 +537,48 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
     service = None
     invitation = None
     instance = None
+    registry = find_agent_registry()
+    parent_identity = (
+        (getattr(registry, "terminal_meta", None) or {}).get("name")
+        if registry and getattr(registry, "depth", 0) > 0 else cli._LOCAL_TERMINAL_NAME
+    ) or cli._LOCAL_TERMINAL_NAME
     try:
         terminal_link.check_terminal_creation()
-        if requested == "cli":
+        if requested in {"cli", "ssh_cli"}:
             try:
                 service = terminal_link.get_service()
             except terminal_link.LinkError:
                 if terminal_link._service is not None:
                     raise
             if service is None:
-                return 503, {"error": "A CLI terminal needs the terminal-link service. Create a shell with kind=shell instead."}
+                msg = (
+                    "A remote CLI terminal needs the terminal-link service. Create a plain SSH shell with kind=ssh instead."
+                    if requested == "ssh_cli"
+                    else "A CLI terminal needs the terminal-link service. Create a shell with kind=shell instead."
+                )
+                return 503, {"error": msg}
             owner = runtime.get_current_agent() or runtime.get_agent("primary")
-            instance, invitation = service.prepare_created(name, owner.id if owner else "")
+            if requested == "ssh_cli":
+                import terminal_persistence as _tp
+                launch = _tp.prepare_ssh_cli_launch(
+                    service,
+                    name,
+                    owner.id if owner else "",
+                    ssh_target,
+                    parent_terminal=parent_identity,
+                    depth=cli._REPL_PROCESS_DEPTH + 1,
+                    port=ssh_port,
+                    identity=ssh_identity,
+                    remote_cli=ssh_remote_cli,
+                    must_exist_identity=True,
+                )
+                ssh_cmd = launch["command"]
+                instance = launch["instance"]
+                invitation = launch["invitation"]
+            else:
+                instance, invitation = service.prepare_created(name, owner.id if owner else "")
     except Exception as exc:
         return 400, {"error": str(exc)}
-    registry = find_agent_registry()
-    parent_identity = (
-        (getattr(registry, "terminal_meta", None) or {}).get("name")
-        if registry and getattr(registry, "depth", 0) > 0 else cli._LOCAL_TERMINAL_NAME
-    ) or cli._LOCAL_TERMINAL_NAME
     if requested == "cli":
         lain_cmd = cli._build_connected_subterminal_cmd(
             name,
@@ -526,6 +589,14 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         )
         command = "laintas-cli"
         kind = "nested_cli"
+    elif requested == "ssh_cli":
+        lain_cmd = ssh_cmd
+        command = f"ssh-cli:{ssh_target}"
+        kind = "ssh_cli"
+    elif requested == "ssh":
+        lain_cmd = ssh_cmd
+        command = f"ssh:{ssh_target}"
+        kind = "ssh"
     else:
         lain_cmd = cli.DEFAULT_SHELL
         command = cli.DEFAULT_SHELL
@@ -544,6 +615,14 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
             "parent_terminal": "term0",
             "kind": kind,
         }
+        if requested in {"ssh", "ssh_cli"}:
+            reg_kwargs["ssh_target"] = ssh_target
+            if ssh_port is not None:
+                reg_kwargs["ssh_port"] = ssh_port
+            if ssh_identity:
+                reg_kwargs["ssh_identity"] = ssh_identity
+        if requested == "ssh_cli" and ssh_remote_cli:
+            reg_kwargs["ssh_remote_cli"] = ssh_remote_cli
         if invitation is not None:
             reg_kwargs["link_creation_id"] = invitation["id"]
         runtime.register_terminal(sub, command, 0, **reg_kwargs)
@@ -565,7 +644,14 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         if isinstance(exc, (KeyboardInterrupt, SystemExit)):
             raise
         return 502, {"error": f"Could not create terminal '{name}': {exc}"}
-    return 200, {"ok": True, "terminal": {"name": name, "kind": kind, "parent_terminal": "term0"}}
+    payload_term = {"name": name, "kind": kind, "parent_terminal": "term0"}
+    if requested in {"ssh", "ssh_cli"}:
+        payload_term["ssh_target"] = ssh_target
+        if ssh_port is not None:
+            payload_term["ssh_port"] = ssh_port
+    if requested == "ssh_cli" and ssh_remote_cli:
+        payload_term["ssh_remote_cli"] = ssh_remote_cli
+    return 200, {"ok": True, "terminal": payload_term}
 
 
 def _manager_agent(runtime):
@@ -1070,6 +1156,9 @@ def _roster_payload() -> dict:
             "stationed_agent_id": getattr(terminal, "stationed_agent_id", None),
             "last_cwd": getattr(terminal, "last_cwd", None),
             "kind": getattr(terminal, "kind", "shell"),
+            "ssh_target": getattr(terminal, "ssh_target", None),
+            "ssh_port": getattr(terminal, "ssh_port", None),
+            "ssh_remote_cli": getattr(terminal, "ssh_remote_cli", None),
         })
     return {"app": "host", "source": "host", "agents": agents, "terminals": terminals}
 

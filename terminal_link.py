@@ -89,11 +89,20 @@ def _json(value):
 
 class LocalTransport:
     """Private loopback rendezvous; never follows a peer-provided URL."""
-    def __init__(self, root, instance, user_id, handler):
+    def __init__(self, root, instance, user_id, handler, *,
+                 listen_port: int = 0, secret: str = None):
         self.root = Path(root) / "terminal-endpoints"
         self.ref = valid_ref("local:" + instance)
         self.user_id = str(user_id)
-        self.secret = secrets.token_hex(32)
+        if secret is not None:
+            if not isinstance(secret, str) or not re.fullmatch(r"[0-9a-f]{64}", secret):
+                raise LinkError("Invalid terminal transport secret")
+            self.secret = secret
+        else:
+            self.secret = secrets.token_hex(32)
+        self.listen_port = int(listen_port or 0)
+        if not (0 <= self.listen_port <= 65535):
+            raise LinkError("Invalid terminal listen port")
         self.handler = handler
         self.server = None
         self.thread = None
@@ -102,11 +111,37 @@ class LocalTransport:
         self._last_publish = 0.0
         self._record_cache_lock = threading.Lock()
         self._record_cache = {}  # path_str -> (mtime_ns, size, row)
+        # In-memory loopback peers reachable via SSH port-forwarding tunnels
+        # (no shared terminal-endpoints filesystem across hosts).
+        self._direct_peers = {}  # ref -> {"ref", "port", "secret", "user_id"}
+
+    def register_peer(self, ref: str, *, port: int, secret: str, user_id: str = "") -> None:
+        ref = valid_ref(ref)
+        if not isinstance(port, int) or not (1 <= port <= 65535):
+            raise LinkError("Invalid peer port")
+        if not isinstance(secret, str) or not re.fullmatch(r"[0-9a-f]{64}", secret):
+            raise LinkError("Invalid peer secret")
+        with self._record_cache_lock:
+            self._direct_peers[ref] = {
+                "ref": ref,
+                "port": port,
+                "secret": secret,
+                "user_id": str(user_id or ""),
+                "tunnel": True,
+            }
+
+    def unregister_peer(self, ref: str) -> None:
+        with self._record_cache_lock:
+            self._direct_peers.pop(str(ref or ""), None)
 
     def record(self, ref):
         ref = valid_ref(ref)
         if not ref.startswith("local:"):
             raise LinkError("Not a local terminal")
+        with self._record_cache_lock:
+            direct = self._direct_peers.get(ref)
+        if direct is not None:
+            return dict(direct)
         path = self.root / (ref[6:] + ".json")
         if path.is_symlink() or self.root.is_symlink():
             raise LinkError("Unsafe terminal endpoint")
@@ -262,7 +297,7 @@ class LocalTransport:
                 finally:
                     self.slots.release()
 
-        self.server = Server(("127.0.0.1", 0), Handler)
+        self.server = Server(("127.0.0.1", self.listen_port), Handler)
         self.thread = threading.Thread(target=self.server.serve_forever, name="term-endpoint", daemon=True)
         self.publish()
         self.thread.start()
@@ -344,7 +379,9 @@ class Service:
                 self.adapter.cancel_owned(self.parent["id"])
             expired = [key for key, value in self.pending.items() if value["expires"] < time.time()]
             for key in expired:
-                self.pending.pop(key, None)
+                row = self.pending.pop(key, None)
+                if row and row.get("target") and hasattr(self.transport, "unregister_peer"):
+                    self.transport.unregister_peer(row["target"])
         if not children:
             return
         poller = self._get_poller()
@@ -527,6 +564,8 @@ class Service:
                 if pending:
                     self._check_child(pending, source, p)
                     self.pending.pop(pending["id"], None)
+                    if pending.get("target") and hasattr(self.transport, "unregister_peer"):
+                        self.transport.unregister_peer(pending["target"])
                 return {}
             self._check_child(child, source, p)
             self._drop_child(child)
@@ -628,15 +667,21 @@ class Service:
             payload = {"id": child["id"], "token": child["token"], "job_id": job_id}
         self.transport.call(child["target"], "cancel", payload)
 
-    def _drop_parent(self):
+    def _drop_parent(self, *, keep_peer: bool = False):
         if self.parent:
+            parent_ref = self.parent.get("parent")
             self.adapter.cancel_owned(self.parent["id"])
             self.adapter.leave_child()
+            if not keep_peer and parent_ref and hasattr(self.transport, "unregister_peer"):
+                self.transport.unregister_peer(parent_ref)
         self.parent = None
 
-    def _drop_child(self, child):
+    def _drop_child(self, child, *, keep_peer: bool = False):
         self.children.pop(child["alias"], None)
         self.adapter.remove_child(child)
+        target_ref = child.get("target")
+        if not keep_peer and target_ref and hasattr(self.transport, "unregister_peer"):
+            self.transport.unregister_peer(target_ref)
 
     def release(self, alias=None, *, timeout: float = 8.0):
         with self.lock:
@@ -644,7 +689,7 @@ class Service:
                 if not self.parent:
                     raise LinkError("This terminal has no controller")
                 row = dict(self.parent)
-                self._drop_parent()
+                self._drop_parent(keep_peer=True)
                 target = row["parent"]
             else:
                 row = self.children.get(alias)
@@ -654,7 +699,7 @@ class Service:
                         raise LinkError("No adopted terminal with this name")
                     self.pending.pop(row["id"], None)
                 else:
-                    self._drop_child(row)
+                    self._drop_child(row, keep_peer=True)
                 target = row["target"]
         try:
             try:
@@ -664,6 +709,9 @@ class Service:
                 self.transport.call(target, "release", {"id": row["id"], "token": row["token"]})
         except LinkError:
             self.adapter.notice("Relation released locally; the other endpoint is offline. Its execution lease will expire")
+        finally:
+            if target and hasattr(self.transport, "unregister_peer"):
+                self.transport.unregister_peer(target)
 
     def close(self):
         self.stop.set()

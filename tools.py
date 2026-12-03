@@ -6679,6 +6679,120 @@ def _bi_terminal_create(params: dict, ctx: ToolCtx) -> dict:
     owner = ctx.get_agent(ctx.agent_id) if ctx.get_agent and ctx.agent_id else None
     import agent_loop as _al
     parent_terminal = _al.agent_deployment_terminal(owner) or "term0"
+    ssh_raw = (params.get("ssh") or params.get("ssh_target") or "").strip()
+    want_ssh_cli = bool(
+        params.get("ssh_cli")
+        or str(params.get("kind") or "").strip().lower() in {"ssh_cli", "ssh-cli"}
+    )
+    if want_ssh_cli and not ssh_raw:
+        return {"ok": False, "error": "ssh_cli requires 'ssh' target"}
+    if ssh_raw:
+        import shutil as _shutil
+        import terminal_persistence as _tp
+        if not _shutil.which("ssh"):
+            return {"ok": False, "error": "OpenSSH client ('ssh') was not found in PATH"}
+        try:
+            ssh_target = _tp.validate_ssh_target(ssh_raw)
+            ssh_port = _tp.validate_ssh_port(params.get("ssh_port"))
+            ssh_identity = _tp.validate_ssh_identity(
+                params.get("ssh_identity"), must_exist=True)
+            ssh_remote_cli = (
+                _tp.validate_ssh_remote_cli(params.get("ssh_remote_cli"))
+                if want_ssh_cli else None
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        service = None
+        invitation = None
+        if want_ssh_cli:
+            import terminal_link as _tl
+            try:
+                _tl.check_terminal_creation()
+                try:
+                    service = _tl.get_service()
+                except _tl.LinkError:
+                    if _tl._service is not None:
+                        raise
+                if service is None:
+                    return {
+                        "ok": False,
+                        "error": "Remote CLI terminal requires the terminal-link service",
+                    }
+                launch = _tp.prepare_ssh_cli_launch(
+                    service,
+                    name,
+                    owner.id if owner else (ctx.agent_id or ""),
+                    ssh_target,
+                    parent_terminal=parent_terminal,
+                    depth=ctx.depth + 1,
+                    port=ssh_port,
+                    identity=ssh_identity,
+                    remote_cli=ssh_remote_cli,
+                    must_exist_identity=True,
+                )
+                lain_cmd = launch["command"]
+                invitation = launch["invitation"]
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        else:
+            lain_cmd = _tp.build_ssh_command(
+                ssh_target, port=ssh_port, identity=ssh_identity)
+        try:
+            sub = ctx.deps.SubTerminalSession(lain_cmd, use_tmux=False)
+        except TypeError:
+            sub = ctx.deps.SubTerminalSession(lain_cmd)
+        sub.start()
+        time.sleep(0.15)
+        if not sub.is_alive():
+            try:
+                sub.close()
+            except Exception:
+                pass
+            if service is not None:
+                try:
+                    service.release(name)
+                except Exception:
+                    pass
+            kind_label = "SSH CLI" if want_ssh_cli else "SSH"
+            return {"ok": False, "error": f"failed to start {kind_label} terminal '{name}' ({ssh_target})"}
+        sub.read_output(timeout=0.1)
+        kind_val = "ssh_cli" if want_ssh_cli else "ssh"
+        display_cmd = f"ssh-cli:{ssh_target}" if want_ssh_cli else f"ssh:{ssh_target}"
+        reg_kwargs = {
+            "name": name,
+            "parent_terminal": parent_terminal,
+            "kind": kind_val,
+            "ssh_target": ssh_target,
+            "ssh_port": ssh_port,
+            "ssh_identity": ssh_identity,
+        }
+        if want_ssh_cli:
+            reg_kwargs["ssh_remote_cli"] = ssh_remote_cli
+            if invitation is not None:
+                reg_kwargs["link_creation_id"] = invitation["id"]
+        try:
+            ctx.register_terminal(sub, display_cmd, ctx.depth, **reg_kwargs)
+        except Exception as exc:
+            sub.close()
+            if service is not None:
+                try:
+                    service.release(name)
+                except Exception:
+                    pass
+            return {"ok": False, "error": f"could not register terminal '{name}': {exc}"}
+        out = {
+            "ok": True,
+            "result": (
+                f"Created remote CLI sub-terminal {name} -> {ssh_target}"
+                if want_ssh_cli else f"Created SSH sub-terminal {name} -> {ssh_target}"
+            ),
+            "terminal": name,
+            "kind": kind_val,
+            "ssh_target": ssh_target,
+        }
+        if want_ssh_cli:
+            out["ssh_remote_cli"] = ssh_remote_cli
+        return out
     cli_entry = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cli_entry.py")
     terminal_id = paths.child_terminal_id(name, parent_terminal)
     launch = [
@@ -6743,8 +6857,14 @@ def _bi_terminal_list(params: dict, ctx: ToolCtx) -> dict:
         stationed = f" [stationed: {', '.join(t.stationed_agent_ids)}]" if t.stationed_agent_ids else ""
         trigger = f" [trigger: {t.trigger_pattern!r}]" if t.trigger_pattern else ""
         parent = f" [parent: {t.parent_terminal}]" if t.parent_terminal else " [root]"
+        if getattr(t, "kind", "") == "ssh_cli" and getattr(t, "ssh_target", None):
+            ssh_tag = f" [ssh-cli: {t.ssh_target}]"
+        elif getattr(t, "ssh_target", None):
+            ssh_tag = f" [ssh: {t.ssh_target}]"
+        else:
+            ssh_tag = ""
         lines.append(
-            f"  {t.name} ({t.command}) [{status}]{parent}{stationed}{trigger}")
+            f"  {t.name} ({t.command}) [{status}]{parent}{ssh_tag}{stationed}{trigger}")
     return {"ok": True, "result": "\n".join(lines)}
 
 
@@ -12129,6 +12249,26 @@ def register_builtin_tools() -> None:
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": "Terminal name"},
+                    "ssh": {
+                        "type": "string",
+                        "description": "Optional SSH target (host or user@host) to open a remote SSH shell sub-terminal",
+                    },
+                    "ssh_port": {
+                        "type": "integer",
+                        "description": "Optional SSH port (1-65535) when ssh is set",
+                    },
+                    "ssh_identity": {
+                        "type": "string",
+                        "description": "Optional SSH private key path when ssh is set",
+                    },
+                    "ssh_cli": {
+                        "type": "boolean",
+                        "description": "When true with ssh, launch a linked remote laintas-cli over SSH tunnels instead of a plain shell",
+                    },
+                    "ssh_remote_cli": {
+                        "type": "string",
+                        "description": "Optional remote laintas-cli executable or command when ssh_cli is true (default: laintas-cli)",
+                    },
                 },
                 "required": ["name"],
             },

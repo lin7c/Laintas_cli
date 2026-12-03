@@ -4147,7 +4147,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             "that Agent. The view does not send work — assign work from the CLI "
             "prompt with @name, or use /station."
         )),
-    CommandSpec("/term", "Create, enter and link terminals", "Agents & Terminals", "/term [name [--cli|--shell]|peers|adopt <id> --name <name>|accept <invite>|release [name]|rename <old> <new>]", aliases=("/t",), subcommands=("peers", "adopt", "accept", "release", "rename")),
+    CommandSpec("/term", "Create, enter and link terminals", "Agents & Terminals", "/term [name [--cli|--shell|--ssh <target> [--cli] [--remote-cli <cmd>] [-p <port>] [-i <key>]]|peers|adopt <id> --name <name>|accept <invite>|release [name]|rename <old> <new>]", aliases=("/t",), subcommands=("peers", "adopt", "accept", "release", "rename")),
     CommandSpec(
         "/app", "Run a registered application in its own sub-terminal with its own agent",
         "Agents & Terminals",
@@ -4329,7 +4329,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("/tools", "List registered tools", "Config & Tools"),
     CommandSpec("/tool", "Invoke a tool directly", "Config & Tools", "/tool <name> [json-params]"),
     CommandSpec("/skill", "Manage skills", "Config & Tools", "/skill [manager|list|trust|revoke|load|unload|reload|new|dir]", subcommands=("manager", "list", "trust", "revoke", "load", "unload", "reload", "new", "dir")),
-    CommandSpec("/mcp", "Manage MCP servers", "Config & Tools", "/mcp {list|trust|revoke|connect|disconnect|reload|tools|init|config}", subcommands=("list", "trust", "revoke", "connect", "disconnect", "reload", "tools", "init", "config")),
+    CommandSpec("/mcp", "Manage MCP servers", "Config & Tools", "/mcp {list|trust|revoke|connect|disconnect|reload|tools|init|config|remove|disable|enable}", subcommands=("list", "trust", "revoke", "connect", "disconnect", "reload", "tools", "init", "config", "remove", "disable", "enable")),
     CommandSpec("/bash", "Run a command through term0", "Config & Tools", "/bash <command>|list|add <command>|remove <command>", subcommands=("list", "add", "remove")),
     CommandSpec("/memory", "Manage memory (interactive view/delete); split into global/local", "Config & Tools", "/memory [global|local|persistent|project|show <id|name>|status|compact [dry]]", subcommands=("global", "local", "persistent", "project", "show", "status", "compact")),
     CommandSpec(
@@ -4787,9 +4787,11 @@ _ARG_COMPLETIONS: dict[str, tuple] = {
         (("trust", "*"), _YES_FLAG),
     ),
     "/mcp": (
-        ((("trust", "revoke", "connect", "disconnect", "tools"),),
+        ((("trust", "revoke", "connect", "disconnect", "tools",
+           "remove", "disable", "enable"),),
          _cached_provider("mcp", _mcp_server_loader)),
         (("trust", "*"), _YES_FLAG),
+        (("remove", "*"), _YES_FLAG),
     ),
     "/memory": ((("show",), _cached_provider("memory", _memory_loader)),),
     "/messages": (((("read", "dismiss"),), _cached_provider("messages", _message_loader)),),
@@ -13831,15 +13833,25 @@ def _show_terminal_manager_once(primary_session=None):
                    f"{uptime / 3600:.1f}h")
             info = get_terminal(name)
             agents = len(info.stationed_agent_ids) if info else 0
+            term_kind = getattr(info, "kind", "") if info else ""
+            ssh_target = getattr(info, "ssh_target", None) if info else None
+            badge = (
+                "PRIMARY" if primary
+                else "SSH·CLI" if term_kind == "ssh_cli"
+                else "SSH" if term_kind == "ssh"
+                else "APP" if term_kind == "app"
+                else "CLI" if term_kind == "nested_cli"
+                else "TERM"
+            )
             items.append(resource_ui.UIItem(
                 key=name,
                 title=_terminal_display_name(name) + (" (current)" if primary else ""),
                 subtitle=str(command or "No command").replace("\n", " "),
-                badge="PRIMARY" if primary else "TERM",
+                badge=badge,
                 status=("alive" if alive else "ended") + (f"  {age}" if created else ""),
                 status_style="class:success" if alive else "class:error",
                 payload=(name, command, session, created, alive, primary),
-                search_text=f"{info.parent_terminal if info else ''} {agents}",
+                search_text=f"{info.parent_terminal if info else ''} {agents} {term_kind} {ssh_target or ''}",
             ))
         return items
 
@@ -13868,13 +13880,22 @@ def _show_terminal_manager_once(primary_session=None):
             f"Parent       {(_LOCAL_PARENT_TERMINAL if primary else _terminal_display_name(info.parent_terminal or '') if info else '') or '(root)'}",
             f"Agents       {(', '.join(info.stationed_agent_ids) if info else '') or '(none)'}",
             f"Return code  {session.returncode if session else 'N/A'}",
+        ]
+        if info and getattr(info, "ssh_target", None):
+            ssh_desc = str(info.ssh_target)
+            if getattr(info, "ssh_port", None):
+                ssh_desc += f" (port {info.ssh_port})"
+            metadata.append(f"SSH Target   {ssh_desc}")
+        if info and getattr(info, "ssh_remote_cli", None):
+            metadata.append(f"Remote CLI   {info.ssh_remote_cli}")
+        metadata.extend([
             "",
             "Command",
             str(command or "(none)"),
             "",
             f"Output · {len(output)} characters buffered",
             screen or "(no output yet)",
-        ]
+        ])
         detail = resource_ui.UIDetail.text(
             item.title, "\n".join(metadata),
             "Live output · refreshes automatically")
@@ -14916,6 +14937,11 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     ("/mcp", "reload"): _arg_rule(1, "/mcp reload"),
     ("/mcp", "init"): _arg_rule(1, "/mcp init"),
     ("/mcp", "config"): _arg_rule(1, "/mcp config"),
+    ("/mcp", "remove"): _arg_rule(
+        3, "/mcp remove <name> [--yes]", flag_start=2,
+        allowed_flags=("--yes",)),
+    ("/mcp", "disable"): _arg_rule(2, "/mcp disable <name>"),
+    ("/mcp", "enable"): _arg_rule(2, "/mcp enable <name>"),
     ("/bash", "list"): _arg_rule(1, "/bash list"),
     ("/bash", "add"): _arg_rule(2, "/bash add <command>"),
     ("/bash", "remove"): _arg_rule(2, "/bash remove <command>"),
@@ -24074,6 +24100,26 @@ def _cmd_skill(parts: list) -> bool:
     return False
 
 
+def _warn_mcp_trust_stale(mgr, stale_names: list) -> None:
+    """Name servers whose trust approval a config edit just invalidated.
+
+    MCP trust is granted against the hash of the whole mcp.json, so any
+    edit (remove / disable / enable) stales every other approval. Only
+    servers that are still configured and enabled can surprise the user
+    with a not-trusted error, so only those are worth a warning.
+    """
+    if not stale_names:
+        return
+    cfg = mgr.load_config().get("servers", {})
+    affected = [n for n in stale_names
+                if n in cfg and cfg[n].get("enabled", True)]
+    if affected:
+        console.print(
+            "[yellow]Trust approvals are tied to the whole config file, so "
+            f"this edit invalidated trust for: {', '.join(affected)}. "
+            "Re-approve each with /mcp trust <name>.[/yellow]")
+
+
 def _cmd_mcp(parts: list) -> bool:
     if not _get_mcp_mod().MCP_AVAILABLE:
         console.print(f"[yellow]mcp SDK not installed: {_get_mcp_mod().MCP_IMPORT_ERROR}[/yellow]")
@@ -24199,6 +24245,44 @@ def _cmd_mcp(parts: list) -> bool:
             ok, msg = mgr.disconnect(server_name)
             style = "green" if ok else "red"
             console.print(f"[{style}]{server_name}: {msg}[/{style}]")
+    elif sub in ("remove", "disable", "enable"):
+        server_name = parts[2] if len(parts) >= 3 else ""
+        if not server_name and sys.stdin.isatty():
+            server_name = _pick_mcp_server(f"{sub.title()} MCP Server")
+        if not server_name:
+            console.print("[dim]MCP server selection cancelled.[/dim]")
+        elif server_name not in mgr.load_raw_config().get("servers", {}):
+            console.print(f"[red]Unknown MCP server: {server_name}[/red]")
+        elif sub == "remove":
+            approved = "--yes" in parts[3:]
+            if not approved and sys.stdin.isatty():
+                server_cfg = mgr.load_raw_config()["servers"][server_name]
+                argv = [server_cfg.get("command")] + list(server_cfg.get("args") or [])
+                approved = _blocking_approval_prompt(
+                    "Remove MCP server",
+                    f"Server: {server_name}\nCommand: {argv}\n"
+                    f"Config: {_get_mcp_mod().CONFIG_PATH}",
+                    "Remove this server from the config?",
+                    allow_always=False,
+                ) == "yes"
+            if not approved:
+                console.print("[yellow]MCP server not removed.[/yellow]")
+            else:
+                ok, msg, stale = mgr.remove_server(server_name)
+                style = "green" if ok else "red"
+                console.print(f"[{style}]{msg}[/{style}]")
+                if ok:
+                    _warn_mcp_trust_stale(mgr, stale)
+        else:
+            ok, msg, stale = mgr.set_server_enabled(server_name, sub == "enable")
+            style = "green" if ok else "red"
+            console.print(f"[{style}]{msg}[/{style}]")
+            if ok and stale:
+                _warn_mcp_trust_stale(mgr, stale)
+            if ok and sub == "enable":
+                console.print(f"[dim]If its trust approval went stale with the "
+                              f"config change, run /mcp trust {server_name} "
+                              f"before /mcp connect {server_name}.[/dim]")
     elif sub == "reload":
         results = mgr.reload()
         for n, ok, m in results:
@@ -24216,7 +24300,7 @@ def _cmd_mcp(parts: list) -> bool:
     elif sub == "config":
         console.print(str(_get_mcp_mod().CONFIG_PATH))
     else:
-        console.print("[yellow]Usage: /mcp {list|trust <n>|revoke <n>|connect <n>|disconnect <n>|reload|tools <n>|init|config}[/yellow]")
+        console.print("[yellow]Usage: /mcp {list|trust <n>|revoke <n>|connect <n>|disconnect <n>|reload|tools <n>|init|config|remove <n>|disable <n>|enable <n>}[/yellow]")
 
     return False
 
@@ -24427,6 +24511,73 @@ def _create_restored_terminal_session(record: dict, agent_registry=None):
     last_cwd = str(record.get("last_cwd") or "") or None
     if last_cwd and not os.path.isdir(last_cwd):
         last_cwd = os.getcwd()
+    if kind == terminal_persistence.KIND_SSH_CLI:
+        ssh_target = terminal_persistence.infer_ssh_target(
+            record.get("command") or "", record.get("ssh_target") or "")
+        if not ssh_target:
+            raise RuntimeError(f"SSH CLI terminal '{record.get('name')}' is missing ssh_target")
+        name = record.get("name")
+        import terminal_link
+        terminal_link.check_terminal_creation()
+        service = terminal_link._service
+        if service is None:
+            raise RuntimeError(f"SSH CLI terminal '{name}' requires the terminal-link service")
+        owner = get_current_agent() or get_agent("primary")
+        launch = terminal_persistence.prepare_ssh_cli_launch(
+            service,
+            name,
+            owner.id if owner else "",
+            ssh_target,
+            parent_terminal=record.get("parent_terminal") or "term0",
+            depth=_REPL_PROCESS_DEPTH + 1,
+            port=record.get("ssh_port"),
+            identity=record.get("ssh_identity"),
+            remote_cli=record.get("ssh_remote_cli") or "laintas-cli",
+        )
+        invitation = launch["invitation"]
+        sub = SubTerminalSession(launch["command"], use_tmux=False)
+        try:
+            sub.start()
+            time.sleep(0.1)
+            if not sub.is_alive():
+                raise RuntimeError(f"SSH CLI terminal '{name}' exited during restore")
+            sub.read_output(timeout=0.1)
+            setattr(sub, "_laintas_link_creation_id", invitation["id"])
+            return sub
+        except BaseException:
+            try:
+                sub.close()
+            except Exception:
+                pass
+            try:
+                service.release(name)
+            except Exception:
+                pass
+            raise
+    if kind == terminal_persistence.KIND_SSH:
+        ssh_target = terminal_persistence.infer_ssh_target(
+            record.get("command") or "", record.get("ssh_target") or "")
+        if not ssh_target:
+            raise RuntimeError(f"SSH terminal '{record.get('name')}' is missing ssh_target")
+        ssh_cmd = terminal_persistence.build_ssh_command(
+            ssh_target,
+            port=record.get("ssh_port"),
+            identity=record.get("ssh_identity"),
+        )
+        sub = SubTerminalSession(ssh_cmd, use_tmux=False)
+        try:
+            sub.start()
+            time.sleep(0.1)
+            if not sub.is_alive():
+                raise RuntimeError(f"SSH terminal '{record.get('name')}' exited during restore")
+            sub.read_output(timeout=0.1)
+            return sub
+        except BaseException:
+            try:
+                sub.close()
+            except Exception:
+                pass
+            raise
     if kind == terminal_persistence.KIND_APP:
         app = record.get("app_name") or record.get("name")
         manifests, _problems = app_host.discover_manifests(last_cwd or os.getcwd())
@@ -25385,25 +25536,123 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
     elif (len(parts) >= 2
           and parts[1].lower() not in {"rename", "peers", "adopt", "accept", "release"}
           and not parts[1].startswith("--")):
-        # /t <name> [--cli|--shell] — create a sub-terminal (no agent stationed).
+        # /t <name> [--cli|--shell|--ssh <target> [--cli] [--remote-cli <cmd>] [-p <port>] [-i <key>]]
         # --cli (default) starts a nested laintas-cli. --shell starts a plain shell.
-        # Station-created terminals remain shells; use /term when you want a CLI.
+        # --ssh <target> starts a first-class remote SSH shell sub-terminal.
+        # --ssh <target> --cli (or --ssh-cli <target>) starts a remote laintas-cli over SSH tunnels.
         name = parts[1]
-        extra = [item.lower() for item in parts[2:]]
-        if any(item not in {"--cli", "--shell"} for item in extra):
-            console.print("[yellow]Usage: /term <name> [--cli|--shell] | "
-                          "/term rename <old> <new>[/yellow]")
+        want_shell = False
+        explicit_cli = False
+        ssh_target_raw = None
+        ssh_cli_target_raw = None
+        ssh_port_raw = None
+        ssh_identity_raw = None
+        ssh_remote_cli_raw = None
+        idx = 2
+        while idx < len(parts):
+            tok = parts[idx]
+            low = tok.lower()
+            if low == "--cli":
+                explicit_cli = True
+                idx += 1
+            elif low == "--shell":
+                want_shell = True
+                idx += 1
+            elif low == "--ssh":
+                if idx + 1 >= len(parts):
+                    console.print("[yellow]Usage: /term <name> --ssh <user@host> [--cli] [--remote-cli <cmd>] [--port <port>] [--identity <key>][/yellow]")
+                    return False
+                ssh_target_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--ssh="):
+                ssh_target_raw = tok.split("=", 1)[1]
+                idx += 1
+            elif low == "--ssh-cli":
+                if idx + 1 >= len(parts):
+                    console.print("[yellow]Usage: /term <name> --ssh-cli <user@host> [--remote-cli <cmd>] [--port <port>] [--identity <key>][/yellow]")
+                    return False
+                ssh_cli_target_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--ssh-cli="):
+                ssh_cli_target_raw = tok.split("=", 1)[1]
+                idx += 1
+            elif low == "--remote-cli":
+                if idx + 1 >= len(parts):
+                    console.print("[red]--remote-cli requires a command name or path.[/red]")
+                    return False
+                ssh_remote_cli_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--remote-cli="):
+                ssh_remote_cli_raw = tok.split("=", 1)[1]
+                idx += 1
+            elif low in {"--port", "-p"}:
+                if idx + 1 >= len(parts):
+                    console.print("[red]--port requires a port number.[/red]")
+                    return False
+                ssh_port_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--port="):
+                ssh_port_raw = tok.split("=", 1)[1]
+                idx += 1
+            elif low in {"--identity", "-i"}:
+                if idx + 1 >= len(parts):
+                    console.print("[red]--identity requires a key file path.[/red]")
+                    return False
+                ssh_identity_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--identity="):
+                ssh_identity_raw = tok.split("=", 1)[1]
+                idx += 1
+            else:
+                console.print("[yellow]Usage: /term <name> [--cli|--shell|--ssh <target> [--cli] [--remote-cli <cmd>] [-p <port>] [-i <key>]] | "
+                              "/term rename <old> <new>[/yellow]")
+                return False
+        if ssh_target_raw is not None and ssh_cli_target_raw is not None:
+            console.print("[red]Use either --ssh <target> --cli or --ssh-cli <target>, not both.[/red]")
             return False
-        if "--cli" in extra and "--shell" in extra:
-            console.print("[red]Choose either --cli or --shell, not both.[/red]")
+        want_ssh_cli = bool(
+            ssh_cli_target_raw is not None
+            or (ssh_target_raw is not None and explicit_cli)
+        )
+        want_ssh = bool(ssh_target_raw is not None and not want_ssh_cli)
+        if want_shell and (explicit_cli or want_ssh or want_ssh_cli):
+            console.print("[red]Choose only one of --cli, --shell, or --ssh.[/red]")
             return False
-        want_shell = "--shell" in extra
-        explicit_cli = "--cli" in extra
+        if (ssh_port_raw is not None or ssh_identity_raw is not None) and not (want_ssh or want_ssh_cli):
+            console.print("[red]--port and --identity require --ssh <target>.[/red]")
+            return False
+        if ssh_remote_cli_raw is not None and not want_ssh_cli:
+            console.print("[red]--remote-cli requires --ssh <target> --cli or --ssh-cli <target>.[/red]")
+            return False
         if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.lower() == "term0":
             console.print(
                 "[red]Invalid terminal name. Use letters, numbers, dot, "
                 "underscore, or hyphen; term0 is reserved.[/red]")
             return False
+        ssh_target = None
+        ssh_port = None
+        ssh_identity = None
+        ssh_remote_cli = None
+        ssh_cmd = None
+        if want_ssh or want_ssh_cli:
+            import shutil as _shutil
+            import terminal_persistence as _tp
+            if not _shutil.which("ssh"):
+                console.print("[red]OpenSSH client ('ssh') was not found in PATH.[/red]")
+                return False
+            raw_target = ssh_cli_target_raw if ssh_cli_target_raw is not None else ssh_target_raw
+            try:
+                ssh_target = _tp.validate_ssh_target(raw_target)
+                ssh_port = _tp.validate_ssh_port(ssh_port_raw)
+                ssh_identity = _tp.validate_ssh_identity(ssh_identity_raw, must_exist=True)
+                if want_ssh_cli:
+                    ssh_remote_cli = _tp.validate_ssh_remote_cli(ssh_remote_cli_raw)
+                else:
+                    ssh_cmd = _tp.build_ssh_command(
+                        ssh_target, port=ssh_port, identity=ssh_identity)
+            except ValueError as exc:
+                console.print(f"[red]{escape(str(exc))}[/red]")
+                return False
         existing = get_terminal(name)
         if (existing and existing.session and not isinstance(existing.session, LinkedTerminal)
                 and not existing.session.is_alive()):
@@ -25416,9 +25665,41 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
             invitation = None
             instance = None
             fell_back_to_shell = False
+            parent_identity = (
+                (agent_registry.terminal_meta or {}).get("name")
+                if agent_registry and agent_registry.depth > 0 else _LOCAL_TERMINAL_NAME
+            ) or _LOCAL_TERMINAL_NAME
             try:
                 terminal_link.check_terminal_creation()
-                if not want_shell:
+                if want_ssh_cli:
+                    import terminal_persistence as _tp
+                    try:
+                        service = terminal_link.get_service()
+                    except terminal_link.LinkError:
+                        if terminal_link._service is not None:
+                            raise
+                    if service is None:
+                        console.print(
+                            "[red]A remote CLI terminal needs the terminal-link service. "
+                            "Use /term %s --ssh %s for a plain SSH shell.[/red]" % (name, escape(ssh_target)))
+                        return False
+                    owner = get_current_agent() or get_agent("primary")
+                    launch = _tp.prepare_ssh_cli_launch(
+                        service,
+                        name,
+                        owner.id if owner else "",
+                        ssh_target,
+                        parent_terminal=parent_identity,
+                        depth=_REPL_PROCESS_DEPTH + 1,
+                        port=ssh_port,
+                        identity=ssh_identity,
+                        remote_cli=ssh_remote_cli,
+                        must_exist_identity=True,
+                    )
+                    ssh_cmd = launch["command"]
+                    instance = launch["instance"]
+                    invitation = launch["invitation"]
+                elif not want_shell and not want_ssh:
                     try:
                         service = terminal_link.get_service()
                     except terminal_link.LinkError:
@@ -25440,11 +25721,9 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
             except Exception as exc:
                 console.print(escape(str(exc)))
                 return False
-            parent_identity = (
-                (agent_registry.terminal_meta or {}).get("name")
-                if agent_registry and agent_registry.depth > 0 else _LOCAL_TERMINAL_NAME
-            ) or _LOCAL_TERMINAL_NAME
-            if want_shell:
+            if want_ssh or want_ssh_cli:
+                lain_cmd = ssh_cmd
+            elif want_shell:
                 lain_cmd = DEFAULT_SHELL
             else:
                 lain_cmd = _build_connected_subterminal_cmd(
@@ -25462,19 +25741,34 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 if not sub.is_alive():
                     raise RuntimeError("Terminal did not start")
                 sub.read_output(timeout=0.1)
-                use_cli = (not want_shell) and service is not None
+                use_cli = (not want_shell) and (not want_ssh) and (not want_ssh_cli) and service is not None
                 reg_kwargs = {
                     "name": name,
                     # Registry keys are local to this CLI; parent_identity
                     # is the public name passed to the nested process.
                     "parent_terminal": "term0",
-                    "kind": "nested_cli" if use_cli else "shell",
+                    "kind": (
+                        "ssh_cli" if want_ssh_cli
+                        else "ssh" if want_ssh
+                        else ("nested_cli" if use_cli else "shell")
+                    ),
                 }
+                if want_ssh or want_ssh_cli:
+                    reg_kwargs["ssh_target"] = ssh_target
+                    if ssh_port is not None:
+                        reg_kwargs["ssh_port"] = ssh_port
+                    if ssh_identity:
+                        reg_kwargs["ssh_identity"] = ssh_identity
+                if want_ssh_cli and ssh_remote_cli:
+                    reg_kwargs["ssh_remote_cli"] = ssh_remote_cli
                 if invitation is not None:
                     reg_kwargs["link_creation_id"] = invitation["id"]
-                register_terminal(
-                    sub, "laintas-cli" if use_cli else DEFAULT_SHELL, 0,
-                    **reg_kwargs)
+                display_cmd = (
+                    f"ssh-cli:{ssh_target}" if want_ssh_cli
+                    else f"ssh:{ssh_target}" if want_ssh
+                    else ("laintas-cli" if use_cli else DEFAULT_SHELL)
+                )
+                register_terminal(sub, display_cmd, 0, **reg_kwargs)
                 if invitation is not None:
                     term_info = get_terminal(name)
                     if term_info is not None:
@@ -25489,7 +25783,19 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 console.print(
                     f"[red]Could not create terminal '{name}': {exc}[/red]")
                 return False
-            if use_cli:
+            if want_ssh_cli:
+                port_note = f" (port {ssh_port})" if ssh_port else ""
+                console.print(
+                    f"[green]Created remote CLI terminal [bold]{escape(name)}[/bold] → "
+                    f"[bold]{escape(ssh_target)}[/bold]{port_note} via SSH tunnel. "
+                    "Use /t to enter or authenticate; once started it links automatically.[/green]")
+            elif want_ssh:
+                port_note = f" (port {ssh_port})" if ssh_port else ""
+                console.print(
+                    f"[green]Created SSH terminal [bold]{escape(name)}[/bold] → "
+                    f"[bold]{escape(ssh_target)}[/bold]{port_note}. "
+                    "Use /t to enter or answer prompts, or /send to run commands.[/green]")
+            elif use_cli:
                 console.print(
                     f"[green]Created CLI terminal [bold]{name}[/bold]. "
                     "It is a nested laintas-cli. Use /t to enter it, or assign "

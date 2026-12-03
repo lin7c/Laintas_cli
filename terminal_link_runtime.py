@@ -398,9 +398,25 @@ class Adapter:
 def start_service(runtime, session, deps, notice, registry=None):
     if link._service is not None:
         return link._service
+    listen_port_raw = os.environ.pop("LAINTAS_TERM_LISTEN_PORT", "").strip()
+    listen_port = int(listen_port_raw) if listen_port_raw.isdigit() else 0
+    preset_secret = os.environ.pop("LAINTAS_TERM_SECRET", "").strip() or None
+    parent_peer_raw = os.environ.pop("LAINTAS_TERM_PARENT_PEER", "").strip()
     adapter = Adapter(runtime, session, deps, notice)
-    transport = link.LocalTransport(paths.ROOT_HOME, paths.PROCESS_INSTANCE_ID, paths.ACCOUNT_USER_ID,
-                                    lambda *args: service.dispatch(*args))
+    transport = link.LocalTransport(
+        paths.ROOT_HOME, paths.PROCESS_INSTANCE_ID, paths.ACCOUNT_USER_ID,
+        lambda *args: service.dispatch(*args),
+        listen_port=listen_port, secret=preset_secret,
+    )
+    if parent_peer_raw:
+        peer_info = json.loads(parent_peer_raw)
+        if isinstance(peer_info, dict):
+            transport.register_peer(
+                peer_info.get("ref"),
+                port=int(peer_info.get("port") or 0),
+                secret=str(peer_info.get("secret") or ""),
+                user_id=str(peer_info.get("user_id") or ""),
+            )
     service = link.Service(adapter, transport, paths.ACCOUNT_USER_ID)
     link._service = service
     try:

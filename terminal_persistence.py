@@ -15,7 +15,13 @@ themselves.
 """
 from __future__ import annotations
 
+import json
 import os
+import random
+import re
+import secrets
+import shlex
+import socket
 import stat
 import time
 from pathlib import Path
@@ -29,8 +35,14 @@ SCHEMA_VERSION = 1
 KIND_SHELL = "shell"
 KIND_NESTED_CLI = "nested_cli"
 KIND_APP = "app"
-KNOWN_KINDS = (KIND_SHELL, KIND_NESTED_CLI, KIND_APP)
+KIND_SSH = "ssh"
+KIND_SSH_CLI = "ssh_cli"
+KNOWN_KINDS = (KIND_SHELL, KIND_NESTED_CLI, KIND_APP, KIND_SSH, KIND_SSH_CLI)
 APP_COMMAND_PREFIX = "laintas-cli app:"
+SSH_COMMAND_PREFIX = "ssh:"
+SSH_CLI_COMMAND_PREFIX = "ssh-cli:"
+_SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]{1,253}$")
+_REMOTE_CLI_FORBIDDEN = frozenset(";&|`$<>\n\r\x00")
 
 
 def _ensure_dir() -> None:
@@ -45,8 +57,258 @@ def registry_path() -> Path:
     return Path(TERMINALS_DIR) / "registry.json"
 
 
-def infer_kind(command: str = "", app_name: str = "") -> str:
+def validate_ssh_target(target: str) -> str:
+    """Validate an SSH host/user@host target against option and shell injection."""
+    value = str(target or "").strip()
+    if not value or value.startswith("-") or not _SSH_TARGET_RE.fullmatch(value):
+        raise ValueError(
+            "Invalid SSH target. Use host or user@host (letters, digits, ., _, -, :, [], @; cannot start with '-')."
+        )
+    if "@" in value:
+        user, host = value.rsplit("@", 1)
+        if not user or not host or host.startswith("-"):
+            raise ValueError("Invalid SSH target: expected user@host.")
+    return value
+
+
+def validate_ssh_port(port) -> Optional[int]:
+    """Validate an optional SSH port (1-65535)."""
+    if port is None or port == "":
+        return None
+    if isinstance(port, bool):
+        raise ValueError("SSH port must be an integer between 1 and 65535.")
+    try:
+        num = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SSH port must be an integer between 1 and 65535.") from exc
+    if not (1 <= num <= 65535):
+        raise ValueError("SSH port must be between 1 and 65535.")
+    return num
+
+
+def validate_ssh_identity(identity, *, must_exist: bool = False) -> Optional[str]:
+    """Validate an optional SSH identity file path."""
+    if identity is None:
+        return None
+    raw = str(identity).strip()
+    if not raw:
+        return None
+    if raw.startswith("-") or any(ch in raw for ch in ("\x00", "\n", "\r")):
+        raise ValueError("Invalid SSH identity file path.")
+    expanded = os.path.expanduser(raw)
+    if must_exist and not os.path.isfile(expanded):
+        raise ValueError(f"SSH identity file not found: {expanded}")
+    return expanded
+
+
+def build_ssh_command(target: str, *, port=None, identity=None,
+                      ssh_bin: str = "ssh", must_exist_identity: bool = False) -> str:
+    """Build a shell-safe `exec ssh ...` command for a first-class SSH sub-terminal."""
+    clean_target = validate_ssh_target(target)
+    clean_port = validate_ssh_port(port)
+    clean_identity = validate_ssh_identity(identity, must_exist=must_exist_identity)
+    argv = [
+        ssh_bin,
+        "-tt",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+    ]
+    if clean_port is not None:
+        argv += ["-p", str(clean_port)]
+    if clean_identity:
+        argv += ["-i", clean_identity]
+    argv += ["--", clean_target]
+    return "exec " + shlex.join(argv)
+
+
+def validate_ssh_remote_cli(remote_cli) -> str:
+    """Validate optional remote CLI command (default: 'laintas-cli')."""
+    raw = str(remote_cli or "laintas-cli").strip() or "laintas-cli"
+    if len(raw) > 512 or raw.startswith("-") or any(ch in _REMOTE_CLI_FORBIDDEN for ch in raw):
+        raise ValueError("Invalid remote CLI command.")
+    try:
+        tokens = shlex.split(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid remote CLI command: {exc}") from exc
+    if not tokens or tokens[0].startswith("-"):
+        raise ValueError("Invalid remote CLI command.")
+    return raw
+
+
+def _pick_free_local_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _pick_remote_tunnel_ports() -> tuple[int, int]:
+    first = random.randint(38000, 60998)
+    second = random.randint(38000, 60998)
+    if second == first:
+        second = first + 1
+    return first, second
+
+
+def build_ssh_cli_command(
+    target: str,
+    *,
+    terminal_name: str,
+    parent_terminal: str,
+    depth: int,
+    instance_id: str,
+    invitation: dict,
+    worker_secret: str,
+    parent_peer: dict,
+    local_worker_port: int,
+    remote_worker_port: int,
+    remote_ctrl_port: int,
+    ctrl_port: int,
+    port=None,
+    identity=None,
+    remote_cli: str = "laintas-cli",
+    ssh_bin: str = "ssh",
+    must_exist_identity: bool = False,
+) -> str:
+    """Build a dual-tunneled `exec ssh ...` command launching a linked remote laintas-cli.
+
+    Tunnel layout (all loopback-only, encrypted by SSH):
+      -L 127.0.0.1:local_worker_port  -> remote 127.0.0.1:remote_worker_port (controller -> worker RPC)
+      -R 127.0.0.1:remote_ctrl_port   -> local  127.0.0.1:ctrl_port          (worker -> controller commit/release)
+    """
+    clean_target = validate_ssh_target(target)
+    clean_port = validate_ssh_port(port)
+    clean_identity = validate_ssh_identity(identity, must_exist=must_exist_identity)
+    clean_cli = validate_ssh_remote_cli(remote_cli)
+    cli_tokens = shlex.split(clean_cli)
+
+    terminal_id = paths.child_terminal_id(terminal_name, parent_terminal or "term0")
+    remote_env = {
+        "LAINTAS_TERMINAL_ID": terminal_id,
+        "LAINTAS_INSTANCE_ID": str(instance_id),
+        "LAINTAS_TERM_LISTEN_PORT": str(int(remote_worker_port)),
+        "LAINTAS_TERM_SECRET": str(worker_secret),
+        "LAINTAS_TERM_PARENT_PEER": json.dumps(parent_peer, separators=(",", ":")),
+        "LAINTAS_TERM_INVITE": json.dumps(invitation, separators=(",", ":")),
+    }
+    exports = "; ".join(f"export {k}={shlex.quote(v)}" for k, v in remote_env.items())
+    cli_argv = cli_tokens + [
+        "--depth", str(max(1, int(depth))),
+        "--terminal-name", terminal_name,
+        "--parent-terminal", parent_terminal or "term0",
+    ]
+    remote_inner = f"{exports}; exec {shlex.join(cli_argv)}"
+    remote_cmd = "sh -c " + shlex.quote(remote_inner)
+
+    argv = [
+        ssh_bin,
+        "-tt",
+        "-o", "ServerAliveInterval=30",
+        "-o", "ServerAliveCountMax=3",
+        "-o", "ExitOnForwardFailure=yes",
+        "-L", f"127.0.0.1:{int(local_worker_port)}:127.0.0.1:{int(remote_worker_port)}",
+        "-R", f"127.0.0.1:{int(remote_ctrl_port)}:127.0.0.1:{int(ctrl_port)}",
+    ]
+    if clean_port is not None:
+        argv += ["-p", str(clean_port)]
+    if clean_identity:
+        argv += ["-i", clean_identity]
+    argv += ["--", clean_target, remote_cmd]
+    return "exec " + shlex.join(argv)
+
+
+def prepare_ssh_cli_launch(
+    service,
+    name: str,
+    owner_id: str,
+    target: str,
+    *,
+    parent_terminal: str = "term0",
+    depth: int = 1,
+    port=None,
+    identity=None,
+    remote_cli: str = "laintas-cli",
+    ssh_bin: str = "ssh",
+    must_exist_identity: bool = False,
+) -> dict:
+    """Reserve a terminal_link creation invite + direct tunnel peer and build the SSH command."""
+    clean_target = validate_ssh_target(target)
+    clean_port = validate_ssh_port(port)
+    clean_identity = validate_ssh_identity(identity, must_exist=must_exist_identity)
+    clean_cli = validate_ssh_remote_cli(remote_cli)
+
+    transport = getattr(service, "transport", None)
+    server = getattr(transport, "server", None)
+    ctrl_port = int(getattr(server, "server_port", 0) or 0)
+    ctrl_secret = str(getattr(transport, "secret", "") or "")
+    ctrl_ref = str(getattr(transport, "ref", "") or "")
+    if not ctrl_port or not ctrl_secret or not ctrl_ref:
+        raise RuntimeError("Local terminal-link endpoint is not listening.")
+
+    local_worker_port = _pick_free_local_port()
+    remote_worker_port, remote_ctrl_port = _pick_remote_tunnel_ports()
+    worker_secret = secrets.token_hex(32)
+
+    instance, invitation = service.prepare_created(name, owner_id)
+    worker_ref = "local:" + instance
+    try:
+        transport.register_peer(
+            worker_ref,
+            port=local_worker_port,
+            secret=worker_secret,
+            user_id=getattr(service, "user_id", ""),
+        )
+        parent_peer = {
+            "ref": ctrl_ref,
+            "port": remote_ctrl_port,
+            "secret": ctrl_secret,
+            "user_id": getattr(service, "user_id", ""),
+        }
+        ssh_cmd = build_ssh_cli_command(
+            clean_target,
+            terminal_name=name,
+            parent_terminal=parent_terminal,
+            depth=depth,
+            instance_id=instance,
+            invitation=invitation,
+            worker_secret=worker_secret,
+            parent_peer=parent_peer,
+            local_worker_port=local_worker_port,
+            remote_worker_port=remote_worker_port,
+            remote_ctrl_port=remote_ctrl_port,
+            ctrl_port=ctrl_port,
+            port=clean_port,
+            identity=clean_identity,
+            remote_cli=clean_cli,
+            ssh_bin=ssh_bin,
+            must_exist_identity=must_exist_identity,
+        )
+    except BaseException:
+        transport.unregister_peer(worker_ref)
+        try:
+            service.release(name)
+        except Exception:
+            pass
+        raise
+    return {
+        "command": ssh_cmd,
+        "instance": instance,
+        "invitation": invitation,
+        "ssh_target": clean_target,
+        "ssh_port": clean_port,
+        "ssh_identity": clean_identity,
+        "ssh_remote_cli": clean_cli,
+        "local_worker_port": local_worker_port,
+        "remote_worker_port": remote_worker_port,
+        "remote_ctrl_port": remote_ctrl_port,
+    }
+
+
+def infer_kind(command: str = "", app_name: str = "", ssh_target: str = "") -> str:
     command = str(command or "")
+    if command.startswith(SSH_CLI_COMMAND_PREFIX):
+        return KIND_SSH_CLI
+    if ssh_target or command.startswith(SSH_COMMAND_PREFIX):
+        return KIND_SSH
     if app_name or command.startswith(APP_COMMAND_PREFIX):
         return KIND_APP
     if command == "laintas-cli" or command.startswith("laintas-cli "):
@@ -63,6 +325,17 @@ def infer_app_name(command: str = "", app_name: str = "") -> str:
     return ""
 
 
+def infer_ssh_target(command: str = "", ssh_target: str = "") -> str:
+    if ssh_target:
+        return str(ssh_target).strip()
+    command = str(command or "")
+    if command.startswith(SSH_CLI_COMMAND_PREFIX):
+        return command[len(SSH_CLI_COMMAND_PREFIX):].strip()
+    if command.startswith(SSH_COMMAND_PREFIX):
+        return command[len(SSH_COMMAND_PREFIX):].strip()
+    return ""
+
+
 def serialize_terminal(info) -> Optional[dict]:
     """Metadata for one persistable terminal. None if it should not be saved."""
     name = str(getattr(info, "name", "") or "")
@@ -71,15 +344,16 @@ def serialize_terminal(info) -> Optional[dict]:
     if getattr(info, "persistent", True) is False:
         return None
     command = str(getattr(info, "command", "") or "")
+    ssh_target = infer_ssh_target(command, getattr(info, "ssh_target", "") or "")
     kind = str(getattr(info, "kind", "") or infer_kind(
-        command, getattr(info, "app_name", "") or ""))
+        command, getattr(info, "app_name", "") or "", ssh_target))
     if kind not in KNOWN_KINDS:
-        kind = infer_kind(command)
+        kind = infer_kind(command, "", ssh_target)
     last_cwd = getattr(info, "last_cwd", None)
     if not last_cwd:
         session = getattr(info, "session", None)
         last_cwd = getattr(session, "_laintas_last_cwd", None) if session else None
-    return {
+    record = {
         "schema_version": SCHEMA_VERSION,
         "name": name,
         "command": command,
@@ -101,6 +375,18 @@ def serialize_terminal(info) -> Optional[dict]:
         "last_cwd": str(last_cwd) if last_cwd else None,
         "persistent": True,
     }
+    if ssh_target:
+        record["ssh_target"] = ssh_target
+    ssh_port = getattr(info, "ssh_port", None)
+    if ssh_port is not None:
+        record["ssh_port"] = int(ssh_port)
+    ssh_identity = getattr(info, "ssh_identity", None)
+    if ssh_identity:
+        record["ssh_identity"] = str(ssh_identity)
+    ssh_remote_cli = getattr(info, "ssh_remote_cli", None)
+    if ssh_remote_cli:
+        record["ssh_remote_cli"] = str(ssh_remote_cli)
+    return record
 
 
 def load_all() -> list[dict]:

@@ -4,10 +4,10 @@
     {
       "id": "laintas/com",
       "name": "com",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "description": "A web workspace over the existing CLI team: agents, sub-terminals, and application sessions.",
-      "url": "https://cli.laintas.com/applications/official/com-0.1.0.lapp",
-      "sha256": "4480094764ee7e7dd68962648c1a4c0c63c019c23ee8db3bdb0b81e31cb19635"
+      "url": "https://cli.laintas.com/applications/official/com-0.2.0.lapp",
+      "sha256": "318de9b0a2f564856872672f7c765dac3a1274d41c74e5329c7e8f8874286631"
     }
   ]
 }
