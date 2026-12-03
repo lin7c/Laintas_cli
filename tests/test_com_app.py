@@ -99,11 +99,17 @@ class ComManifestTests(unittest.TestCase):
         self.assertIn("agentLabel", js)
         self.assertIn("positionPanel", js)
         self.assertIn("Edit settings", js)
-        self.assertIn('id="term-input-form"', html)
+        self.assertNotIn('id="term-input-form"', html)
+        self.assertIn('id="term-grid"', html)
+        self.assertIn('id="term-stage"', html)
+        self.assertIn('id="jump-latest"', html)
+        self.assertIn('id="thread-scroll"', html)
         self.assertIn('name="term-kind"', html)
         self.assertIn("Talk to", js)
         self.assertIn("workTerminals", js)
         self.assertIn("document.contains", js)
+        self.assertIn("expandTerminal", js)
+        self.assertIn("jumpToLatest", js)
 
     def test_preset_portraits_are_sliced_raster_art(self):
         presets = json.loads(
@@ -208,7 +214,7 @@ class HostBridgeTests(unittest.TestCase):
         self.home = tempfile.TemporaryDirectory()
         self.addCleanup(self.home.cleanup)
         self.addCleanup(app_host_bridge.stop)
-        self._paths = mock.patch("paths.LAINTAS_HOME", self.home.name)
+        self._paths = mock.patch("paths.LAINTAS_HOME", Path(self.home.name))
         self._paths.start()
         self.addCleanup(self._paths.stop)
         app_host_bridge.stop()
@@ -275,6 +281,10 @@ class HostBridgeTests(unittest.TestCase):
             status, body = app_host_bridge.send_host_terminal_input({"name": "com", "text": "echo hi"})
             self.assertEqual(status, 400)
             self.assertIn("application", body["error"])
+            sent.clear()
+            status, body = app_host_bridge.send_host_terminal_input({"name": "notes", "keys": "ls"})
+            self.assertEqual(status, 200)
+            self.assertEqual(sent, ["ls"])
 
     def test_snapshot_reads_existing_output_without_a_query(self):
         term = _term("term0", stationed="primary")

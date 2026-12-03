@@ -486,6 +486,121 @@ class RemoteAndLocalRuntimeTests(unittest.TestCase):
         finally:
             reg.unregister()
 
+    def test_handle_chat_rejects_nested_proxy_and_handles_missing_primary(self):
+        r.close_all_agents()
+        proxy = r.register_agent("notes/primary", depth=1, role="deployed")
+        proxy.remote_terminal = "notes"
+        proxy.remote_agent = "primary"
+        reg = cli.AgentRegistry()
+        reg.register({"userId": "u1"})
+        pushed = []
+        reg._push_final = lambda req_id, status, msg, meta=None: pushed.append((req_id, status, msg))
+        try:
+            reg._handle_chat("r-proxy", {"message": "hi", "agent_id": "notes/primary"}, None, lambda: [])
+            self.assertEqual(pushed[-1][1], "fail")
+            self.assertIn("CLI terminal", pushed[-1][2])
+
+            with mock.patch.object(cli, "get_agent", return_value=None), \
+                    mock.patch.object(cli, "run_agent_loop",
+                                      return_value={"success": True, "msg": "fallback-ok"}) as loop, \
+                    mock.patch.object(cli, "console"):
+                reg._handle_chat("r-miss", {"message": "hello"}, lambda: {}, lambda: [])
+            self.assertEqual(loop.call_args.kwargs["original_input"], "hello")
+            self.assertEqual(pushed[-1][1], "success")
+        finally:
+            reg.unregister()
+            r.close_all_agents()
+
+    def test_create_host_terminal_invalid_kind_does_not_leak_pending_invite(self):
+        import app_host_bridge
+        svc = mock.Mock()
+        svc.parent = None
+        svc.prepare_created.return_value = ("inst-1", {"id": "inv-1"})
+        with mock.patch.object(link, "_service", svc), \
+                mock.patch.object(link, "get_service", return_value=svc):
+            status, body = app_host_bridge.create_host_terminal({"name": "demo", "kind": "bogus"})
+        self.assertEqual(status, 400)
+        svc.prepare_created.assert_not_called()
+
+    def test_send_host_terminal_input_enforces_limit_lock_busy_and_literal_backslashes(self):
+        import app_host_bridge
+        import term_attach
+
+        # Length limit
+        status, body = app_host_bridge.send_host_terminal_input(
+            {"name": "notes", "text": "x" * (app_host_bridge.MAX_TERMINAL_INPUT_CHARS + 1)})
+        self.assertEqual(status, 400)
+
+        # term0 busy guard
+        busy_term = mock.Mock(kind="shell", session=mock.Mock(is_alive=lambda: True, send_keys=mock.Mock()))
+        with mock.patch.object(r, "get_terminal", return_value=busy_term), \
+                mock.patch.object(term_attach, "is_busy", return_value=True), \
+                mock.patch.object(term_attach, "busy_message", return_value="term0 busy"):
+            status, body = app_host_bridge.send_host_terminal_input({"name": "term0", "text": "ls"})
+        self.assertEqual(status, 409)
+        self.assertIn("busy", body["error"])
+
+        # Literal backslashes preserved via master_fd write under command_lock
+        r_fd, w_fd = os.pipe()
+        try:
+            lock_used = []
+
+            class _Lock:
+                def __enter__(self): lock_used.append("enter")
+                def __exit__(self, *_): lock_used.append("exit")
+
+            sess = mock.Mock(
+                is_alive=lambda: True, send_keys=mock.Mock(),
+                master_fd=w_fd, command_lock=_Lock(), underlying=None)
+            term = mock.Mock(kind="shell", session=sess)
+            with mock.patch.object(r, "get_terminal", return_value=term):
+                status, _ = app_host_bridge.send_host_terminal_input(
+                    {"name": "notes", "text": r'echo "a\nb"'})
+            self.assertEqual(status, 200)
+            self.assertEqual(lock_used, ["enter", "exit"])
+            written = os.read(r_fd, 4096)
+            self.assertEqual(written, b'echo "a\\nb"\r')
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_cmd_term_explicit_cli_fails_without_link_while_default_falls_back(self):
+        with mock.patch.object(link, "_service", None), \
+                mock.patch.object(cli, "get_terminal", return_value=None), \
+                mock.patch.object(cli, "SubTerminalSession") as sub_cls, \
+                mock.patch.object(cli, "register_terminal") as reg_fn, \
+                mock.patch.object(cli.console, "print") as printed:
+            cli._cmd_term(["/term", "wantcli", "--cli"], None, None)
+            sub_cls.assert_not_called()
+            self.assertIn("--shell", str(printed.call_args))
+
+            cli._cmd_term(["/term", "fallback"], None, None)
+            sub_cls.assert_called_once_with(cli.DEFAULT_SHELL, use_tmux=False)
+            reg_fn.assert_called_once()
+
+    def test_running_app_status_line_caches_manifest_lookup_and_com_talk_uses_state_dir(self):
+        import app_host
+        import importlib.util
+        cli._APP_STATUS_CACHE.update(at=0.0, urls={})
+        fake_term = mock.Mock(kind="app", name="demo", app_name="demo",
+                              session=mock.Mock(is_alive=lambda: True))
+        fake_manifest = mock.Mock(app_url="http://127.0.0.1:9999")
+        with mock.patch.object(cli, "_APP_LAUNCHES", {}), \
+                mock.patch.object(cli, "get_all_terminals", return_value=[fake_term]), \
+                mock.patch.object(app_host, "discover_manifests",
+                                  return_value=({"demo": fake_manifest}, [])) as disc:
+            line1 = cli._running_app_status_line()
+            line2 = cli._running_app_status_line()
+        self.assertIn("http://127.0.0.1:9999", line1)
+        self.assertEqual(line1, line2)
+        self.assertEqual(disc.call_count, 1)
+
+        path = app_host.bundled_manifest_dir() / "com" / "server.py"
+        spec = importlib.util.spec_from_file_location("com_server_audit", path)
+        com_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(com_mod)
+        self.assertEqual(com_mod.talk_targets_file().parent, com_mod.state_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

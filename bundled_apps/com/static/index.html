@@ -187,11 +187,12 @@
 
       <div class="panel workspace-panel" id="workspace-panel" hidden role="dialog" aria-label="Workspace">
         <div class="panel-head">
-          <h2>Workspace</h2>
+          <button type="button" class="text-btn term-back" id="term-back" hidden>All terminals</button>
+          <h2 id="workspace-heading">Workspace</h2>
           <button type="button" class="icon-btn close-panel" data-close="workspace" aria-label="Close">×</button>
         </div>
-        <div class="workspace-toolbar">
-          <div class="term-tabs" id="term-tabs"></div>
+        <div class="workspace-toolbar" id="workspace-toolbar">
+          <p class="hint workspace-hint" id="workspace-hint">Click a terminal to open it.</p>
           <button type="button" class="ghost-btn compact" id="term-open">New terminal</button>
         </div>
         <form class="create-form" id="term-form" hidden>
@@ -208,22 +209,19 @@
             </label>
             <label>
               <input type="radio" name="term-kind" value="shell">
-              Shell terminal — a plain shell you can type commands into. Station-created terminals are also shells.
+              Shell terminal — a plain shell. Type into it after opening the preview.
             </label>
           </fieldset>
           <button type="button" class="text-btn" id="term-cancel">Cancel</button>
         </form>
-        <div class="term-frame">
-          <pre class="term-output" id="term-output">Select a workplace to follow its live output.</pre>
-        </div>
-        <form class="term-input-form" id="term-input-form" hidden>
-          <div class="session-new-row">
-            <input id="term-input" type="text" autocomplete="off" maxlength="4000" placeholder="Type into this terminal">
-            <button type="submit">Send</button>
+        <div class="term-grid" id="term-grid"></div>
+        <div class="term-stage" id="term-stage" hidden>
+          <div class="term-frame term-frame-live" id="term-frame" tabindex="0" role="application" aria-label="Terminal">
+            <pre class="term-output" id="term-output"></pre>
+            <p class="term-focus-hint" id="term-focus-hint">Type to use this terminal</p>
           </div>
-          <p class="hint" id="term-input-hint"></p>
-        </form>
-        <div class="term-meta" id="term-meta"></div>
+          <div class="term-meta" id="term-meta"></div>
+        </div>
       </div>
 
       <div class="panel settings-panel" id="settings-panel" hidden role="dialog" aria-label="Settings">
@@ -256,9 +254,20 @@
       </div>
     </div>
 
-    <main class="canvas">
-      <div class="thread" id="thread"></div>
-    </main>
+    <div class="chat-stage">
+      <main class="canvas" id="canvas">
+        <div class="thread" id="thread"></div>
+      </main>
+      <div class="thread-scroll" id="thread-scroll" hidden aria-hidden="true">
+        <div class="thread-scroll-thumb" id="thread-scroll-thumb"></div>
+      </div>
+      <button type="button" class="jump-latest" id="jump-latest" hidden>
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 9l6 6 6-6"></path>
+        </svg>
+        <span>Latest</span>
+      </button>
+    </div>
 
     <div class="approval-dock" id="approval-dock" hidden></div>
 

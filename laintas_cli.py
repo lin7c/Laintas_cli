@@ -12339,15 +12339,25 @@ class AgentRegistry:
 
         target_id = str(payload.get("agent_id") or "primary")
         target = get_agent(target_id)
-        if target is None:
+        if target is not None and is_nested_proxy_agent(target):
+            term_name = getattr(target, "remote_terminal", None) or target.id.split("/", 1)[0]
+            self._push_final(
+                req_id, "fail",
+                f"{target.id} lives inside the {term_name} CLI terminal, not on this team")
+            return
+        if target is None and target_id != "primary":
             self._push_final(req_id, "fail", f"unknown agent '{target_id}'")
             return
-        is_primary = (getattr(target, "role", "") == "primary"
-                      or target.id == "primary")
+        is_primary = (
+            target is None
+            or getattr(target, "role", "") == "primary"
+            or target.id == "primary"
+        )
+        target_label = target.id if target is not None else "primary"
 
         source = "the application" if self.app_mode is not None else "a connected client"
         console.print(Panel(
-            f"[bold cyan]Incoming message from {source} for {escape(target.id)}:"
+            f"[bold cyan]Incoming message from {source} for {escape(target_label)}:"
             f"[/bold cyan]\n{escape(content)}",
             title="Incoming",
             border_style="cyan",
@@ -12368,6 +12378,7 @@ class AgentRegistry:
             return
 
         if (is_primary
+                and target is not None
                 and target.status in {
                     "queued", "running", "thinking", "waiting"}):
             queued, detail = queue_primary_message(target.id, content)
@@ -12381,6 +12392,7 @@ class AgentRegistry:
                 self._push_final(req_id, "fail", detail)
             return
         if (not is_primary
+                and target is not None
                 and (target.active_assignment is not None
                      or target.status in {
                          "queued", "running", "thinking", "waiting"})):
@@ -12396,14 +12408,15 @@ class AgentRegistry:
         try:
             admitted = False
             if is_primary:
-                admitted, detail = begin_primary_run(target.id)
-                if not admitted:
-                    queued, queue_detail = queue_primary_message(
-                        target.id, content)
-                    self._push_final(
-                        req_id, "success" if queued else "fail",
-                        queue_detail if queued else detail)
-                    return
+                if target is not None:
+                    admitted, detail = begin_primary_run(target.id)
+                    if not admitted:
+                        queued, queue_detail = queue_primary_message(
+                            target.id, content)
+                        self._push_final(
+                            req_id, "success" if queued else "fail",
+                            queue_detail if queued else detail)
+                        return
             else:
                 with target.assignment_lock:
                     if (target.active_assignment is not None
@@ -12418,34 +12431,43 @@ class AgentRegistry:
                     target.abort_event.clear()
                     admitted = True
 
-            abort_ev = target.abort_event or threading.Event()
+            abort_ev = (
+                (target.abort_event or threading.Event())
+                if target is not None else threading.Event()
+            )
             with self._active_req_lock:
                 self._active_requests[req_id] = abort_ev
 
             deps = self._build_loop_deps(req_id)
             session = self._session or {}
-            chat_history = target.chat_history
-            if not isinstance(chat_history, list):
-                chat_history = []
-                target.chat_history = chat_history
-            state = target.state if isinstance(target.state, dict) else {}
+            if target is not None:
+                chat_history = target.chat_history
+                if not isinstance(chat_history, list):
+                    chat_history = []
+                    target.chat_history = chat_history
+                state = target.state if isinstance(target.state, dict) else {}
+            else:
+                chat_history = chat_history_cb() if callable(chat_history_cb) else []
+                state = agent_state_cb() if callable(agent_state_cb) else {}
             chat_history.append({
                 "role": "user", "content": content,
                 "input_kind": "prompt"})
-            agent_ui_events.hub.emit(
-                "user_message", agent_id=target.id,
-                terminal_name=agent_scope_terminal(target),
-                summary=content, detail=content, status="accepted")
+            if target is not None:
+                agent_ui_events.hub.emit(
+                    "user_message", agent_id=target.id,
+                    terminal_name=agent_scope_terminal(target),
+                    summary=content, detail=content, status="accepted")
 
             def _chat_events(events):
                 if abort_ev.is_set():
                     raise InterruptedError("chat aborted")
-                agent_ui_events.hub.ingest(
-                    target.id, events,
-                    agent_scope_terminal(target))
+                if target is not None:
+                    agent_ui_events.hub.ingest(
+                        target.id, events,
+                        agent_scope_terminal(target))
                 for ev in events:
                     ev["reqId"] = req_id
-                    ev["agent_id"] = target.id
+                    ev["agent_id"] = target_label
                 self._push_events(events, req_id=req_id)
 
             try:
@@ -12455,9 +12477,9 @@ class AgentRegistry:
                     chat_history=chat_history,
                     events_cb=_chat_events,
                     depth=0,
-                    agent_id=target.id,
+                    agent_id=(target.id if target is not None else None),
                     interrupt_event=abort_ev,
-                    message_queue=target.message_queue,
+                    message_queue=(target.message_queue if target is not None else None),
                     max_loops_override=int(get_runtime_config("max_loops")),
                 )
             except InterruptedError:
@@ -12473,7 +12495,7 @@ class AgentRegistry:
             status = "success" if (isinstance(result, dict) and result.get("success")) else "fail"
             self._push_final(req_id, status, (reply or "done")[:2000])
         finally:
-            if admitted:
+            if target is not None and admitted:
                 _remote_result = locals().get("result")
                 _remote_reply = str(
                     (_remote_result or {}).get("msg")
@@ -24203,28 +24225,49 @@ def _app_label(app: str) -> str:
     return app
 
 
+_APP_STATUS_CACHE: dict = {"at": 0.0, "urls": {}}
+
+
 def _running_app_status_line() -> str:
-    """One quiet status line for running web apps, shown on the prompt."""
+    """One quiet status line for running web apps, shown on the prompt.
+
+    Caches manifest/runtime URL lookups for 2s so redrawing the prompt never
+    rescans manifests on disk on every keystroke or Enter.
+    """
+    if not _APP_LAUNCHES and not any(
+            getattr(t, "kind", "") == "app" for t in get_all_terminals()):
+        return ""
     parts = []
     seen = set()
+    now = time.monotonic()
+    use_cache = (now - float(_APP_STATUS_CACHE.get("at") or 0.0)) < 2.0
+    cached_urls = _APP_STATUS_CACHE["urls"] if use_cache else {}
+    fresh_urls = {}
     try:
         import app_host
 
         def _url_for(app: str, launch=None) -> str:
+            if app in cached_urls:
+                fresh_urls[app] = cached_urls[app]
+                return cached_urls[app]
             launch = launch or _APP_LAUNCHES.get(app) or {}
-            if launch.get("state_dir"):
+            url = str(launch.get("app_url") or "").strip()
+            if not url and launch.get("state_dir"):
                 try:
                     runtime = app_host.read_runtime(launch["state_dir"]) or {}
                     url = str(runtime.get("app_url") or "").strip()
-                    if url:
-                        return url
                 except Exception:
-                    pass
-            try:
-                manifest = app_host.discover_manifests(os.getcwd())[0].get(app)
-                return str(getattr(manifest, "app_url", "") or "").strip()
-            except Exception:
-                return ""
+                    url = ""
+            if not url:
+                try:
+                    manifest = app_host.discover_manifests(os.getcwd())[0].get(app)
+                    url = str(getattr(manifest, "app_url", "") or "").strip()
+                except Exception:
+                    url = ""
+            if url:
+                launch["app_url"] = url
+            fresh_urls[app] = url
+            return url
 
         def _add(app: str, url: str, ready: bool) -> None:
             if not app or app in seen or not ready:
@@ -24235,14 +24278,13 @@ def _running_app_status_line() -> str:
 
         for app, launch in list(_APP_LAUNCHES.items()):
             url = _url_for(app, launch)
-            runtime = {}
-            if launch.get("state_dir"):
+            ready = bool(url)
+            if not ready and launch.get("state_dir"):
                 try:
                     runtime = app_host.read_runtime(launch["state_dir"]) or {}
+                    ready = str(runtime.get("status") or "") == "ready"
                 except Exception:
-                    runtime = {}
-            status = str(runtime.get("status") or "")
-            ready = status == "ready" or bool(url)
+                    ready = False
             if not ready:
                 term = get_terminal(app)
                 ready = bool(term is not None and getattr(term, "session", None)
@@ -24257,6 +24299,10 @@ def _running_app_status_line() -> str:
                 continue
             app = getattr(term, "app_name", None) or term.name
             _add(app, _url_for(app), True)
+
+        if not use_cache:
+            _APP_STATUS_CACHE["at"] = now
+            _APP_STATUS_CACHE["urls"] = fresh_urls
     except Exception:
         return ""
     return "   ".join(parts)
@@ -25332,6 +25378,7 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
             console.print("[red]Choose either --cli or --shell, not both.[/red]")
             return False
         want_shell = "--shell" in extra
+        explicit_cli = "--cli" in extra
         if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.lower() == "term0":
             console.print(
                 "[red]Invalid terminal name. Use letters, numbers, dot, "
@@ -25348,21 +25395,28 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
             service = None
             invitation = None
             instance = None
+            fell_back_to_shell = False
             try:
+                terminal_link.check_terminal_creation()
                 if not want_shell:
-                    terminal_link.check_terminal_creation()
                     try:
                         service = terminal_link.get_service()
                     except terminal_link.LinkError:
                         if terminal_link._service is not None:
                             raise
                     if service is None:
-                        console.print(
-                            "[red]A CLI terminal needs the terminal-link service. "
-                            "Use /term %s --shell for a plain shell.[/red]" % name)
-                        return False
-                    owner = get_current_agent()
-                    instance, invitation = service.prepare_created(name, owner.id if owner else "")
+                        if explicit_cli:
+                            console.print(
+                                "[red]A CLI terminal needs the terminal-link service. "
+                                "Use /term %s --shell for a plain shell.[/red]" % name)
+                            return False
+                        # Fall back to a local shell when pairing service is unavailable
+                        # unless the caller explicitly requested --cli.
+                        want_shell = True
+                        fell_back_to_shell = True
+                    else:
+                        owner = get_current_agent()
+                        instance, invitation = service.prepare_created(name, owner.id if owner else "")
             except Exception as exc:
                 console.print(escape(str(exc)))
                 return False
@@ -25420,6 +25474,9 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                     f"[green]Created CLI terminal [bold]{name}[/bold]. "
                     "It is a nested laintas-cli. Use /t to enter it, or assign "
                     "work to that terminal. Its inner agents stay inside it.[/green]")
+            elif fell_back_to_shell:
+                console.print(
+                    escape(f"Created local shell {name}. Agent pairing is unavailable in this CLI."))
             else:
                 console.print(
                     f"[green]Created shell terminal [bold]{name}[/bold]. "

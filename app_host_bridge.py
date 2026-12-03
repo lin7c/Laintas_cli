@@ -202,7 +202,13 @@ def _terminal_output(name: str) -> tuple[Optional[str], Optional[str]]:
     session = getattr(term, "session", None)
     if session is None:
         return "", None
-    raw = getattr(session, "full_output", "")
+    target = getattr(session, "underlying", None) or session
+    try:
+        if hasattr(target, "read_output"):
+            target.read_output(timeout=0)
+    except Exception:
+        pass
+    raw = getattr(session, "full_output", "") or getattr(target, "full_output", "")
     if callable(raw):
         try:
             raw = raw()
@@ -467,6 +473,13 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
     name = str((body or {}).get("name") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.lower() == "term0":
         return 400, {"error": "Use letters, numbers, dot, underscore, or hyphen; term0 is reserved."}
+    requested = str((body or {}).get("kind") or "cli").strip().lower()
+    if requested in {"nested_cli", "cli", "laintas", ""}:
+        requested = "cli"
+    elif requested in {"shell", "bash"}:
+        requested = "shell"
+    else:
+        return 400, {"error": "kind must be 'cli' (a nested laintas-cli terminal) or 'shell'"}
     try:
         import agent_loop as runtime
         import laintas_cli as cli
@@ -483,14 +496,17 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         return 409, {"error": f"Terminal '{name}' already exists."}
     service = None
     invitation = None
+    instance = None
     try:
         terminal_link.check_terminal_creation()
-        try:
-            service = terminal_link.get_service()
-        except terminal_link.LinkError:
-            if terminal_link._service is not None:
-                raise
-        if service is not None:
+        if requested == "cli":
+            try:
+                service = terminal_link.get_service()
+            except terminal_link.LinkError:
+                if terminal_link._service is not None:
+                    raise
+            if service is None:
+                return 503, {"error": "A CLI terminal needs the terminal-link service. Create a shell with kind=shell instead."}
             owner = runtime.get_current_agent() or runtime.get_agent("primary")
             instance, invitation = service.prepare_created(name, owner.id if owner else "")
     except Exception as exc:
@@ -500,14 +516,7 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         (getattr(registry, "terminal_meta", None) or {}).get("name")
         if registry and getattr(registry, "depth", 0) > 0 else cli._LOCAL_TERMINAL_NAME
     ) or cli._LOCAL_TERMINAL_NAME
-    requested = str((body or {}).get("kind") or "cli").strip().lower()
-    if requested in {"nested_cli", "cli", "laintas", ""}:
-        requested = "cli"
-    elif requested in {"shell", "bash"}:
-        requested = "shell"
-    else:
-        return 400, {"error": "kind must be 'cli' (a nested laintas-cli terminal) or 'shell'"}
-    if requested == "cli" and service is not None:
+    if requested == "cli":
         lain_cmd = cli._build_connected_subterminal_cmd(
             name,
             registry.agent_id if registry else None,
@@ -517,15 +526,7 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         )
         command = "laintas-cli"
         kind = "nested_cli"
-    elif requested == "cli" and service is None:
-        return 503, {"error": "A CLI terminal needs the terminal-link service. Create a shell with kind=shell instead."}
     else:
-        if invitation is not None and service is not None:
-            try:
-                service.release(name)
-            except Exception:
-                pass
-            invitation = None
         lain_cmd = cli.DEFAULT_SHELL
         command = cli.DEFAULT_SHELL
         kind = "shell"
@@ -1069,16 +1070,23 @@ def _roster_payload() -> dict:
     return {"app": "host", "source": "host", "agents": agents, "terminals": terminals}
 
 
+MAX_TERMINAL_INPUT_CHARS = 4096
+
+
 def send_host_terminal_input(body: dict) -> tuple[int, dict]:
-    """Type into a host terminal through session.send_keys."""
+    """Type into a host terminal with length, policy, busy-guard, and lock safety."""
+    from contextlib import nullcontext
     name = str((body or {}).get("name") or "").strip()
-    raw = (body or {}).get("text")
+    literal = "keys" in (body or {})
+    raw = (body or {}).get("keys") if literal else (body or {}).get("text")
     if not name:
         return 400, {"error": "name is required"}
     if not isinstance(raw, str):
         return 400, {"error": "text must be a string"}
     if raw == "":
         return 400, {"error": "text is required"}
+    if len(raw) > MAX_TERMINAL_INPUT_CHARS:
+        return 400, {"error": f"input exceeds {MAX_TERMINAL_INPUT_CHARS} character limit"}
     try:
         import agent_loop as runtime
     except Exception as exc:
@@ -1096,9 +1104,35 @@ def send_host_terminal_input(body: dict) -> tuple[int, dict]:
         return 409, {"error": "this terminal has no input stream"}
     if hasattr(target, "is_alive") and not target.is_alive():
         return 409, {"error": "this terminal is not live"}
-    payload = raw if raw.endswith("\n") else raw + "\n"
+    if name == "term0":
+        try:
+            import term_attach
+            if term_attach.is_busy(target):
+                return 409, {"error": term_attach.busy_message(target)}
+        except Exception:
+            pass
+    if not literal and kind == "shell":
+        try:
+            import policy as _policy
+            decision = _policy.evaluate(raw, os.getcwd())
+            if decision.action == "deny":
+                return 403, {"error": f"Blocked by policy: {decision.reason}"}
+        except Exception:
+            pass
+    payload = raw if (literal or raw.endswith("\n")) else raw + "\n"
+    # InteractiveSession.send_keys decodes backslash escapes (\n, \t, \x..).
+    # Write literal bytes directly to master_fd when present so backslashes in
+    # shell commands or raw keystrokes are never corrupted; fall back to
+    # send_keys for tmux or mock sessions.
+    lock = getattr(target, "command_lock", None)
+    master_fd = getattr(target, "master_fd", -1)
     try:
-        target.send_keys(payload)
+        with (lock if lock is not None else nullcontext()):
+            if isinstance(master_fd, int) and master_fd >= 0:
+                wire = payload.replace("\r\n", "\r").replace("\n", "\r").encode("utf-8")
+                os.write(master_fd, wire)
+            else:
+                target.send_keys(payload)
     except Exception as exc:
         return 502, {"error": "could not write to the terminal: %s" % exc}
     return 200, {"ok": True, "name": name, "kind": kind}

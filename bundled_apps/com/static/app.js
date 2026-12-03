@@ -26,6 +26,10 @@
     editingAgentId: null,
     lastSnapshotAt: 0,
     snapshotByName: {},
+    approvalHistory: [],
+    workspaceView: "grid",
+    workspaceAnimating: false,
+    stickToBottom: true,
     presets: { styles: [], labels: LABELS, style_labels: {} },
   };
 
@@ -88,13 +92,20 @@
     termForm: document.getElementById("term-form"),
     termName: document.getElementById("term-name"),
     termCancel: document.getElementById("term-cancel"),
-    termTabs: document.getElementById("term-tabs"),
+    termBack: document.getElementById("term-back"),
+    workspaceHeading: document.getElementById("workspace-heading"),
+    workspaceToolbar: document.getElementById("workspace-toolbar"),
+    termGrid: document.getElementById("term-grid"),
+    termStage: document.getElementById("term-stage"),
+    termFrame: document.getElementById("term-frame"),
     termOutput: document.getElementById("term-output"),
     termMeta: document.getElementById("term-meta"),
-    termInputForm: document.getElementById("term-input-form"),
-    termInput: document.getElementById("term-input"),
-    termInputHint: document.getElementById("term-input-hint"),
+    termFocusHint: document.getElementById("term-focus-hint"),
+    canvas: document.getElementById("canvas"),
     thread: document.getElementById("thread"),
+    threadScroll: document.getElementById("thread-scroll"),
+    threadScrollThumb: document.getElementById("thread-scroll-thumb"),
+    jumpLatest: document.getElementById("jump-latest"),
     form: document.getElementById("composer"),
     input: document.getElementById("composer-input"),
   };
@@ -187,6 +198,11 @@
   function setOpen(name) {
     const next = name || null;
     const prev = state.open;
+    if (prev === "workspace" && next !== "workspace") {
+      state.workspaceView = "grid";
+      state.workspaceAnimating = false;
+      if (els.workspacePanel) els.workspacePanel.classList.remove("is-focused");
+    }
     state.open = next;
     const any = Boolean(state.open);
     if (any) els.overlay.hidden = false;
@@ -465,77 +481,389 @@
     return byId(term.stationed_agent_id) || state.agents.find((agent) => workplaceOf(agent) === term.name);
   }
 
+  function kindLabel(term) {
+    const kind = (term && term.kind) || "shell";
+    if (kind === "nested_cli") return "CLI";
+    if (kind === "shell") return "shell";
+    return kind;
+  }
+
+  function kindTitle(term) {
+    const kind = (term && term.kind) || "shell";
+    if (kind === "nested_cli") return "CLI terminal";
+    if (kind === "shell") return "Shell terminal";
+    return kind;
+  }
+
+  function previewLines(text, count) {
+    const lines = String(text || "").split("\n");
+    return lines.slice(-(count || 12)).join("\n");
+  }
+
+  function paintSnapshots() {
+    if (els.termGrid) {
+      els.termGrid.querySelectorAll(".term-preview").forEach((card) => {
+        const name = card.dataset.term;
+        const screen = card.querySelector(".term-preview-screen pre");
+        if (!name || !screen) return;
+        const cached = state.snapshotByName[name];
+        screen.textContent = previewLines(cached || "Waiting for live output…");
+      });
+    }
+    if (els.termOutput && state.workspaceView === "expanded" && state.activeTerminal) {
+      const cached = state.snapshotByName[state.activeTerminal] || "Waiting for live output…";
+      const frame = els.termFrame;
+      const pin = frame && (frame.scrollHeight - frame.scrollTop - frame.clientHeight < 48);
+      if (els.termOutput.dataset.term !== state.activeTerminal || els.termOutput.textContent !== cached) {
+        els.termOutput.textContent = cached;
+        els.termOutput.dataset.term = state.activeTerminal;
+      }
+      if (pin) frame.scrollTop = frame.scrollHeight;
+    }
+  }
+
+  async function fetchSnapshot(name) {
+    try {
+      const data = await json(`/api/terminals/${encodeURIComponent(name)}/snapshot`);
+      const text = snapshotText(data);
+      const trimmed = (text || "").trim();
+      if (trimmed) state.snapshotByName[name] = trimmed;
+      else if (!state.snapshotByName[name]) state.snapshotByName[name] = "(no recent output)";
+    } catch (error) {
+      if (!state.snapshotByName[name]) {
+        state.snapshotByName[name] = error.message || "Could not read this workplace.";
+      }
+    }
+  }
+
+  let snapshotGen = 0;
+
+  async function refreshSnapshot() {
+    if (state.open !== "workspace") return;
+    const gen = ++snapshotGen;
+    const names = state.workspaceView === "expanded" && state.activeTerminal
+      ? [state.activeTerminal]
+      : workTerminals().map((term) => term.name);
+    if (!names.length) {
+      state.lastSnapshotAt = Date.now();
+      return;
+    }
+    await Promise.all(names.map(fetchSnapshot));
+    if (gen !== snapshotGen || state.open !== "workspace") return;
+    paintSnapshots();
+    state.lastSnapshotAt = Date.now();
+    positionPanel("workspace");
+  }
+
   function renderWorkspace() {
     const terminals = workTerminals();
     if (state.activeTerminal && !terminals.some((term) => term.name === state.activeTerminal)) {
       state.activeTerminal = null;
+      state.workspaceView = "grid";
     }
-    if (!state.activeTerminal && terminals.length) {
-      const busy = terminals.find((term) => {
-        const owner = workplaceOwner(term);
-        return owner && presentationOf(owner) === "working";
-      });
-      const term0 = terminals.find((term) => term.name === "term0");
-      state.activeTerminal = (busy || term0 || terminals[0]).name;
+    const expanded = state.workspaceView === "expanded" && state.activeTerminal;
+    if (els.workspacePanel) els.workspacePanel.classList.toggle("is-focused", Boolean(expanded));
+    if (els.termBack) els.termBack.hidden = !expanded;
+    if (els.workspaceToolbar) els.workspaceToolbar.hidden = Boolean(expanded);
+    if (els.termForm && expanded) els.termForm.hidden = true;
+    if (els.workspaceHeading) {
+      els.workspaceHeading.textContent = expanded ? state.activeTerminal : "Workspace";
     }
-    els.termTabs.innerHTML = "";
-    terminals.forEach((term) => {
-      const owner = workplaceOwner(term);
-      const status = owner ? presentationOf(owner) : "idle";
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "term-tab";
-      button.setAttribute("aria-selected", String(term.name === state.activeTerminal));
-      const kindLabel = term.kind === "nested_cli" ? "CLI" : (term.kind === "shell" || !term.kind ? "shell" : term.kind);
-      button.innerHTML = `<span></span><span class="badge ${status}"></span>`;
-      button.querySelector("span").textContent = `${term.name} · ${kindLabel}`;
-      button.querySelector(".badge").textContent = LABELS[status] || status;
-      button.addEventListener("click", (event) => {
-        event.stopPropagation();
-        event.preventDefault();
-        state.activeTerminal = term.name;
-        renderWorkspace();
-        refreshSnapshot();
-      });
-      els.termTabs.appendChild(button);
-    });
-    if (!terminals.length) {
-      els.termOutput.textContent = "No terminals are visible in this session.";
-      els.termOutput.dataset.term = "";
-      els.termMeta.textContent = "";
-      if (els.termInputForm) els.termInputForm.hidden = true;
-      return;
-    }
-    const current = terminals.find((term) => term.name === state.activeTerminal) || terminals[0];
-    state.activeTerminal = current.name;
-    const owner = workplaceOwner(current);
-    const kind = current.kind || "shell";
-    const cwd = current.last_cwd || "the current project folder";
-    const bits = [
-      `<span>CWD: ${escapeText(cwd)}</span>`,
-      `<span>Stationed: ${escapeText(owner ? agentLabel(owner) : "none")}</span>`,
-    ];
-    if (current.parent) bits.push(`<span>Parent: ${escapeText(current.parent)}</span>`);
-    bits.push(`<span>${kind === "nested_cli" ? "CLI terminal" : (kind === "shell" ? "Shell terminal" : escapeText(kind))}</span>`);
-    bits.push(`<span>${current.alive === false ? "Not live" : "Live"}</span>`);
-    els.termMeta.innerHTML = bits.join("");
-    if (els.termInputForm) {
-      const canType = current.alive !== false && (kind === "shell" || kind === "nested_cli");
-      els.termInputForm.hidden = !canType;
-      if (els.termInput) {
-        els.termInput.disabled = !canType;
-        els.termInput.placeholder = kind === "nested_cli"
-          ? "Send a line to the inner CLI prompt"
-          : "Type a command into this shell";
+    if (els.termGrid) els.termGrid.hidden = Boolean(expanded);
+    if (els.termStage) els.termStage.hidden = !expanded;
+
+    if (!expanded && els.termGrid) {
+      els.termGrid.innerHTML = "";
+      if (!terminals.length) {
+        const empty = document.createElement("p");
+        empty.className = "term-empty";
+        empty.textContent = "No terminals are visible in this session.";
+        els.termGrid.appendChild(empty);
+      } else {
+        terminals.forEach((term) => {
+          const owner = workplaceOwner(term);
+          const status = owner ? presentationOf(owner) : "idle";
+          const card = document.createElement("button");
+          card.type = "button";
+          card.className = "term-preview";
+          card.dataset.term = term.name;
+          card.setAttribute("aria-label", `Open ${term.name}`);
+          card.innerHTML = `
+            <div class="term-preview-head">
+              <span class="term-preview-name"></span>
+              <span class="badge ${status}"></span>
+            </div>
+            <div class="term-preview-screen"><pre></pre></div>
+            <div class="term-preview-foot">
+              <span></span>
+              <span></span>
+            </div>`;
+          card.querySelector(".term-preview-name").textContent = `${term.name} · ${kindLabel(term)}`;
+          card.querySelector(".badge").textContent = LABELS[status] || status;
+          const cached = state.snapshotByName[term.name];
+          card.querySelector("pre").textContent = previewLines(cached || "Waiting for live output…");
+          const foot = card.querySelectorAll(".term-preview-foot span");
+          foot[0].textContent = kindTitle(term);
+          foot[1].textContent = term.alive === false ? "Not live" : "Live";
+          card.addEventListener("click", (event) => {
+            event.stopPropagation();
+            expandTerminal(term.name, card);
+          });
+          els.termGrid.appendChild(card);
+        });
       }
-      if (els.termInputHint) {
-        els.termInputHint.textContent = kind === "nested_cli"
-          ? "This types into the inner CLI. Prefer assigning work to this terminal, or enter it from the parent CLI with /t " + current.name + "."
-          : "Commands are sent into this shell with a trailing newline.";
+    }
+
+    if (expanded) {
+      const current = terminals.find((term) => term.name === state.activeTerminal) || terminals[0];
+      if (!current) {
+        state.workspaceView = "grid";
+        renderWorkspace();
+        return;
+      }
+      const owner = workplaceOwner(current);
+      const kind = current.kind || "shell";
+      const cwd = current.last_cwd || "the current project folder";
+      const bits = [
+        `<span>CWD: ${escapeText(cwd)}</span>`,
+        `<span>Stationed: ${escapeText(owner ? agentLabel(owner) : "none")}</span>`,
+      ];
+      if (current.parent) bits.push(`<span>Parent: ${escapeText(current.parent)}</span>`);
+      bits.push(`<span>${escapeText(kindTitle(current))}</span>`);
+      bits.push(`<span>${current.alive === false ? "Not live" : "Live"}</span>`);
+      if (els.termMeta) els.termMeta.innerHTML = bits.join("");
+      if (els.termFrame) {
+        els.termFrame.setAttribute("aria-label", `${current.name} terminal`);
+        els.termFrame.dataset.kind = kind;
+        els.termFrame.dataset.alive = String(current.alive !== false);
+      }
+      if (els.termFocusHint) {
+        els.termFocusHint.textContent = kind === "nested_cli"
+          ? "Type to use the inner CLI"
+          : "Type to use this shell";
+        if (current.alive === false) els.termFocusHint.textContent = "This terminal is not live";
+      }
+      if (els.termOutput) {
+        const cached = state.snapshotByName[current.name] || "Waiting for live output…";
+        els.termOutput.textContent = cached;
+        els.termOutput.dataset.term = current.name;
       }
     }
     if (state.open === "workspace") positionPanel("workspace");
   }
+
+  function expandTerminal(name, previewEl) {
+    if (!name || state.workspaceAnimating) return;
+    const from = previewEl ? previewEl.getBoundingClientRect() : null;
+    state.workspaceView = "expanded";
+    state.activeTerminal = name;
+    state.workspaceAnimating = true;
+    renderWorkspace();
+    refreshSnapshot();
+    const stage = els.termStage;
+    const run = () => {
+      positionPanel("workspace");
+      if (from && stage && !stage.hidden) {
+        const to = stage.getBoundingClientRect();
+        const sx = Math.max(0.12, from.width / Math.max(to.width, 1));
+        const sy = Math.max(0.12, from.height / Math.max(to.height, 1));
+        const dx = from.left - to.left;
+        const dy = from.top - to.top;
+        stage.style.transition = "none";
+        stage.style.transformOrigin = "top left";
+        stage.style.transform = `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})`;
+        stage.style.opacity = "0.88";
+        stage.dataset.animating = "expand";
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            stage.style.transition = "transform 220ms cubic-bezier(.22,.7,.25,1), opacity 180ms cubic-bezier(.22,.7,.25,1)";
+            stage.style.transform = "none";
+            stage.style.opacity = "1";
+          });
+        });
+        window.setTimeout(() => {
+          stage.style.transition = "";
+          stage.style.transform = "";
+          stage.style.opacity = "";
+          delete stage.dataset.animating;
+          state.workspaceAnimating = false;
+          if (els.termFrame) els.termFrame.focus();
+        }, 230);
+      } else {
+        state.workspaceAnimating = false;
+        if (els.termFrame) els.termFrame.focus();
+      }
+    };
+    requestAnimationFrame(run);
+  }
+
+  function collapseTerminal() {
+    if (state.workspaceView !== "expanded" && !(els.termStage && !els.termStage.hidden)) return;
+    const stage = els.termStage;
+    const finish = () => {
+      if (stage) {
+        stage.style.transition = "";
+        stage.style.transform = "";
+        stage.style.opacity = "";
+        delete stage.dataset.animating;
+      }
+      state.workspaceView = "grid";
+      state.activeTerminal = null;
+      state.workspaceAnimating = false;
+      renderWorkspace();
+      refreshSnapshot();
+      positionPanel("workspace");
+    };
+    if (stage && !stage.hidden) {
+      state.workspaceAnimating = true;
+      state.workspaceView = "grid";
+      stage.dataset.animating = "collapse";
+      stage.style.transition = "transform 200ms cubic-bezier(.22,.7,.25,1), opacity 160ms cubic-bezier(.22,.7,.25,1)";
+      stage.style.transformOrigin = "top center";
+      stage.style.transform = "scale(0.96)";
+      stage.style.opacity = "0";
+      window.setTimeout(finish, 200);
+      return;
+    }
+    finish();
+  }
+
+  function encodeTermKey(event) {
+    if (event.isComposing || event.key === "Process") return "";
+    if (event.metaKey) return "";
+    const key = event.key;
+    if (["Shift", "Control", "Alt", "Meta", "CapsLock", "NumLock", "ScrollLock"].includes(key)) return "";
+    if (event.ctrlKey && !event.altKey) {
+      if (key.length === 1) {
+        const code = key.toUpperCase().charCodeAt(0);
+        if (code >= 64 && code <= 95) return String.fromCharCode(code - 64);
+      }
+      if (key === "Enter") return "\n";
+      return "";
+    }
+    if (key === "Enter") return "\n";
+    if (key === "Tab") return "\t";
+    if (key === "Backspace") return "\x7f";
+    if (key === "Escape") return "\x1b";
+    if (key === "Delete") return "\x1b[3~";
+    if (key === "ArrowUp") return "\x1b[A";
+    if (key === "ArrowDown") return "\x1b[B";
+    if (key === "ArrowRight") return "\x1b[C";
+    if (key === "ArrowLeft") return "\x1b[D";
+    if (key === "Home") return "\x1b[H";
+    if (key === "End") return "\x1b[F";
+    if (key === "PageUp") return "\x1b[5~";
+    if (key === "PageDown") return "\x1b[6~";
+    if (key.length === 1) return key;
+    return "";
+  }
+
+  let termKeyQueue = "";
+  let termKeyFlush = 0;
+
+  function queueTermKeys(keys) {
+    if (!keys || state.workspaceView !== "expanded" || !state.activeTerminal) return;
+    termKeyQueue += keys;
+    if (!termKeyFlush) termKeyFlush = window.setTimeout(flushTermKeys, 16);
+  }
+
+  async function flushTermKeys() {
+    termKeyFlush = 0;
+    const keys = termKeyQueue;
+    termKeyQueue = "";
+    const name = state.activeTerminal;
+    if (!keys || !name) return;
+    try {
+      await json("/api/terminals/input", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, keys }),
+      });
+      [80, 220, 500].forEach((ms) => {
+        window.setTimeout(() => {
+          if (state.open === "workspace") refreshSnapshot();
+        }, ms);
+      });
+    } catch (error) {
+      appendSystem(error.message || "Could not type into that terminal.");
+    }
+  }
+
+  function handleTermKeydown(event) {
+    if (state.open !== "workspace" || state.workspaceView !== "expanded") return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      collapseTerminal();
+      return;
+    }
+    if (els.termFrame && els.termFrame.dataset.alive === "false") return;
+    const keys = encodeTermKey(event);
+    if (!keys) return;
+    event.preventDefault();
+    queueTermKeys(keys);
+  }
+
+  function threadScroller() {
+    return els.canvas || (els.thread && els.thread.parentElement);
+  }
+
+  function isNearBottom(node, slop) {
+    if (!node) return true;
+    return node.scrollHeight - node.scrollTop - node.clientHeight <= (slop || 48);
+  }
+
+  function syncOverlayScrollbar() {
+    const canvas = threadScroller();
+    const track = els.threadScroll;
+    const thumb = els.threadScrollThumb;
+    if (!canvas || !track || !thumb) return;
+    const ch = canvas.clientHeight;
+    const sh = canvas.scrollHeight;
+    const st = canvas.scrollTop;
+    if (sh <= ch + 8) {
+      track.hidden = true;
+      return;
+    }
+    track.hidden = false;
+    const trackH = track.clientHeight || Math.max(0, ch - 24);
+    const thumbH = Math.max(28, (ch / sh) * trackH);
+    const maxTop = Math.max(0, trackH - thumbH);
+    const top = sh === ch ? 0 : (st / (sh - ch)) * maxTop;
+    thumb.style.height = `${Math.round(thumbH)}px`;
+    thumb.style.transform = `translateY(${Math.round(top)}px)`;
+  }
+
+  function syncJumpLatest() {
+    const canvas = threadScroller();
+    if (!canvas || !els.jumpLatest) return;
+    const canScroll = canvas.scrollHeight > canvas.clientHeight + 8;
+    const atBottom = isNearBottom(canvas);
+    state.stickToBottom = atBottom;
+    const show = canScroll && !atBottom;
+    els.jumpLatest.hidden = !show;
+    els.jumpLatest.classList.toggle("is-visible", show);
+    if (show) els.jumpLatest.setAttribute("aria-label", "Jump to latest");
+    syncOverlayScrollbar();
+  }
+
+  function jumpToLatest() {
+    const canvas = threadScroller();
+    if (!canvas) return;
+    state.stickToBottom = true;
+    canvas.scrollTo({ top: canvas.scrollHeight, behavior: "smooth" });
+    window.setTimeout(syncJumpLatest, 240);
+  }
+
+  function pinThreadIfNeeded(force) {
+    const canvas = threadScroller();
+    if (!canvas) return;
+    if (force || state.stickToBottom) {
+      canvas.scrollTop = canvas.scrollHeight;
+      state.stickToBottom = true;
+    }
+    syncJumpLatest();
+  }
+
 
   function escapeText(value) {
     return String(value || "")
@@ -638,30 +966,6 @@
     return "";
   }
 
-  async function refreshSnapshot() {
-    const name = state.activeTerminal;
-    if (!name || state.open !== "workspace") return;
-    if (els.termOutput.dataset.term !== name) {
-      const cached = state.snapshotByName[name];
-      els.termOutput.textContent = cached || "Waiting for live output…";
-      els.termOutput.dataset.term = name;
-    }
-    try {
-      const data = await json(`/api/terminals/${encodeURIComponent(name)}/snapshot`);
-      if (state.activeTerminal !== name || state.open !== "workspace") return;
-      const text = snapshotText(data);
-      const trimmed = (text || "").trim();
-      if (trimmed) state.snapshotByName[name] = trimmed;
-      els.termOutput.textContent = trimmed || state.snapshotByName[name] || "(no recent output)";
-    } catch (error) {
-      if (state.activeTerminal !== name || state.open !== "workspace") return;
-      if (!state.snapshotByName[name]) {
-        els.termOutput.textContent = error.message || "Could not read this workplace.";
-      }
-    }
-    state.lastSnapshotAt = Date.now();
-    positionPanel("workspace");
-  }
 
   function ensureEmptyState() {
     if (els.thread.children.length) return;
@@ -715,7 +1019,7 @@
     }
     attachActions(row);
     els.thread.appendChild(row);
-    els.thread.parentElement.scrollTop = els.thread.parentElement.scrollHeight;
+    pinThreadIfNeeded(role === "user");
     return row;
   }
 
@@ -727,6 +1031,7 @@
     row.innerHTML = `<div class="bubble"></div>`;
     fillBubble(row.querySelector(".bubble"), text, { markdown: false });
     els.thread.appendChild(row);
+    pinThreadIfNeeded(false);
   }
 
   function primaryAgent() {
@@ -839,6 +1144,7 @@
       // A missing transcript is fine on first boot.
     }
     ensureEmptyState();
+    restoreApprovalCards();
   }
 
   async function switchSession(id) {
@@ -889,6 +1195,7 @@
     state.streaming = null;
     await loadTranscript();
     state.seq = seq;
+    restoreApprovalCards();
   }
 
   function handleEvents(events) {
@@ -914,7 +1221,7 @@
         const bubble = state.streaming.querySelector(".bubble");
         const next = (bubble.dataset.raw || "") + (event.content || "");
         fillBubble(bubble, next, { markdown: true });
-        els.thread.parentElement.scrollTop = els.thread.parentElement.scrollHeight;
+        pinThreadIfNeeded(false);
       } else if (type === "ai_end") {
         if (state.streaming) {
           const bubble = state.streaming.querySelector(".bubble");
@@ -932,7 +1239,9 @@
           autoApproveAfter: meta.autoApproveAfter,
         });
       } else if (type === "approval-decided") {
-        hideApproval((event.meta || {}).targetReqId);
+        const meta = event.meta || {};
+        const decided = String(meta.decision || event.decision || "").toLowerCase();
+        hideApproval(meta.targetReqId, decided === "approve" ? "approve" : (decided ? "reject" : undefined));
       } else if (type === "final") {
         const meta = event.meta || {};
         const text = stripTrailingDone(meta.summary || event.content || "");
@@ -975,8 +1284,8 @@
       renderHeader();
       if (state.open === "team") renderTeam();
       if (state.open === "workspace") {
-        renderWorkspace();
-        if (Date.now() - (state.lastSnapshotAt || 0) > 900) refreshSnapshot();
+        if (!state.workspaceAnimating) renderWorkspace();
+        if (Date.now() - (state.lastSnapshotAt || 0) > 700) refreshSnapshot();
       }
       if (state.open === "settings") renderSettingsChrome();
       if (state.open) positionPanel(state.open);
@@ -1027,11 +1336,79 @@
     setOpen(null);
   });
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape") setOpen(null);
+    if (event.key !== "Escape") return;
+    if (state.open === "workspace" && state.workspaceView === "expanded") {
+      event.preventDefault();
+      collapseTerminal();
+      return;
+    }
+    setOpen(null);
   });
   window.addEventListener("resize", () => {
     if (state.open) positionPanel(state.open);
+    syncJumpLatest();
   });
+  if (els.termBack) {
+    els.termBack.addEventListener("click", (event) => {
+      event.stopPropagation();
+      collapseTerminal();
+    });
+  }
+  if (els.termFrame) {
+    els.termFrame.addEventListener("keydown", handleTermKeydown);
+    els.termFrame.addEventListener("mousedown", (event) => {
+      event.stopPropagation();
+      els.termFrame.focus();
+    });
+    els.termFrame.addEventListener("focus", () => els.termFrame.classList.add("is-focused"));
+    els.termFrame.addEventListener("blur", () => els.termFrame.classList.remove("is-focused"));
+  }
+  if (els.canvas) {
+    let scrollFade = 0;
+    els.canvas.addEventListener("scroll", () => {
+      const stage = els.canvas.parentElement;
+      if (stage) {
+        stage.classList.add("is-scrolling");
+        window.clearTimeout(scrollFade);
+        scrollFade = window.setTimeout(() => stage.classList.remove("is-scrolling"), 700);
+      }
+      syncJumpLatest();
+    }, { passive: true });
+  }
+  if (els.jumpLatest) {
+    els.jumpLatest.addEventListener("click", (event) => {
+      event.preventDefault();
+      jumpToLatest();
+    });
+  }
+  if (els.threadScrollThumb && els.canvas) {
+    els.threadScrollThumb.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const track = els.threadScroll;
+      const canvas = els.canvas;
+      const startY = event.clientY;
+      const startTop = canvas.scrollTop;
+      const trackH = track.clientHeight;
+      const sh = canvas.scrollHeight;
+      const ch = canvas.clientHeight;
+      const thumbH = els.threadScrollThumb.offsetHeight;
+      const maxTop = Math.max(0, trackH - thumbH);
+      if (els.threadScroll) els.threadScroll.classList.add("is-dragging");
+      const move = (ev) => {
+        const delta = ev.clientY - startY;
+        const ratio = maxTop ? delta / maxTop : 0;
+        canvas.scrollTop = startTop + ratio * (sh - ch);
+      };
+      const up = () => {
+        window.removeEventListener("mousemove", move);
+        window.removeEventListener("mouseup", up);
+        if (els.threadScroll) els.threadScroll.classList.remove("is-dragging");
+      };
+      window.addEventListener("mousemove", move);
+      window.addEventListener("mouseup", up);
+    });
+  }
 
 
   if (els.sessionMembersToggle) {
@@ -1363,32 +1740,12 @@
         });
         els.termName.value = "";
         toggleForm(els.termForm, false);
-        state.activeTerminal = name;
+        state.workspaceView = "grid";
         await loadRoster();
         renderAll();
         if (state.open === "workspace") refreshSnapshot();
       } catch (error) {
         appendSystem(error.message || "Could not create that terminal.");
-      }
-    });
-  }
-
-  if (els.termInputForm) {
-    els.termInputForm.addEventListener("submit", async (event) => {
-      event.preventDefault();
-      const name = state.activeTerminal;
-      const text = els.termInput ? els.termInput.value : "";
-      if (!name || !text) return;
-      try {
-        await json("/api/terminals/input", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, text }),
-        });
-        if (els.termInput) els.termInput.value = "";
-        window.setTimeout(() => refreshSnapshot(), 200);
-      } catch (error) {
-        appendSystem(error.message || "Could not type into that terminal.");
       }
     });
   }
@@ -1477,6 +1834,7 @@
     }
     renderAll();
     await loadTranscript();
+    pinThreadIfNeeded(true);
     loadSettingsPanel().catch(() => {});
     schedulePoll();
   }
@@ -1613,21 +1971,17 @@
     }
   }
 
-  function showApproval(item) {
-    if (!item || !item.targetReqId || !els.approvalDock) return;
-    const existing = state.approvals.find((row) => row.targetReqId === item.targetReqId);
-    if (!existing) state.approvals.push(item);
-    els.approvalDock.hidden = false;
-    els.approvalDock.innerHTML = "";
-    const title = document.createElement("h3");
-    title.textContent = "Approval needed";
-    const body = document.createElement("p");
-    body.textContent = item.command + (item.cwd ? `\nWorking directory: ${item.cwd}` : "");
+  function approvalSeconds(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.round(n) : 0;
+  }
+
+  function approvalActionButtons(item) {
     const actions = document.createElement("div");
     actions.className = "approval-actions";
     const reject = document.createElement("button");
     reject.type = "button";
-    reject.className = "text-btn";
+    reject.dataset.decision = "reject";
     reject.textContent = "Reject";
     reject.addEventListener("click", () => respondApproval(item.targetReqId, "reject"));
     const approve = document.createElement("button");
@@ -1636,14 +1990,101 @@
     approve.textContent = "Approve";
     approve.addEventListener("click", () => respondApproval(item.targetReqId, "approve"));
     actions.append(reject, approve);
-    els.approvalDock.append(title, body, actions);
+    return actions;
   }
 
-  function hideApproval(target) {
+  function fillApprovalBody(root, item, { sticky } = {}) {
+    root.innerHTML = "";
+    if (sticky) {
+      root.classList.add("is-compact");
+      const title = document.createElement("h3");
+      title.textContent = "Approval needed";
+      const command = document.createElement("pre");
+      command.className = "command";
+      command.textContent = item.command || "A command needs approval.";
+      root.append(title, command, approvalActionButtons(item));
+      return;
+    }
+    root.classList.remove("is-compact");
+    const title = document.createElement("h3");
+    title.textContent = "Approval needed";
+    const command = document.createElement("pre");
+    command.className = "command";
+    command.textContent = item.command || "A command needs approval.";
+    root.append(title, command);
+    if (item.cwd) {
+      const cwd = document.createElement("p");
+      cwd.className = "cwd";
+      cwd.textContent = `Working directory: ${item.cwd}`;
+      root.appendChild(cwd);
+    }
+    const seconds = approvalSeconds(item.autoApproveAfter);
+    if (seconds) {
+      const note = document.createElement("p");
+      note.className = "approval-note";
+      note.textContent = `If you don't respond, this will be approved automatically in ${seconds} seconds.`;
+      root.appendChild(note);
+    }
+    root.appendChild(approvalActionButtons(item));
+  }
+
+  function upsertApprovalCard(item, decision) {
+    if (!els.thread || !item || !item.targetReqId) return;
+    clearEmpty();
+    let row = els.thread.querySelector(`.msg.approval[data-approval-id="${item.targetReqId}"]`);
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "msg approval";
+      row.dataset.approvalId = item.targetReqId;
+      els.thread.appendChild(row);
+    }
+    const card = document.createElement("div");
+    card.className = "approval-card" + (decision ? ` is-decided is-${decision}` : "");
+    if (decision) {
+      const title = document.createElement("h3");
+      title.textContent = "Approval needed";
+      const command = document.createElement("pre");
+      command.className = "command";
+      command.textContent = item.command || "";
+      const status = document.createElement("p");
+      status.className = "decision";
+      status.textContent = decision === "approve" ? "Approved" : "Rejected";
+      card.append(title, command, status);
+    } else {
+      fillApprovalBody(card, item);
+    }
+    row.innerHTML = "";
+    row.appendChild(card);
+    pinThreadIfNeeded(true);
+  }
+
+  function showApproval(item) {
+    if (!item || !item.targetReqId) return;
+    const existing = state.approvals.find((row) => row.targetReqId === item.targetReqId);
+    if (!existing) state.approvals.push(item);
+    else Object.assign(existing, item);
+    upsertApprovalCard(item);
+    if (els.approvalDock) {
+      els.approvalDock.hidden = false;
+      fillApprovalBody(els.approvalDock, item, { sticky: true });
+    }
+  }
+
+  function hideApproval(target, decision) {
+    const decided = (target && (state.approvals.find((item) => item.targetReqId === target)
+      || state.approvalHistory.find((item) => item.targetReqId === target)))
+      || null;
     if (target) {
       state.approvals = state.approvals.filter((item) => item.targetReqId !== target);
     } else {
       state.approvals = [];
+    }
+    if (decided && decision) {
+      const rec = { ...decided, decision };
+      state.approvalHistory = state.approvalHistory.filter((item) => item.targetReqId !== rec.targetReqId);
+      state.approvalHistory.push(rec);
+      if (state.approvalHistory.length > 8) state.approvalHistory.shift();
+      upsertApprovalCard(rec, decision);
     }
     if (!state.approvals.length && els.approvalDock) {
       els.approvalDock.hidden = true;
@@ -1653,15 +2094,26 @@
     }
   }
 
+  function restoreApprovalCards() {
+    (state.approvals || []).forEach((item) => upsertApprovalCard(item));
+    (state.approvalHistory || []).forEach((item) => upsertApprovalCard(item, item.decision));
+  }
+
   async function respondApproval(targetReqId, decision) {
+    const resolved = decision === "approve" ? "approve" : "reject";
+    hideApproval(targetReqId, resolved);
     try {
       await json("/api/approval", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ targetReqId, decision }),
+        body: JSON.stringify({ targetReqId, decision: resolved }),
       });
-      hideApproval(targetReqId);
     } catch (error) {
+      const rec = state.approvalHistory.find((item) => item.targetReqId === targetReqId);
+      if (rec) {
+        state.approvalHistory = state.approvalHistory.filter((item) => item.targetReqId !== targetReqId);
+        showApproval(rec);
+      }
       appendSystem(error.message || "Could not send the approval response.");
     }
   }
@@ -1670,8 +2122,18 @@
     try {
       const data = await json("/api/approvals");
       const items = data.items || [];
+      const live = new Set(items.map((item) => item.targetReqId).filter(Boolean));
       items.forEach((item) => {
         if (item.targetReqId && item.command) showApproval(item);
+      });
+      (state.approvals || []).slice().forEach((item) => {
+        if (item.targetReqId && !live.has(item.targetReqId)) hideApproval(item.targetReqId);
+      });
+      document.querySelectorAll(".msg.approval").forEach((row) => {
+        const id = row.dataset.approvalId;
+        if (!id || live.has(id)) return;
+        if ((state.approvalHistory || []).some((item) => item.targetReqId === id)) return;
+        row.remove();
       });
     } catch (_) {}
   }

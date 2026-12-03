@@ -406,16 +406,17 @@ def _is_nested_proxy_id(agent_id: str) -> bool:
 
 
 def talk_targets_file() -> Path:
-    root = Path(os.environ.get("LAINTAS_HOME") or (Path.home() / ".laintas"))
-    return root / "apps" / "com" / "talk.json"
+    return state_dir() / "talk.json"
 
 
 def load_talk_targets() -> dict:
+    path = talk_targets_file()
+    if not path.is_file():
+        return {}
     try:
-        import json_store
-        data = json_store.load_json(talk_targets_file(), {})
-    except Exception:
-        data = {}
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
     return data if isinstance(data, dict) else {}
 
 
@@ -423,12 +424,13 @@ def save_talk_target(session_id: str, agent_id: str) -> None:
     path = talk_targets_file()
     data = load_talk_targets()
     data[str(session_id)] = str(agent_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     try:
-        import json_store
-        json_store.save_json_atomic(path, data)
-    except Exception:
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
 
 
 def set_talk_target(agent_id: str) -> tuple[int, object]:
