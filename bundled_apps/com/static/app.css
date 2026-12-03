@@ -776,3 +776,140 @@ button:focus-visible, input:focus-visible {
   box-shadow: inset 0 0 0 1px #1c1917;
 }
 .hint.compact { margin: 0 0 8px; padding: 0; }
+
+.team-panel {
+  transition: width var(--motion);
+}
+.team-panel.is-hiring {
+  width: min(520px, calc(100% - 32px));
+  max-height: min(84vh, 760px);
+  overflow: auto;
+}
+
+.hire-form { gap: 14px; }
+.hire-form-head h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+.hire-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  animation: msg-in 180ms cubic-bezier(.22,.7,.25,1) both;
+}
+.hire-section h4 {
+  margin: 0 0 2px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.field-hint, .hire-profile-desc {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+.hire-profile-desc { margin-top: 2px; }
+.hire-form textarea {
+  border: 1px solid var(--line);
+  background: #fff;
+  border-radius: 10px;
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.45;
+  resize: vertical;
+  min-height: 5.5em;
+}
+.hire-fieldset {
+  border: 0;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.hire-fieldset legend {
+  padding: 0;
+  margin: 0 0 4px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--muted);
+}
+.choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.choice input { margin: 3px 0 0; accent-color: var(--ink); }
+.tool-picker {
+  margin-top: 4px;
+  max-height: 220px;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  padding: 6px;
+  animation: msg-in 180ms cubic-bezier(.22,.7,.25,1) both;
+}
+.tool-group + .tool-group { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.tool-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.tool-group-head strong {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+.tool-group-head button {
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+}
+.tool-group-head button:hover { color: var(--ink); }
+.tool-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 3px 4px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.tool-item:hover { background: var(--soft); }
+.tool-item input { margin: 3px 0 0; accent-color: var(--ink); }
+.tool-item span { color: var(--ink); }
+.hire-form .create-actions {
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+.hire-form .create-actions button[type="submit"] {
+  border: 0;
+  background: var(--ink);
+  color: #fff;
+  border-radius: 999px;
+  padding: 8px 16px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.hire-form .create-actions button[type="submit"]:hover { background: #292524; }

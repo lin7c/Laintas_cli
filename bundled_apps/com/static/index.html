@@ -41,13 +41,56 @@
         <ul class="team-list" id="team-list"></ul>
         <div class="create-block">
           <button type="button" class="ghost-btn" id="hire-open">Hire teammate</button>
-          <form class="create-form" id="hire-form" hidden>
-            <label for="hire-name">Name</label>
-            <input id="hire-name" type="text" maxlength="64" placeholder="agent-name" autocomplete="off" pattern="[A-Za-z0-9._-]{1,64}" required>
-            <label for="hire-profile">Profile</label>
-            <select id="hire-profile">
-              <option value="">General</option>
-            </select>
+          <form class="create-form hire-form" id="hire-form" hidden>
+            <div class="hire-form-head">
+              <h3>Hire teammate</h3>
+              <p class="hint compact">Creates a persistent employee identity with its own prompt, tool policy, and optional base model. Hiring does not start work — station the teammate later to assign a task.</p>
+            </div>
+
+            <section class="hire-section">
+              <h4>Identity</h4>
+              <label for="hire-name">Name</label>
+              <input id="hire-name" type="text" maxlength="64" placeholder="agent-name" autocomplete="off" pattern="[A-Za-z0-9._-]{1,64}" required>
+              <p class="field-hint">Letters, numbers, dot, underscore, or hyphen. This becomes the agent id.</p>
+              <label for="hire-profile">Profile</label>
+              <select id="hire-profile">
+                <option value="">General Agent</option>
+              </select>
+              <p class="hire-profile-desc" id="hire-profile-desc">General-purpose autonomous employee. Tools are snapshotted from the current company set at hire.</p>
+            </section>
+
+            <section class="hire-section">
+              <h4>Capabilities</h4>
+              <fieldset class="hire-fieldset">
+                <legend>Tools</legend>
+                <label class="choice"><input type="radio" name="hire-tools" value="preset" checked> <span id="hire-tools-preset-label">Snapshot current tools at hire</span></label>
+                <label class="choice"><input type="radio" name="hire-tools" value="inherit"> Inherit tools registered later</label>
+                <label class="choice"><input type="radio" name="hire-tools" value="choose"> Choose tools</label>
+                <div class="tool-picker" id="hire-tool-picker" hidden></div>
+              </fieldset>
+              <label for="hire-prompt">Prompt overlay</label>
+              <textarea id="hire-prompt" rows="4" maxlength="100000" placeholder="Leave empty to use the profile prompt, or the company default for a general agent."></textarea>
+              <p class="field-hint">Optional. Same setting as /hire --prompt, entered here instead of a file.</p>
+            </section>
+
+            <section class="hire-section">
+              <h4>Runtime</h4>
+              <label for="hire-model">Model</label>
+              <select id="hire-model">
+                <option value="">Backend default</option>
+              </select>
+              <p class="field-hint" id="hire-model-hint">Uses the parent CLI’s current backend default unless you pin a model.</p>
+              <fieldset class="hire-fieldset">
+                <legend>Deployment</legend>
+                <label class="choice"><input type="radio" name="hire-deploy" value="none" checked> Undeployed — a private temporary terminal is created when work is assigned</label>
+                <label class="choice"><input type="radio" name="hire-deploy" value="terminal"> Deploy to a live, unoccupied terminal</label>
+                <select id="hire-terminal" disabled>
+                  <option value="">Select a terminal</option>
+                </select>
+                <p class="field-hint">Cannot deploy into the current home terminal. Default is undeployed.</p>
+              </fieldset>
+            </section>
+
             <div class="create-actions">
               <button type="button" class="text-btn" id="hire-cancel">Cancel</button>
               <button type="submit">Hire</button>

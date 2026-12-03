@@ -413,22 +413,48 @@ def chat_agent_id(cfg: dict | None = None) -> str:
 
 
 def list_roles() -> list[dict]:
+    options = list_hire_options()
+    return options.get("roles") or []
+
+
+def list_hire_options() -> dict:
     try:
-        status, body = _bridge_request("GET", "/api/local-roles", timeout=8.0)
-        if status == 200 and isinstance(body, dict) and isinstance(body.get("roles"), list):
-            return body["roles"]
+        status, body = _bridge_request("GET", "/api/local-hire-options", timeout=20.0)
+        if status == 200 and isinstance(body, dict):
+            return body
     except Exception:
         pass
     try:
-        import agent_roles
-        return [{
-            "id": role.name,
-            "name": role.name,
-            "title": getattr(role, "title", "") or role.name,
-            "description": getattr(role, "description", "") or "",
-        } for role in agent_roles.list_roles()]
+        status, body = _bridge_request("GET", "/api/local-roles", timeout=8.0)
+        roles = body.get("roles") if status == 200 and isinstance(body, dict) else None
     except Exception:
-        return []
+        roles = None
+    if not roles:
+        try:
+            import agent_roles
+            roles = [{
+                "id": role.name,
+                "name": role.name,
+                "title": (role.name or "").replace("-", " ").title(),
+                "description": getattr(role, "description", "") or "",
+                "allowed_tools": list(getattr(role, "allowed_tools", None) or []),
+                "tool_mode_default": "role" if getattr(role, "allowed_tools", None) else "snapshot",
+            } for role in agent_roles.list_roles()]
+            roles = [{
+                "id": "", "name": "general", "title": "General Agent",
+                "description": "General-purpose autonomous employee",
+                "allowed_tools": [], "tool_mode_default": "snapshot",
+            }] + roles
+        except Exception:
+            roles = []
+    return {
+        "roles": roles or [],
+        "tools": [],
+        "models": [],
+        "terminals": [],
+        "home_terminal": "term0",
+        "defaults": {"profile": "", "tools": "snapshot", "model": "", "terminal": ""},
+    }
 
 
 def hire_agent(body: dict) -> tuple[int, object]:
@@ -725,6 +751,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, PRESETS)
         if path == "/api/roles":
             return self._json(200, {"roles": list_roles()})
+        if path == "/api/hire-options":
+            return self._json(200, list_hire_options())
         if path.startswith("/api/terminals/") and path.endswith("/snapshot"):
             name = urllib.parse.unquote(path[len("/api/terminals/"):-len("/snapshot")])
             status, body = read_snapshot(name)

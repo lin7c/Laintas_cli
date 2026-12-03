@@ -224,6 +224,10 @@ def refresh_host_session(registry=None) -> dict:
     return current if isinstance(current, dict) else {}
 
 
+def _role_title(role_name: str) -> str:
+    return (role_name or "").replace("-", " ").title() or "General Agent"
+
+
 def list_hire_roles() -> list[dict]:
     try:
         import agent_roles
@@ -231,13 +235,96 @@ def list_hire_roles() -> list[dict]:
         return []
     roles = []
     for role in agent_roles.list_roles():
+        tools = list(role.allowed_tools or [])
         roles.append({
             "id": role.name,
             "name": role.name,
-            "title": getattr(role, "title", "") or role.name,
+            "title": _role_title(role.name),
             "description": getattr(role, "description", "") or "",
+            "allowed_tools": tools,
+            "tool_mode_default": "role" if tools else "snapshot",
         })
     return roles
+
+
+def list_hire_options() -> dict:
+    """Catalog the parent CLI's /hire settings for the com form."""
+    roles = [{
+        "id": "",
+        "name": "general",
+        "title": "General Agent",
+        "description": "General-purpose autonomous employee",
+        "allowed_tools": [],
+        "tool_mode_default": "snapshot",
+    }] + list_hire_roles()
+    tools = []
+    try:
+        import tools as tools_mod
+        for tool in tools_mod.get_registry().list():
+            name = getattr(tool, "name", "") or ""
+            if not name:
+                continue
+            group = name.split(".", 1)[0] if "." in name else "core"
+            desc = str(getattr(tool, "description", "") or getattr(tool, "summary", "") or "")
+            tools.append({
+                "name": name,
+                "group": group,
+                "description": desc[:160],
+            })
+    except Exception:
+        tools = []
+    models = []
+    try:
+        import laintas_cli as cli
+        session = refresh_host_session()
+        if session:
+            fetched, _endpoint = cli.fetch_available_models(session)
+            for item in fetched or []:
+                mid = str((item or {}).get("id") or "").strip()
+                if not mid:
+                    continue
+                models.append({
+                    "id": mid,
+                    "provider": str((item or {}).get("provider") or ""),
+                    "label": mid,
+                })
+    except Exception:
+        models = []
+    terminals = []
+    home_terminal = "term0"
+    try:
+        import agent_loop as runtime
+        owner = runtime.get_current_agent() or runtime.get_agent("primary")
+        home = runtime.agent_scope_terminal(owner) if owner else "term0"
+        home_terminal = home or "term0"
+        for terminal in runtime.get_all_terminals():
+            name = getattr(terminal, "name", "") or ""
+            if not name:
+                continue
+            session = getattr(terminal, "session", None)
+            alive = bool(session is not None and hasattr(session, "is_alive") and session.is_alive())
+            occupied = getattr(terminal, "stationed_agent_id", None)
+            terminals.append({
+                "name": name,
+                "alive": alive,
+                "stationed_agent_id": occupied,
+                "available": bool(alive and not occupied and name != home_terminal),
+            })
+    except Exception:
+        terminals = []
+    return {
+        "roles": roles,
+        "tools": tools,
+        "models": models,
+        "terminals": terminals,
+        "home_terminal": home_terminal,
+        "defaults": {
+            "profile": "",
+            "tools": "snapshot",
+            "model": "",
+            "terminal": "",
+        },
+    }
 
 
 def hire_host_agent(body: dict) -> tuple[int, dict]:
@@ -246,6 +333,18 @@ def hire_host_agent(body: dict) -> tuple[int, dict]:
     profile = str((body or {}).get("profile") or (body or {}).get("role") or "").strip()
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name):
         return 400, {"error": "name may contain letters, numbers, dot, underscore, and hyphen (max 64)"}
+    body = body or {}
+    prompt = body.get("prompt")
+    if prompt is not None and not isinstance(prompt, str):
+        return 400, {"error": "prompt must be a string"}
+    prompt = (prompt or "").strip()
+    if len(prompt) > 100_000:
+        return 400, {"error": "Employee prompt exceeds the 100,000 character limit."}
+    tool_spec = body.get("tools", "preset")
+    if (not isinstance(tool_spec, list)
+            and str(tool_spec).lower() not in {
+                "inherit", "snapshot", "role", "preset", "", "default"}):
+        return 400, {"error": "tools must be 'role', 'snapshot', 'inherit', or a list of tool names"}
     try:
         import agent_loop as runtime
         import agent_persistence
@@ -257,18 +356,58 @@ def hire_host_agent(body: dict) -> tuple[int, dict]:
     parts = [name]
     if profile:
         parts += ["--profile", profile]
+    if isinstance(tool_spec, list):
+        names = [str(item).strip() for item in tool_spec if str(item).strip()]
+        if not names:
+            return 400, {"error": "Choose at least one tool, or use inherit / snapshot."}
+        parts += ["--tools", ",".join(names)]
+    elif str(tool_spec).lower() in {"inherit"}:
+        parts += ["--tools", "inherit"]
+    elif str(tool_spec).lower() in {"snapshot"}:
+        if profile:
+            try:
+                import tools as tools_mod
+                snapshot = sorted(tool.name for tool in tools_mod.get_registry().list())
+            except Exception:
+                snapshot = []
+            if snapshot:
+                parts += ["--tools", ",".join(snapshot)]
+    elif str(tool_spec).lower() in {"role", "preset", "", "default"}:
+        pass  # let /hire apply the profile whitelist, or snapshot a general agent
+    else:
+        return 400, {"error": "tools must be 'role', 'snapshot', 'inherit', or a list of tool names"}
+    model = str(body.get("model") or "").strip()
+    if model:
+        parts += ["--model", model]
+    requested = str(body.get("terminal") or "").strip()
+    if requested:
+        parts += ["--terminal", requested]
     try:
         hire_name, employee_profile, hire_options = cli._parse_hire_profile(parts)
     except Exception as exc:
         return 400, {"error": str(exc)}
+    if prompt:
+        employee_profile.prompt = prompt
     owner = runtime.get_current_agent() or runtime.get_agent("primary")
     home_terminal = runtime.agent_scope_terminal(owner) if owner else "term0"
     home_terminal = home_terminal or "term0"
-    requested = str(hire_options.get("terminal") or (body or {}).get("terminal") or "").strip()
+    requested = str(hire_options.get("terminal") or requested).strip()
     if requested.lower() in {"current", "here"}:
         requested = home_terminal
     if requested == home_terminal:
         return 400, {"error": "A newly hired agent cannot be deployed directly into the current terminal."}
+    base_model = str(hire_options.get("model") or model).strip()
+    base_provider = ""
+    if base_model:
+        try:
+            session = refresh_host_session()
+            models, _endpoint = cli.fetch_available_models(session or {})
+            matching = [item for item in models if item.get("id") == base_model]
+        except Exception as exc:
+            return 400, {"error": f"Failed to fetch models: {exc}"}
+        if not matching:
+            return 400, {"error": f"Model '{base_model}' is not in the backend's current available model list."}
+        base_provider = str(matching[0].get("provider") or "")
     try:
         agent_info = runtime.register_agent(
             name=hire_name, depth=1, role="pool",
@@ -279,6 +418,8 @@ def hire_host_agent(body: dict) -> tuple[int, dict]:
     agent_info.state["_persisted_employee"] = True
     agent_info.home_terminal = home_terminal
     agent_info.parent_terminal = home_terminal
+    agent_info.base_model = base_model
+    agent_info.base_provider = base_provider
     if (not agent_info.profile.prompt.strip()
             and not agent_info.profile.specialist_role):
         agent_info.profile.prompt = (
@@ -291,6 +432,7 @@ def hire_host_agent(body: dict) -> tuple[int, dict]:
         runtime.unregister_agent(agent_info.id, delete_persisted=True)
         return 409, {"error": f"Could not deploy agent '{agent_info.id}' to terminal '{requested}'."}
     agent_persistence.save_agent_state(agent_info)
+    allowed = agent_info.profile.tool_policy.allowed_tools
     return 200, {
         "ok": True,
         "agent": {
@@ -298,8 +440,11 @@ def hire_host_agent(body: dict) -> tuple[int, dict]:
             "name": agent_info.name,
             "role": agent_info.role,
             "title": getattr(agent_info.profile, "title", "") or "",
+            "profile": getattr(agent_info.profile, "specialist_role", None),
             "home_terminal": agent_info.home_terminal,
             "stationed_terminal": agent_info.stationed_terminal,
+            "base_model": agent_info.base_model or "",
+            "tools": "inherit" if allowed is None else list(allowed),
         },
     }
 
@@ -495,6 +640,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, _roster_payload())
         if path == "/api/local-roles":
             return self._json(200, {"roles": list_hire_roles()})
+        if path == "/api/local-hire-options":
+            return self._json(200, list_hire_options())
         if path == "/api/local-transcript":
             agent_id = (qs.get("agent_id") or ["primary"])[0]
             return self._json(200, _transcript_payload(agent_id))

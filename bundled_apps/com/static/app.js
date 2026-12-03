@@ -13,6 +13,7 @@
     availableAgents: [],
     chatAgentId: "primary",
     roles: [],
+    hireOptions: { roles: [], tools: [], models: [], terminals: [], home_terminal: "term0" },
     memberIds: ["primary"],
     seq: 0,
     streaming: null,
@@ -42,6 +43,13 @@
     hireForm: document.getElementById("hire-form"),
     hireName: document.getElementById("hire-name"),
     hireProfile: document.getElementById("hire-profile"),
+    hireProfileDesc: document.getElementById("hire-profile-desc"),
+    hireToolsPresetLabel: document.getElementById("hire-tools-preset-label"),
+    hireToolPicker: document.getElementById("hire-tool-picker"),
+    hirePrompt: document.getElementById("hire-prompt"),
+    hireModel: document.getElementById("hire-model"),
+    hireModelHint: document.getElementById("hire-model-hint"),
+    hireTerminal: document.getElementById("hire-terminal"),
     hireCancel: document.getElementById("hire-cancel"),
     termOpen: document.getElementById("term-open"),
     termForm: document.getElementById("term-form"),
@@ -155,6 +163,10 @@
     Object.entries(triggers).forEach(([key, node]) => {
       node.setAttribute("aria-expanded", String(state.open === key));
     });
+    if (state.open !== "team" && els.teamPanel) {
+      els.teamPanel.classList.remove("is-hiring");
+      if (els.hireForm) els.hireForm.hidden = true;
+    }
     if (state.open === "workspace") refreshSnapshot();
     if (state.open === "session") loadSessions().then(renderSessions).catch(() => renderSessions());
     if (state.open) requestAnimationFrame(() => positionPanel(state.open));
@@ -853,27 +865,185 @@
     });
   }
 
-  async function loadRoles() {
-    try {
-      const data = await json("/api/roles");
-      state.roles = data.roles || [];
-    } catch (_) {
-      state.roles = [];
+  function selectedHireRole() {
+    const id = els.hireProfile ? els.hireProfile.value : "";
+    return (state.hireOptions.roles || []).find((role) => (role.id || "") === id)
+      || { id: "", title: "General Agent", description: "General-purpose autonomous employee", allowed_tools: [], tool_mode_default: "snapshot" };
+  }
+
+  function hireToolMode() {
+    const selected = document.querySelector('input[name="hire-tools"]:checked');
+    return (selected && selected.value) || "preset";
+  }
+
+  function updateHireProfileSummary() {
+    const role = selectedHireRole();
+    const allTools = state.hireOptions.tools || [];
+    if (els.hireProfileDesc) {
+      els.hireProfileDesc.textContent = role.description
+        || (role.id ? "" : "General-purpose autonomous employee.");
     }
-    if (!els.hireProfile) return;
-    const current = els.hireProfile.value;
-    els.hireProfile.innerHTML = "";
-    const general = document.createElement("option");
-    general.value = "";
-    general.textContent = "General";
-    els.hireProfile.appendChild(general);
-    state.roles.forEach((role) => {
-      const option = document.createElement("option");
-      option.value = role.id || role.name;
-      option.textContent = role.title || role.name;
-      els.hireProfile.appendChild(option);
+    if (els.hireToolsPresetLabel) {
+      if (role.id && (role.allowed_tools || []).length) {
+        const n = role.allowed_tools.length;
+        els.hireToolsPresetLabel.textContent = `Use this profile’s ${n} tool${n === 1 ? "" : "s"} (${role.allowed_tools.slice(0, 4).join(", ")}${n > 4 ? "…" : ""})`;
+      } else {
+        const n = allTools.length;
+        els.hireToolsPresetLabel.textContent = n
+          ? `Snapshot current tools at hire (${n} tools, frozen)`
+          : "Snapshot current tools at hire";
+      }
+    }
+  }
+
+  function renderHireToolPicker() {
+    if (!els.hireToolPicker) return;
+    const role = selectedHireRole();
+    const selected = new Set(role.allowed_tools && role.allowed_tools.length
+      ? role.allowed_tools
+      : (state.hireOptions.tools || []).map((tool) => tool.name));
+    const groups = new Map();
+    (state.hireOptions.tools || []).forEach((tool) => {
+      const group = tool.group || "core";
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(tool);
     });
-    if (current) els.hireProfile.value = current;
+    els.hireToolPicker.innerHTML = "";
+    groups.forEach((items, group) => {
+      const wrap = document.createElement("div");
+      wrap.className = "tool-group";
+      const head = document.createElement("div");
+      head.className = "tool-group-head";
+      const title = document.createElement("strong");
+      title.textContent = group;
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.textContent = "All";
+      toggle.addEventListener("click", () => {
+        const boxes = wrap.querySelectorAll('input[type="checkbox"]');
+        const allOn = Array.from(boxes).every((box) => box.checked);
+        boxes.forEach((box) => { box.checked = !allOn; });
+      });
+      head.append(title, toggle);
+      wrap.appendChild(head);
+      items.forEach((tool) => {
+        const label = document.createElement("label");
+        label.className = "tool-item";
+        label.title = tool.description || tool.name;
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = tool.name;
+        box.checked = selected.has(tool.name);
+        const span = document.createElement("span");
+        span.textContent = tool.name;
+        label.append(box, span);
+        wrap.appendChild(label);
+      });
+      els.hireToolPicker.appendChild(wrap);
+    });
+  }
+
+  function syncHireToolPicker() {
+    const choose = hireToolMode() === "choose";
+    if (els.hireToolPicker) {
+      els.hireToolPicker.hidden = !choose;
+      if (choose && !els.hireToolPicker.childElementCount) renderHireToolPicker();
+    }
+    if (els.teamPanel) positionPanel("team");
+  }
+
+  function syncHireTerminal() {
+    const deploy = document.querySelector('input[name="hire-deploy"]:checked');
+    const useTerminal = deploy && deploy.value === "terminal";
+    if (els.hireTerminal) els.hireTerminal.disabled = !useTerminal;
+  }
+
+  function resetHireForm() {
+    if (els.hireName) els.hireName.value = "";
+    if (els.hireProfile) els.hireProfile.value = "";
+    if (els.hirePrompt) els.hirePrompt.value = "";
+    if (els.hireModel) els.hireModel.value = "";
+    const preset = document.querySelector('input[name="hire-tools"][value="preset"]');
+    if (preset) preset.checked = true;
+    const undeployed = document.querySelector('input[name="hire-deploy"][value="none"]');
+    if (undeployed) undeployed.checked = true;
+    if (els.hireTerminal) els.hireTerminal.value = "";
+    updateHireProfileSummary();
+    renderHireToolPicker();
+    syncHireToolPicker();
+    syncHireTerminal();
+  }
+
+  async function loadHireOptions() {
+    try {
+      const data = await json("/api/hire-options");
+      state.hireOptions = data || state.hireOptions;
+      state.roles = (data.roles || []).filter((role) => role.id);
+    } catch (_) {
+      state.roles = state.roles || [];
+    }
+    if (els.hireProfile) {
+      const current = els.hireProfile.value;
+      els.hireProfile.innerHTML = "";
+      (state.hireOptions.roles || []).forEach((role) => {
+        const option = document.createElement("option");
+        option.value = role.id || "";
+        option.textContent = role.title || role.name || "General Agent";
+        els.hireProfile.appendChild(option);
+      });
+      if ([...els.hireProfile.options].some((option) => option.value === current)) {
+        els.hireProfile.value = current;
+      }
+    }
+    if (els.hireModel) {
+      const current = els.hireModel.value;
+      els.hireModel.innerHTML = "";
+      const def = document.createElement("option");
+      def.value = "";
+      def.textContent = "Backend default";
+      els.hireModel.appendChild(def);
+      (state.hireOptions.models || []).forEach((model) => {
+        const option = document.createElement("option");
+        option.value = model.id;
+        option.textContent = model.provider ? `${model.id} (${model.provider})` : model.id;
+        els.hireModel.appendChild(option);
+      });
+      if ([...els.hireModel.options].some((option) => option.value === current)) {
+        els.hireModel.value = current;
+      }
+      if (els.hireModelHint) {
+        els.hireModelHint.textContent = (state.hireOptions.models || []).length
+          ? "Uses the parent CLI’s current backend default unless you pin a model."
+          : "Model catalog is unavailable; the hire will use the backend default.";
+      }
+    }
+    if (els.hireTerminal) {
+      const current = els.hireTerminal.value;
+      els.hireTerminal.innerHTML = "";
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "Select a terminal";
+      els.hireTerminal.appendChild(placeholder);
+      const home = state.hireOptions.home_terminal || "term0";
+      (state.hireOptions.terminals || []).forEach((term) => {
+        const option = document.createElement("option");
+        option.value = term.name;
+        const bits = [term.name];
+        if (term.name === home) bits.push("home");
+        if (!term.alive) bits.push("not live");
+        if (term.stationed_agent_id) bits.push(`occupied by ${term.stationed_agent_id}`);
+        option.textContent = bits.join(" · ");
+        option.disabled = !term.available;
+        els.hireTerminal.appendChild(option);
+      });
+      if ([...els.hireTerminal.options].some((option) => option.value === current && !option.disabled)) {
+        els.hireTerminal.value = current;
+      }
+    }
+    updateHireProfileSummary();
+    renderHireToolPicker();
+    syncHireToolPicker();
+    syncHireTerminal();
   }
 
   function toggleForm(form, open) {
@@ -886,8 +1056,32 @@
     if (state.open) positionPanel(state.open);
   }
 
-  if (els.hireOpen) els.hireOpen.addEventListener("click", () => toggleForm(els.hireForm, true));
-  if (els.hireCancel) els.hireCancel.addEventListener("click", () => toggleForm(els.hireForm, false));
+  if (els.hireOpen) els.hireOpen.addEventListener("click", () => {
+    resetHireForm();
+    if (els.teamPanel) els.teamPanel.classList.add("is-hiring");
+    toggleForm(els.hireForm, true);
+  });
+  if (els.hireCancel) els.hireCancel.addEventListener("click", () => {
+    if (els.teamPanel) els.teamPanel.classList.remove("is-hiring");
+    toggleForm(els.hireForm, false);
+  });
+  if (els.hireProfile) {
+    els.hireProfile.addEventListener("change", () => {
+      updateHireProfileSummary();
+      renderHireToolPicker();
+      if (hireToolMode() === "choose") syncHireToolPicker();
+      if (state.open === "team") positionPanel("team");
+    });
+  }
+  document.querySelectorAll('input[name="hire-tools"]').forEach((input) => {
+    input.addEventListener("change", () => {
+      if (hireToolMode() === "choose") renderHireToolPicker();
+      syncHireToolPicker();
+    });
+  });
+  document.querySelectorAll('input[name="hire-deploy"]').forEach((input) => {
+    input.addEventListener("change", syncHireTerminal);
+  });
   if (els.termOpen) els.termOpen.addEventListener("click", () => toggleForm(els.termForm, true));
   if (els.termCancel) els.termCancel.addEventListener("click", () => toggleForm(els.termForm, false));
 
@@ -896,16 +1090,43 @@
       event.preventDefault();
       const name = els.hireName.value.trim();
       if (!name) return;
+      const mode = hireToolMode();
+      let tools = "role";
+      if (mode === "inherit") tools = "inherit";
+      else if (mode === "choose") {
+        tools = Array.from(els.hireToolPicker.querySelectorAll('input[type="checkbox"]:checked')).map((box) => box.value);
+        if (!tools.length) {
+          appendSystem("Choose at least one tool, or use a preset / inherit policy.");
+          return;
+        }
+      } else {
+        tools = selectedHireRole().id ? "role" : "snapshot";
+      }
+      const deploy = document.querySelector('input[name="hire-deploy"]:checked');
+      const terminal = (deploy && deploy.value === "terminal") ? (els.hireTerminal.value || "") : "";
+      if (deploy && deploy.value === "terminal" && !terminal) {
+        appendSystem("Select a live, unoccupied terminal, or leave the teammate undeployed.");
+        return;
+      }
       try {
         await json("/api/agents", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ name, profile: els.hireProfile.value || "" }),
+          body: JSON.stringify({
+            name,
+            profile: els.hireProfile.value || "",
+            prompt: (els.hirePrompt && els.hirePrompt.value) || "",
+            tools,
+            model: (els.hireModel && els.hireModel.value) || "",
+            terminal,
+          }),
         });
-        els.hireName.value = "";
+        resetHireForm();
+        if (els.teamPanel) els.teamPanel.classList.remove("is-hiring");
         toggleForm(els.hireForm, false);
         await loadRoster();
         await loadSessions();
+        await loadHireOptions();
         renderAll();
       } catch (error) {
         appendSystem(error.message || "Could not hire that teammate.");
@@ -1007,7 +1228,7 @@
       }
     } catch (_) {}
     try {
-      await loadRoles();
+      await loadHireOptions();
     } catch (_) {}
     try {
       await loadSessions();

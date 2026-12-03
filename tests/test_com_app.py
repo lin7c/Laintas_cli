@@ -425,3 +425,24 @@ class HostBridgeHireTests(unittest.TestCase):
             loaded = app_host_bridge.refresh_host_session(registry)
         self.assertEqual(loaded["userId"], "abc")
         self.assertEqual(registry._session["userId"], "abc")
+
+
+    def test_hire_options_include_general_defaults(self):
+        import app_host_bridge
+        options = app_host_bridge.list_hire_options()
+        self.assertIn("roles", options)
+        self.assertIn("tools", options)
+        self.assertIn("models", options)
+        self.assertIn("terminals", options)
+        self.assertEqual(options["defaults"]["tools"], "snapshot")
+        self.assertEqual(options["defaults"]["model"], "")
+        self.assertEqual(options["defaults"]["terminal"], "")
+        general = next(role for role in options["roles"] if not role["id"])
+        self.assertEqual(general["title"], "General Agent")
+        self.assertEqual(general["tool_mode_default"], "snapshot")
+
+    def test_hire_rejects_unknown_tool_policy(self):
+        import app_host_bridge
+        status, body = app_host_bridge.hire_host_agent({"name": "ok-name", "tools": "mystery"})
+        self.assertEqual(status, 400)
+        self.assertIn("tools", body["error"].lower())
