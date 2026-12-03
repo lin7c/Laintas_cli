@@ -514,3 +514,27 @@ button:focus-visible, input:focus-visible {
   .topbar, .canvas, .composer { padding-left: 14px; padding-right: 14px; }
   .panel, .workspace-panel { width: calc(100% - 24px); }
 }
+
+.hint.compact { margin: 0 0 8px; padding: 0; }
+.member-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 10px;
+}
+.member-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  background: #fff;
+  border-radius: 999px;
+  padding: 4px 10px 4px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.member-pick input { margin: 0; accent-color: var(--ink); }
+.member-pick:has(input:checked) {
+  background: var(--soft);
+  border-color: #d6d3d1;
+}

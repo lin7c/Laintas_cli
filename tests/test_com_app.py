@@ -180,6 +180,17 @@ class ComAvatarStateTests(unittest.TestCase):
         self.assertEqual(self.com.present_status("scout", "idle", False), "success")
         self.com._complete_until["scout"] = 0
         self.assertEqual(self.com.present_status("scout", "idle", False), "idle")
+        # Existing AgentInfo statuses: thinking/running/queued/waiting are Working;
+        # done latches Complete; error/aborted return to Idle without Complete.
+        self.assertEqual(self.com.present_status("primary", "thinking", False), "working")
+        self.assertEqual(self.com.present_status("primary", "waiting", False), "working")
+        self.assertEqual(self.com.present_status("primary", "done", False), "success")
+        self.com._complete_until.pop("primary", None)
+        self.com._working_since.pop("primary", None)
+        self.assertEqual(self.com.present_status("primary", "thinking", False), "working")
+        self.assertEqual(self.com.present_status("primary", "error", False), "working")
+        self.com._working_since["primary"] = 0
+        self.assertEqual(self.com.present_status("primary", "error", False), "idle")
 
 
 class HostBridgeTests(unittest.TestCase):
@@ -304,6 +315,28 @@ class ComServerSessionTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(opened["current"], "bob")
         self.assertEqual(self.com.current_session_id(), "bob")
+
+    def test_member_session_is_a_subset_of_host_agents(self):
+        status, opened = self.com.open_member_session("primary-only", ["primary"])
+        self.assertEqual(status, 200)
+        self.assertEqual(opened["agent_ids"], ["primary"])
+        self.assertEqual(self.com.current_session_id(), "primary-only")
+        handler = self.com.Handler.__new__(self.com.Handler)
+        roster = handler._decorate_roster({
+            "app": "host",
+            "agents": [
+                {"id": "primary", "status": "idle", "busy": False},
+                {"id": "scout", "status": "idle", "busy": False},
+                {"id": "foreman", "status": "idle", "busy": False},
+            ],
+            "terminals": [
+                {"name": "term0", "stationed_agent_id": "primary"},
+                {"name": "com", "stationed_agent_id": None},
+            ],
+        })
+        self.assertEqual([item["id"] for item in roster["agents"]], ["primary"])
+        self.assertEqual({item["name"] for item in roster["terminals"]}, {"term0"})
+        self.assertEqual(roster["chat_agent_id"], "primary")
 
 
 class ComHttpTests(unittest.TestCase):

@@ -41,7 +41,13 @@ _STYLE_DEFAULTS = {
     "foreman": "char-3",
 }
 _FALLBACK_STYLES = tuple(f"char-{i}" for i in range(1, 9))
-_BUSY = frozenset({"queued", "running", "thinking", "waiting"})
+# AgentInfo.status is the coarse runtime view:
+# idle, queued, running, thinking, waiting, done, aborted, error.
+# "waiting" means the parent yielded its slot so children can run; the
+# assignment is still in flight, so the portrait stays Working.
+_WORKING_RAW = frozenset({"queued", "running", "thinking", "waiting"})
+_BUSY = _WORKING_RAW
+WORKING_MIN_SECONDS = 0.6
 _HOST_SESSION = "host"
 
 
@@ -167,23 +173,53 @@ def assign_style(agent_id: str, style: str) -> dict:
 _status_lock = threading.Lock()
 _last_raw: dict[str, str] = {}
 _complete_until: dict[str, float] = {}
+_working_since: dict[str, float] = {}
+
+
+def _is_working(raw: str, busy: bool) -> bool:
+    return bool(busy or raw in _WORKING_RAW)
+
+
+def mark_working(agent_id: str) -> None:
+    """Optimistic Working as soon as a chat is accepted by the host."""
+    if not agent_id:
+        return
+    now = time.time()
+    with _status_lock:
+        _last_raw[agent_id] = "thinking"
+        _working_since[agent_id] = now
+        _complete_until.pop(agent_id, None)
 
 
 def present_status(agent_id: str, raw: str, busy: bool) -> str:
+    """Map AgentInfo.status onto the three portrait states.
+
+    Idle: idle, error, aborted (and waiting is not idle — see _WORKING_RAW).
+    Working: queued, running, thinking, waiting, or an active assignment.
+    Complete: a brief latch after a working agent reaches idle or done,
+    then back to Idle. Errors and aborts skip Complete.
+    """
     raw = (raw or "idle").lower()
+    now = time.time()
     with _status_lock:
         previous = _last_raw.get(agent_id)
         _last_raw[agent_id] = raw
-        if busy or raw in _BUSY:
+        if _is_working(raw, busy):
             _complete_until.pop(agent_id, None)
+            _working_since.setdefault(agent_id, now)
             return "working"
+        started = _working_since.pop(agent_id, None)
         if raw in {"error", "aborted"}:
             _complete_until.pop(agent_id, None)
+            if started and (now - started) < WORKING_MIN_SECONDS:
+                _working_since[agent_id] = started
+                _last_raw[agent_id] = previous or "thinking"
+                return "working"
             return "idle"
-        if previous in _BUSY and raw in {"idle", "done"}:
-            _complete_until[agent_id] = time.time() + COMPLETE_HOLD_SECONDS
+        if raw == "done" or ((previous in _WORKING_RAW or started) and raw == "idle"):
+            _complete_until[agent_id] = now + COMPLETE_HOLD_SECONDS
         until = _complete_until.get(agent_id, 0)
-        if until > time.time():
+        if until > now:
             return "success"
         _complete_until.pop(agent_id, None)
         return "idle"
@@ -212,6 +248,7 @@ _session_lock = threading.Lock()
 _current_session = _HOST_SESSION
 _user_sessions: dict[str, dict] = {}
 _app_event_since = 0
+_RESERVED_SESSION_IDS = frozenset({"host", "primary", "term0", "current", "here"})
 
 
 def current_session_id() -> str:
@@ -219,12 +256,53 @@ def current_session_id() -> str:
         return _current_session
 
 
+def membership_file() -> Path:
+    return state_dir() / "sessions.json"
+
+
+def load_memberships() -> dict:
+    path = membership_file()
+    if not path.is_file():
+        return {"schema": 1, "sessions": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"schema": 1, "sessions": {}}
+    sessions = data.get("sessions") if isinstance(data, dict) else None
+    if not isinstance(sessions, dict):
+        sessions = {}
+    return {"schema": 1, "sessions": sessions}
+
+
+def save_memberships(data: dict) -> None:
+    path = membership_file()
+    tmp = path.with_suffix(".json.tmp")
+    payload = json.dumps({"schema": 1, "sessions": data.get("sessions") or {}},
+                         indent=2, ensure_ascii=False) + "\n"
+    tmp.write_text(payload, encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def get_membership(session_id: str) -> dict | None:
+    record = (load_memberships().get("sessions") or {}).get(session_id)
+    return dict(record) if isinstance(record, dict) else None
+
+
 def _target_config(session_id: str | None = None) -> dict:
     sid = session_id or current_session_id()
-    if sid == _HOST_SESSION:
+    member = get_membership(sid)
+    if sid == _HOST_SESSION or member is not None:
         cfg = host_bridge_config()
-        cfg["kind"] = "host"
-        cfg["session"] = _HOST_SESSION
+        cfg["kind"] = "members" if member is not None else "host"
+        cfg["session"] = sid
+        if member is not None:
+            ids = [str(item) for item in (member.get("agent_ids") or []) if str(item).strip()]
+            cfg["agent_ids"] = ids
+            cfg["agent_id"] = "primary" if (not ids or "primary" in ids) else ids[0]
         return cfg
     with _session_lock:
         record = dict(_user_sessions.get(sid) or {})
@@ -323,9 +401,19 @@ def call_session_kind(kind: str, payload: dict | None = None,
     return _wait_final(cfg["agent_id"], payload_ack.get("reqId") or req_id, timeout=timeout)
 
 
+def chat_agent_id(cfg: dict | None = None) -> str:
+    cfg = cfg or _target_config()
+    members = cfg.get("agent_ids")
+    if isinstance(members, list) and members:
+        if "primary" in members:
+            return "primary"
+        return str(members[0])
+    return str(cfg.get("agent_id") or "primary")
+
+
 def send_chat(message: str) -> tuple[int, object]:
     cfg = _target_config()
-    agent_id = cfg.get("agent_id") or ""
+    agent_id = chat_agent_id(cfg)
     if not agent_id:
         return 503, {"error": "bridge agent id is missing"}
     req_id = f"com-{secrets.token_hex(8)}"
@@ -335,6 +423,8 @@ def send_chat(message: str) -> tuple[int, object]:
     )
     if isinstance(payload, dict) and payload.get("ok"):
         payload["reqId"] = payload.get("reqId") or req_id
+        payload["agent_id"] = agent_id
+        mark_working(agent_id)
     return status, payload
 
 
@@ -366,10 +456,25 @@ def list_sessions_view() -> dict:
         "kind": "host",
         "title": "Host",
         "description": "The parent CLI team: primary, scout, foreman, and hired agents.",
+        "agent_ids": None,
         "alive": bool(host["url"] and host["token"]),
         "current": current == _HOST_SESSION,
         "closeable": False,
     }]
+    for record in (load_memberships().get("sessions") or {}).values():
+        if not isinstance(record, dict) or not record.get("id"):
+            continue
+        ids = [str(item) for item in (record.get("agent_ids") or []) if str(item).strip()]
+        sessions.append({
+            "id": record["id"],
+            "kind": "members",
+            "title": record.get("title") or record["id"],
+            "description": "Host teammates: " + (", ".join(ids) if ids else "none") + ".",
+            "agent_ids": ids,
+            "alive": True,
+            "current": current == record["id"],
+            "closeable": True,
+        })
     max_sessions = None
     status, body = call_session_kind("session-list", {}, timeout=20.0)
     if status == 200 and isinstance(body, dict):
@@ -392,10 +497,22 @@ def list_sessions_view() -> dict:
     elif status != 503:
         # Surface a failure only when the app bridge is present but unhappy.
         pass
+    available = []
+    status_roster, roster = _http_request(
+        host["url"], host["token"], "GET", "/api/local-roster", timeout=8.0) if host["url"] and host["token"] else (503, {})
+    if status_roster == 200 and isinstance(roster, dict):
+        for agent in roster.get("agents") or []:
+            if isinstance(agent, dict) and agent.get("id"):
+                available.append({
+                    "id": agent["id"],
+                    "name": agent.get("name") or agent["id"],
+                    "title": agent.get("title") or "",
+                })
     return {
         "current": current,
         "sessions": sessions,
         "max": max_sessions,
+        "available_agents": available,
         "host_configured": bool(host["url"] and host["token"]),
         "app_configured": bool(app["url"] and app["token"] and app["agent_id"]),
     }
@@ -440,12 +557,57 @@ def close_user_session(user: str) -> tuple[int, object]:
                  "current": current_session_id()}
 
 
+def open_member_session(session_id: str, agent_ids, title: str | None = None) -> tuple[int, object]:
+    session_id = str(session_id or "").strip()
+    if not USER_ID_RE.fullmatch(session_id) or session_id in _RESERVED_SESSION_IDS:
+        return 400, {"error": "session id must match [A-Za-z0-9._-]{1,64} and not be a reserved name"}
+    if not isinstance(agent_ids, list):
+        return 400, {"error": "agent_ids must be a list of existing host agent ids"}
+    ids = []
+    for item in agent_ids:
+        name = str(item or "").strip()
+        if not name or name in ids:
+            continue
+        ids.append(name)
+    if not ids:
+        return 400, {"error": "choose at least one existing host agent"}
+    data = load_memberships()
+    data["sessions"][session_id] = {
+        "id": session_id,
+        "title": (title or session_id).strip() or session_id,
+        "agent_ids": ids,
+        "updated_at": time.time(),
+    }
+    save_memberships(data)
+    with _session_lock:
+        global _current_session
+        _current_session = session_id
+    return 200, {"ok": True, "session": session_id, "current": session_id, "agent_ids": ids}
+
+
+def close_member_session(session_id: str) -> tuple[int, object]:
+    data = load_memberships()
+    if session_id not in (data.get("sessions") or {}):
+        return 404, {"error": "unknown session"}
+    data["sessions"].pop(session_id, None)
+    save_memberships(data)
+    with _session_lock:
+        global _current_session
+        if _current_session == session_id:
+            _current_session = _HOST_SESSION
+    return 200, {"ok": True, "session": session_id, "closed": True, "current": current_session_id()}
+
+
 def switch_session(session_id: str) -> tuple[int, object]:
     if session_id == _HOST_SESSION:
         with _session_lock:
             global _current_session
             _current_session = _HOST_SESSION
         return 200, {"ok": True, "current": _HOST_SESSION}
+    if get_membership(session_id) is not None:
+        with _session_lock:
+            _current_session = session_id
+        return 200, {"ok": True, "current": session_id}
     if session_id in _user_sessions:
         with _session_lock:
             _current_session = session_id
@@ -562,6 +724,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": str(exc)})
             return self._json(200, {"ok": True, "agent_id": agent_id, "binding": record})
         if path == "/api/sessions":
+            if "agent_ids" in body:
+                session_id = str(body.get("id") or body.get("title") or "").strip()
+                status, payload = open_member_session(
+                    session_id, body.get("agent_ids"), title=body.get("title"))
+                return self._json(status, payload)
             user = str(body.get("user") or body.get("id") or "").strip()
             status, payload = open_user_session(user, switch=True)
             return self._json(status, payload)
@@ -575,7 +742,10 @@ class Handler(BaseHTTPRequestHandler):
             user = str(body.get("user") or body.get("id") or "").strip()
             if not user or user == _HOST_SESSION:
                 return self._json(400, {"error": "a closeable session id is required"})
-            status, payload = close_user_session(user)
+            if get_membership(user) is not None:
+                status, payload = close_member_session(user)
+            else:
+                status, payload = close_user_session(user)
             return self._json(status, payload)
         self._json(404, {"error": "not found"})
 
@@ -593,21 +763,39 @@ class Handler(BaseHTTPRequestHandler):
 
     def _decorate_roster(self, roster: dict) -> dict:
         bindings = load_bindings()
+        cfg = _target_config()
+        allowed = cfg.get("agent_ids")
+        allowed_set = set(allowed) if isinstance(allowed, list) else None
         agents = []
         for agent in roster.get("agents") or []:
             if not isinstance(agent, dict):
                 continue
             item = dict(agent)
             agent_id = str(item.get("id") or "")
+            if allowed_set is not None and agent_id not in allowed_set:
+                continue
             raw = str(item.get("status") or "idle")
             busy = bool(item.get("busy"))
             item["presentation"] = present_status(agent_id, raw, busy)
             item["avatar"] = binding_for(agent_id, bindings)
             agents.append(item)
+        member_ids = {str(item.get("id") or "") for item in agents}
+        terminals = []
+        for term in roster.get("terminals") or []:
+            if not isinstance(term, dict):
+                continue
+            if allowed_set is None:
+                terminals.append(term)
+                continue
+            owner = str(term.get("stationed_agent_id") or "")
+            if owner in member_ids or (term.get("name") == "term0" and "primary" in allowed_set):
+                terminals.append(term)
         roster = dict(roster)
         roster["agents"] = agents
+        roster["terminals"] = terminals
         roster["presets"] = PRESETS
         roster["session"] = current_session_id()
+        roster["chat_agent_id"] = chat_agent_id(cfg)
         return roster
 
     def _roster(self) -> None:
@@ -625,7 +813,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json(status if status >= 400 else 503, self._decorate_roster(empty))
 
     def _transcript(self) -> None:
-        status, body = _bridge_request("GET", "/api/local-transcript")
+        agent_id = chat_agent_id()
+        quoted = urllib.parse.quote(agent_id, safe="")
+        status, body = _bridge_request("GET", f"/api/local-transcript?agent_id={quoted}")
         if status == 200 and isinstance(body, dict):
             return self._json(status, body)
         self._json(status, body if isinstance(body, dict) else {"messages": []})

@@ -10,6 +10,8 @@
     open: null,
     activeTerminal: null,
     editingAvatar: null,
+    availableAgents: [],
+    chatAgentId: "primary",
     seq: 0,
     streaming: null,
     presets: { styles: [], labels: LABELS, style_labels: {} },
@@ -31,6 +33,7 @@
     sessionList: document.getElementById("session-list"),
     sessionNew: document.getElementById("session-new"),
     sessionUser: document.getElementById("session-user"),
+    sessionMembers: document.getElementById("session-members"),
     termTabs: document.getElementById("term-tabs"),
     termOutput: document.getElementById("term-output"),
     termMeta: document.getElementById("term-meta"),
@@ -126,6 +129,13 @@
     if (state.open) {
       requestAnimationFrame(() => positionPanel(state.open));
     }
+  }
+
+  function refreshThreadAvatars() {
+    document.querySelectorAll(".msg-av img[data-agent-id]").forEach((img) => {
+      const agent = byId(img.getAttribute("data-agent-id"));
+      if (agent) img.src = avatarUrl(agent, presentationOf(agent));
+    });
   }
 
   function renderHeader() {
@@ -370,9 +380,13 @@
     const empty = document.createElement("div");
     empty.className = "empty";
     empty.id = "empty-state";
-    empty.textContent = state.currentSession === "host"
-      ? "This is the host team session. Message the parent CLI team to assign work."
-      : `This is an isolated session for ${state.currentSession}.`;
+    if (state.currentSession === "host") {
+      empty.textContent = "This is the host team session. Message the parent CLI team to assign work.";
+    } else if (state.agents.length === 1) {
+      empty.textContent = `This session includes only ${state.agents[0].name || state.agents[0].id}.`;
+    } else {
+      empty.textContent = `This is a team session for ${state.currentSession}.`;
+    }
     els.thread.appendChild(empty);
   }
 
@@ -400,7 +414,7 @@
     } else {
       const src = agent ? avatarUrl(agent, presentationOf(agent)) : "/avatars/preset/char-1/idle.png";
       row.innerHTML = `
-        <div class="msg-av"><img alt="" src="${src}"></div>
+        <div class="msg-av"><img alt="" src="${src}" data-agent-id="${escapeText((agent && (agent.id || agent.name)) || "")}"></div>
         <div>
           <div class="meta"><strong></strong><span></span></div>
           <div class="bubble"></div>
@@ -433,6 +447,7 @@
     state.terminals = roster.terminals || [];
     if (roster.presets) state.presets = roster.presets;
     if (roster.session) state.currentSession = roster.session;
+    if (roster.chat_agent_id) state.chatAgentId = roster.chat_agent_id;
   }
 
   async function loadSessions() {
@@ -441,7 +456,34 @@
     state.currentSession = data.current || state.currentSession;
     state.hostConfigured = Boolean(data.host_configured);
     state.appConfigured = Boolean(data.app_configured);
+    if (Array.isArray(data.available_agents)) state.availableAgents = data.available_agents;
+    renderMemberPicks();
     return data;
+  }
+
+  function renderMemberPicks() {
+    if (!els.sessionMembers) return;
+    const agents = state.availableAgents.length ? state.availableAgents : state.agents;
+    const previous = new Set(
+      Array.from(els.sessionMembers.querySelectorAll("input:checked")).map((node) => node.value)
+    );
+    els.sessionMembers.innerHTML = "";
+    agents.forEach((agent) => {
+      const id = agent.id || agent.name;
+      if (!id) return;
+      const label = document.createElement("label");
+      label.className = "member-pick";
+      const box = document.createElement("input");
+      box.type = "checkbox";
+      box.name = "member";
+      box.value = id;
+      if (previous.has(id) || (!previous.size && id === "primary")) box.checked = true;
+      label.appendChild(box);
+      const text = document.createElement("span");
+      text.textContent = id;
+      label.appendChild(text);
+      els.sessionMembers.appendChild(label);
+    });
   }
 
   async function loadTranscript() {
@@ -565,7 +607,20 @@
       if (state.open === "team") renderTeam();
       if (state.open === "workspace") renderWorkspace();
       if (state.open) positionPanel(state.open);
+      refreshThreadAvatars();
     } catch (_) {}
+  }
+
+  function pollDelay() {
+    const busy = state.agents.some((agent) => presentationOf(agent) === "working");
+    return busy ? 250 : 1200;
+  }
+
+  function schedulePoll() {
+    window.setTimeout(async () => {
+      await poll();
+      schedulePoll();
+    }, pollDelay());
   }
 
   function renderAll() {
@@ -605,11 +660,16 @@
     event.preventDefault();
     const user = els.sessionUser.value.trim();
     if (!user) return;
+    const agentIds = Array.from(els.sessionMembers.querySelectorAll("input:checked")).map((node) => node.value);
+    if (!agentIds.length) {
+      appendSystem("Choose at least one teammate for the new session.");
+      return;
+    }
     try {
       await json("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user }),
+        body: JSON.stringify({ id: user, title: user, agent_ids: agentIds }),
       });
       els.sessionUser.value = "";
       clearThread();
@@ -630,11 +690,22 @@
     els.input.value = "";
     appendMessage({ role: "user", text });
     try {
-      await json("/api/chat", {
+      const result = await json("/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ message: text }),
       });
+      const agentId = (result && result.agent_id) || state.chatAgentId;
+      const agent = byId(agentId);
+      if (agent) {
+        agent.status = "thinking";
+        agent.busy = true;
+        agent.presentation = "working";
+        renderHeader();
+        if (state.open === "team") renderTeam();
+        refreshThreadAvatars();
+      }
+      await poll();
     } catch (error) {
       appendSystem(error.message || "Could not send that message.");
     }
@@ -661,7 +732,7 @@
     }
     renderAll();
     await loadTranscript();
-    setInterval(poll, 1200);
+    schedulePoll();
   }
 
   start();

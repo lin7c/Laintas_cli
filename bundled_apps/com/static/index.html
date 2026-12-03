@@ -50,10 +50,12 @@
         <ul class="session-list" id="session-list"></ul>
         <form class="session-new" id="session-new">
           <label for="session-user">New session</label>
+          <p class="hint compact">Choose at least one teammate from the parent CLI team. A one-agent session shows only that teammate.</p>
           <div class="session-new-row">
-            <input id="session-user" type="text" maxlength="64" placeholder="user-id" autocomplete="off" pattern="[A-Za-z0-9._-]{1,64}">
-            <button type="submit">Open</button>
+            <input id="session-user" type="text" maxlength="64" placeholder="session-name" autocomplete="off" pattern="[A-Za-z0-9._-]{1,64}">
+            <button type="submit">Create</button>
           </div>
+          <div class="member-picks" id="session-members"></div>
         </form>
       </div>
 
