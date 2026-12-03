@@ -131,6 +131,14 @@ def _accepted_agent_ids(registry) -> set[str]:
         value = getattr(registry, attr, None) if registry is not None else None
         if isinstance(value, str) and value:
             ids.add(value)
+    try:
+        import agent_loop as runtime
+        for agent in runtime.get_all_agents():
+            aid = getattr(agent, "id", None)
+            if aid:
+                ids.add(str(aid))
+    except Exception:
+        pass
     return ids
 
 
@@ -533,6 +541,457 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
     return 200, {"ok": True, "terminal": {"name": name, "kind": kind, "parent_terminal": "term0"}}
 
 
+def _manager_agent(runtime):
+    return runtime.get_current_agent() or runtime.get_agent("primary")
+
+
+def _tool_names():
+    try:
+        import tools as tools_mod
+        return sorted(tool.name for tool in tools_mod.get_registry().list())
+    except Exception:
+        return []
+
+
+def _agent_tool_mode(agent, snapshot=None):
+    profile = getattr(agent, "profile", None)
+    policy = getattr(profile, "tool_policy", None)
+    allowed = getattr(policy, "allowed_tools", None) if policy is not None else None
+    if allowed is None:
+        return "inherit", None
+    names = list(allowed)
+    role_name = getattr(profile, "specialist_role", None)
+    if role_name:
+        try:
+            import agent_roles
+            role = agent_roles.get_role(role_name)
+            role_tools = list(getattr(role, "allowed_tools", None) or [])
+            if role_tools and sorted(role_tools) == sorted(names):
+                return "role", names
+        except Exception:
+            pass
+    snap = snapshot if snapshot is not None else _tool_names()
+    if snap and sorted(names) == sorted(snap):
+        return "snapshot", names
+    return "choose", names
+
+
+def get_host_agent(agent_id: str) -> tuple[int, dict]:
+    """Return the live /hire identity and station state for one host agent."""
+    agent_id = str(agent_id or "").strip()
+    try:
+        import agent_loop as runtime
+    except Exception as exc:
+        return 503, {"error": f"host roster is unavailable: {exc}"}
+    agent = runtime.get_agent(agent_id)
+    if agent is None:
+        return 404, {"error": f"Agent '{agent_id}' was not found."}
+    profile = getattr(agent, "profile", None)
+    snapshot = _tool_names()
+    tool_mode, tools = _agent_tool_mode(agent, snapshot)
+    try:
+        deployment = runtime.agent_deployment_terminal(agent)
+    except Exception:
+        deployment = getattr(agent, "deployment_terminal", None) or getattr(agent, "stationed_terminal", None)
+    status = str(getattr(agent, "status", "idle") or "idle")
+    working = status in {"queued", "running", "thinking", "waiting"} or (
+        getattr(agent, "active_assignment", None) is not None)
+    role = str(getattr(agent, "role", "") or "")
+    parent_id = getattr(agent, "parent_id", None)
+    manager = _manager_agent(runtime)
+    manager_id = manager.id if manager is not None else "primary"
+    persisted = bool((getattr(agent, "state", None) or {}).get("_persisted_employee"))
+    can_edit = role != "subagent"
+    can_rename = can_edit
+    can_station = can_edit and not working and (
+        role != "primary" or True)
+    # Primary may only be stationed in term0; other employees may be deployed
+    # if they are the manager or a direct child.
+    child_ok = (agent.id == manager_id or parent_id == manager_id)
+    can_deploy = can_edit and not working and child_ok and role != "primary"
+    can_undeploy = (
+        can_deploy and bool(deployment) and parent_id == manager_id and role != "primary")
+    return 200, {
+        "ok": True,
+        "agent": {
+            "id": agent.id,
+            "name": getattr(agent, "name", agent.id),
+            "role": role,
+            "parent_id": parent_id,
+            "status": status,
+            "title": getattr(profile, "title", "") or "",
+            "description": getattr(profile, "description", "") or "",
+            "profile": getattr(profile, "specialist_role", None) or "",
+            "prompt": getattr(profile, "prompt", "") or "",
+            "tool_mode": tool_mode,
+            "tools": tools,
+            "base_model": getattr(agent, "base_model", "") or "",
+            "base_provider": getattr(agent, "base_provider", "") or "",
+            "home_terminal": getattr(agent, "home_terminal", None),
+            "deployment_terminal": deployment,
+            "persisted": persisted,
+            "working": working,
+            "can_edit": can_edit,
+            "can_rename": can_rename,
+            "can_deploy": can_deploy,
+            "can_undeploy": can_undeploy,
+        },
+    }
+
+
+def _apply_tool_spec(profile, tool_spec, role_name: str):
+    import laintas_cli as cli
+    from agent_loop import AgentToolPolicy
+    if isinstance(tool_spec, list):
+        names = [str(item).strip() for item in tool_spec if str(item).strip()]
+        if not names:
+            raise ValueError("Choose at least one tool, or use inherit / snapshot.")
+        profile.tool_policy = AgentToolPolicy(allowed_tools=names)
+        return
+    mode = str(tool_spec or "preset").lower()
+    if mode in {"inherit"}:
+        profile.tool_policy = AgentToolPolicy(allowed_tools=None)
+        return
+    if mode in {"snapshot"}:
+        profile.tool_policy = AgentToolPolicy(allowed_tools=_tool_names() or [])
+        return
+    if mode in {"role", "preset", "", "default"}:
+        if role_name:
+            parts = ["tmp", "--profile", role_name]
+            _name, parsed, _opts = cli._parse_hire_profile(parts)
+            profile.tool_policy = parsed.tool_policy
+        else:
+            profile.tool_policy = AgentToolPolicy(allowed_tools=_tool_names() or [])
+        return
+    raise ValueError("tools must be 'role', 'snapshot', 'inherit', or a list of tool names")
+
+
+def update_host_agent(body: dict) -> tuple[int, dict]:
+    """Update a hired (or persistent) employee's /hire settings in place."""
+    body = body or {}
+    agent_id = str(body.get("id") or body.get("agent_id") or "").strip()
+    if not agent_id:
+        return 400, {"error": "id is required"}
+    display_name = body.get("name")
+    if display_name is not None:
+        display_name = str(display_name).strip()
+        if display_name and not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", display_name):
+            return 400, {"error": "name may contain letters, numbers, dot, underscore, and hyphen (max 64)"}
+    prompt = body.get("prompt")
+    if prompt is not None and not isinstance(prompt, str):
+        return 400, {"error": "prompt must be a string"}
+    if prompt is not None and len(prompt) > 100_000:
+        return 400, {"error": "Employee prompt exceeds the 100,000 character limit."}
+    try:
+        import agent_loop as runtime
+        import agent_persistence
+        import laintas_cli as cli
+    except Exception as exc:
+        return 503, {"error": f"host update path is unavailable: {exc}"}
+    agent = runtime.get_agent(agent_id)
+    if agent is None:
+        return 404, {"error": f"Agent '{agent_id}' was not found."}
+    if getattr(agent, "role", "") == "subagent":
+        return 400, {"error": "Temporary sub-agents cannot be edited; they end with their parent."}
+    if display_name:
+        runtime.rename_agent(agent.id, display_name)
+    role_name = body.get("profile")
+    if role_name is not None:
+        role_name = str(role_name or "").strip()
+        if role_name:
+            try:
+                _n, parsed, _o = cli._parse_hire_profile(["tmp", "--profile", role_name])
+            except Exception as exc:
+                return 400, {"error": str(exc)}
+            agent.profile.title = parsed.title
+            agent.profile.description = parsed.description
+            agent.profile.specialist_role = parsed.specialist_role
+            agent.profile.capability_tags = list(parsed.capability_tags or [])
+            if body.get("tools") is None and prompt is None:
+                agent.profile.tool_policy = parsed.tool_policy
+                if not (agent.profile.prompt or "").strip():
+                    agent.profile.prompt = parsed.prompt
+        else:
+            agent.profile.specialist_role = None
+            agent.profile.title = "General Agent"
+            agent.profile.description = "General-purpose autonomous employee"
+            agent.profile.capability_tags = ["general"]
+    if "tools" in body:
+        try:
+            _apply_tool_spec(agent.profile, body.get("tools"), str(getattr(agent.profile, "specialist_role", "") or ""))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
+    if prompt is not None:
+        agent.profile.prompt = prompt.strip()
+    if "model" in body:
+        model = str(body.get("model") or "").strip()
+        provider = ""
+        if model:
+            try:
+                session = refresh_host_session()
+                models, _endpoint = cli.fetch_available_models(session or {})
+                matching = [item for item in (models or []) if item.get("id") == model]
+            except Exception as exc:
+                return 400, {"error": f"Failed to fetch models: {exc}"}
+            if not matching:
+                return 400, {"error": f"Model '{model}' is not in the backend's current available model list."}
+            provider = str(matching[0].get("provider") or "")
+        agent.base_model = model
+        agent.base_provider = provider
+    try:
+        agent_persistence.save_agent_state(agent)
+    except Exception as exc:
+        return 502, {"error": f"Could not persist the agent: {exc}"}
+    status, payload = get_host_agent(agent.id)
+    if status == 200:
+        payload["ok"] = True
+    return status, payload
+
+
+def station_host_agent(body: dict) -> tuple[int, dict]:
+    """Deploy or unstation through the original station_service path."""
+    body = body or {}
+    agent_id = str(body.get("id") or body.get("agent_id") or "").strip()
+    if not agent_id:
+        return 400, {"error": "id is required"}
+    undeploy = bool(body.get("undeploy") or body.get("unstation"))
+    terminal = str(body.get("terminal") or "").strip()
+    if not undeploy and not terminal:
+        return 400, {"error": "Specify a terminal, or set undeploy to release the current station."}
+    try:
+        import agent_loop as runtime
+        from station_service import service_for
+        import laintas_cli as cli
+    except Exception as exc:
+        return 503, {"error": f"host station path is unavailable: {exc}"}
+    agent = runtime.get_agent(agent_id)
+    if agent is None:
+        return 404, {"error": f"Agent '{agent_id}' was not found."}
+    manager = _manager_agent(runtime)
+    if manager is None:
+        return 503, {"error": "No manager is available to station this agent."}
+    service = service_for(runtime)
+    if undeploy:
+        result = service.undeploy(agent_id, manager.id)
+    else:
+        factory = getattr(cli, "_station_terminal_factory", None)
+        if factory is None:
+            return 503, {"error": "The parent CLI station factory is unavailable."}
+        result = service.deploy(agent_id, terminal, owner_id=manager.id, create_terminal=factory)
+    if not result.ok:
+        return 409, {"error": result.message}
+    status, payload = get_host_agent(agent_id)
+    if status == 200:
+        payload["ok"] = True
+        payload["message"] = result.message
+    return status, payload if status == 200 else (status, payload)
+
+
+def list_host_modes() -> dict:
+    """The real /mode catalog from the parent CLI process."""
+    try:
+        import mode_manager
+        import plan_mode as plan
+    except Exception as exc:
+        return {"modes": [], "active": "", "error": str(exc)}
+    in_plan = bool(plan.is_plan_mode())
+    try:
+        active = "plan" if in_plan else mode_manager.get_active_mode()["name"]
+    except Exception:
+        active = "act"
+    always = False
+    try:
+        import laintas_cli as cli
+        always = bool(
+            not in_plan and active == "act"
+            and cli._session_approval_state.get("all_writes")
+            and cli._session_approval_state.get("all_commands"))
+    except Exception:
+        always = False
+    if always:
+        active = "act-always"
+    modes = [{
+        "name": "plan",
+        "title": "PLAN",
+        "description": "Reviewed, read-only planning",
+        "builtin": True,
+        "auto_approve": "none",
+    }]
+    try:
+        items = mode_manager.list_modes()
+    except Exception:
+        items = []
+    for item in items:
+        modes.append({
+            "name": item.get("name"),
+            "title": str(item.get("name") or "").upper(),
+            "description": item.get("description") or "",
+            "builtin": bool(item.get("builtin")),
+            "auto_approve": item.get("auto_approve") or "none",
+        })
+        if item.get("name") == "act":
+            modes.append({
+                "name": "act-always",
+                "title": "ACT*",
+                "description": "ACT with file writes and commands auto-approved this session",
+                "builtin": True,
+                "auto_approve": "all",
+            })
+    return {"ok": True, "active": active, "modes": modes, "plan": in_plan}
+
+
+def set_host_mode(body: dict) -> tuple[int, dict]:
+    """Activate a parent-CLI mode using the same rules as /mode."""
+    name = str((body or {}).get("mode") or (body or {}).get("name") or "").strip().lower()
+    if not name:
+        return 400, {"error": "mode is required"}
+    try:
+        import mode_manager
+        import plan_mode as plan
+        import laintas_cli as cli
+    except Exception as exc:
+        return 503, {"error": f"host mode path is unavailable: {exc}"}
+    in_plan = bool(plan.is_plan_mode())
+    try:
+        if name == "plan":
+            if in_plan:
+                return 200, {"ok": True, "active": "plan", "message": "Already in PLAN mode."}
+            mode_manager.activate("act")
+            plan.arm_plan_mode()
+            return 200, {"ok": True, "active": "plan",
+                         "message": "PLAN mode. Describe the task in your next message."}
+        if name in {"act-always", "always"}:
+            if in_plan:
+                plan.exit_plan_mode(approve=False)
+            ok, msg = mode_manager.activate("act")
+            cli._session_approval_state["all_writes"] = True
+            cli._session_approval_state["all_commands"] = True
+            if not ok:
+                return 400, {"error": msg}
+            return 200, {"ok": True, "active": "act-always",
+                         "message": "ACT always-approve: file writes and commands are auto-approved this session (ACT*)."}
+        if name == "act":
+            if in_plan:
+                plan.exit_plan_mode(approve=False)
+            ok, msg = mode_manager.activate("act")
+            cli._session_approval_state["all_writes"] = False
+            cli._session_approval_state["all_commands"] = False
+            if not ok:
+                return 400, {"error": msg}
+            return 200, {"ok": True, "active": "act", "message": msg}
+        if mode_manager.get_mode(name) is None:
+            return 400, {"error": f"Unknown mode: {name}"}
+        if in_plan:
+            plan.exit_plan_mode(approve=False)
+        ok, msg = mode_manager.activate(name)
+        if not ok:
+            return 400, {"error": msg}
+        sync = getattr(cli, "_sync_session_approval_from_mode", None)
+        if callable(sync):
+            sync()
+        return 200, {"ok": True, "active": name, "message": msg}
+    except Exception as exc:
+        return 502, {"error": str(exc)}
+
+
+def list_host_messages() -> dict:
+    """The parent CLI /messages inbox (startup_mail notices)."""
+    try:
+        import startup_mail
+    except Exception as exc:
+        return {"items": [], "unread": 0, "error": str(exc)}
+    items = []
+    for item in startup_mail.items():
+        items.append({
+            "key": item.key,
+            "title": item.title,
+            "body": item.body or "",
+            "action": item.action or "",
+            "level": item.level or "info",
+            "read": bool(item.read),
+            "ts": getattr(item, "ts", None),
+        })
+    try:
+        unread = int(startup_mail.unread_count())
+    except Exception:
+        unread = sum(1 for item in items if not item["read"])
+    return {"ok": True, "items": items, "unread": unread, "count": len(items)}
+
+
+def act_host_message(body: dict) -> tuple[int, dict]:
+    """read / seen / dismiss / clear, matching /messages."""
+    body = body or {}
+    action = str(body.get("action") or "").strip().lower()
+    key = str(body.get("key") or body.get("id") or "").strip()
+    try:
+        import startup_mail
+        import official_messages
+    except Exception as exc:
+        return 503, {"error": f"host messages are unavailable: {exc}"}
+    if action == "read":
+        if not key:
+            return 400, {"error": "key is required"}
+        item = startup_mail.get(key)
+        if item is None:
+            return 404, {"error": f"No message {key}."}
+        startup_mail.mark_read(item.key)
+        return 200, {"ok": True, **list_host_messages(),
+                     "item": {"key": item.key, "title": item.title, "body": item.body or "",
+                              "action": item.action or "", "level": item.level or "info"}}
+    if action == "seen":
+        changed = startup_mail.mark_all_read()
+        return 200, {"ok": True, "changed": changed, **list_host_messages()}
+    if action == "dismiss":
+        if not key:
+            return 400, {"error": "key is required"}
+        item = startup_mail.get(key)
+        if item is None:
+            return 404, {"error": f"No message {key}."}
+        title = item.title
+        startup_mail.delete(item.key)
+        try:
+            official_messages.delete([item.key])
+        except Exception:
+            pass
+        return 200, {"ok": True, "dismissed": title, **list_host_messages()}
+    if action == "clear":
+        items = startup_mail.items()
+        keys = [item.key for item in items]
+        startup_mail.clear(remember=True)
+        if keys:
+            try:
+                official_messages.delete(keys)
+            except Exception:
+                pass
+        return 200, {"ok": True, "cleared": len(keys), **list_host_messages()}
+    return 400, {"error": "action must be read, seen, dismiss, or clear"}
+
+
+def list_host_approvals() -> dict:
+    """Pending needs-approval prompts on the parent AgentRegistry."""
+    registry = find_agent_registry()
+    pending = []
+    if registry is not None:
+        try:
+            with registry._active_req_lock:
+                entries = dict(getattr(registry, "_pending_approvals", {}) or {})
+        except Exception:
+            entries = {}
+        for req_id, entry in entries.items():
+            meta = {}
+            try:
+                _ev, response = entry
+                meta = dict(response) if isinstance(response, dict) else {}
+            except Exception:
+                meta = {}
+            pending.append({
+                "targetReqId": req_id,
+                "decision": meta.get("decision") or "",
+                "command": meta.get("command") or meta.get("summary") or "",
+            })
+    return {"ok": True, "items": pending}
+
+
 def _roster_payload() -> dict:
     try:
         import agent_loop as runtime
@@ -664,6 +1123,16 @@ class Handler(BaseHTTPRequestHandler):
                 since = 0
             events, high = _events.get_since(_agent_id, since)
             return self._json(200, {"events": events, "seq": high})
+        if path.startswith("/api/agents/") and path.endswith("/settings"):
+            agent_id = path[len("/api/agents/"):-len("/settings")]
+            status, payload = get_host_agent(agent_id)
+            return self._json(status, payload)
+        if path == "/api/local-modes":
+            return self._json(200, list_host_modes())
+        if path == "/api/local-messages":
+            return self._json(200, list_host_messages())
+        if path == "/api/local-approvals":
+            return self._json(200, list_host_approvals())
         self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
@@ -680,6 +1149,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/local-term":
             status, payload = create_host_terminal(self._read_json())
             return self._json(status, payload)
+        if path == "/api/local-agent-update":
+            status, payload = update_host_agent(self._read_json())
+            return self._json(status, payload)
+        if path == "/api/local-station":
+            status, payload = station_host_agent(self._read_json())
+            return self._json(status, payload)
+        if path == "/api/local-modes":
+            status, payload = set_host_mode(self._read_json())
+            return self._json(status, payload)
+        if path == "/api/local-messages":
+            status, payload = act_host_message(self._read_json())
+            return self._json(status, payload)
         self._json(404, {"error": "not found"})
 
     def _handle_send(self, agent_id: str, body: dict) -> None:
@@ -689,7 +1170,7 @@ class Handler(BaseHTTPRequestHandler):
         if agent_id not in _accepted_agent_ids(registry):
             return self._json(404, {"error": "unknown agent"})
         kind = body.get("kind") or "chat"
-        if kind != "chat":
+        if kind not in {"chat", "approval-response", "abort"}:
             return self._json(403, {"error": f"kind '{kind}' is not available on the host bridge"})
         refresh_host_session(registry)
         req_id = body.get("reqId") or body.get("id") or f"host-{secrets.token_hex(8)}"

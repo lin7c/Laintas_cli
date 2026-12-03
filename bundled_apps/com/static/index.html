@@ -29,6 +29,10 @@
           </button>
         </div>
       </div>
+      <button type="button" class="settings-trigger" id="settings-trigger" aria-expanded="false" aria-controls="settings-panel" title="Settings">
+        Settings
+        <span class="settings-badge" id="settings-badge" hidden></span>
+      </button>
     </header>
 
     <div class="overlay-layer" id="overlay-layer" hidden>
@@ -96,6 +100,58 @@
               <button type="submit">Hire</button>
             </div>
           </form>
+          <form class="create-form hire-form" id="edit-form" hidden>
+            <div class="hire-form-head">
+              <h3>Edit teammate</h3>
+              <p class="hint compact" id="edit-intro">Update this employee’s identity, tools, prompt, model, and station. Changes are saved to the same persisted agent record.</p>
+            </div>
+            <p class="field-hint" id="edit-id-line">Agent id</p>
+            <section class="hire-section">
+              <h4>Identity</h4>
+              <label for="edit-name">Name</label>
+              <input id="edit-name" type="text" maxlength="64" placeholder="display-name" autocomplete="off" pattern="[A-Za-z0-9._-]{1,64}">
+              <p class="field-hint">Changes the display name. The agent id stays the same.</p>
+              <label for="edit-profile">Profile</label>
+              <select id="edit-profile">
+                <option value="">General Agent</option>
+              </select>
+              <p class="hire-profile-desc" id="edit-profile-desc"></p>
+            </section>
+            <section class="hire-section">
+              <h4>Capabilities</h4>
+              <fieldset class="hire-fieldset">
+                <legend>Tools</legend>
+                <label class="choice"><input type="radio" name="edit-tools" value="preset"> <span id="edit-tools-preset-label">Use this profile’s tools</span></label>
+                <label class="choice"><input type="radio" name="edit-tools" value="inherit"> Inherit tools registered later</label>
+                <label class="choice"><input type="radio" name="edit-tools" value="choose"> Choose tools</label>
+                <div class="tool-picker" id="edit-tool-picker" hidden></div>
+              </fieldset>
+              <label for="edit-prompt">Prompt overlay</label>
+              <textarea id="edit-prompt" rows="3" maxlength="100000" placeholder="Leave empty to keep the current prompt."></textarea>
+              <p class="field-hint">Optional overlay on the profile or company default prompt.</p>
+            </section>
+            <section class="hire-section">
+              <h4>Runtime</h4>
+              <label for="edit-model">Model</label>
+              <select id="edit-model">
+                <option value="">Backend default</option>
+              </select>
+              <p class="field-hint">Pinned base model for this employee. Leave as backend default to clear the pin.</p>
+              <fieldset class="hire-fieldset" id="edit-deploy-fields">
+                <legend>Deployment</legend>
+                <label class="choice"><input type="radio" name="edit-deploy" value="none"> Undeployed — a private temporary terminal is created when work is assigned</label>
+                <label class="choice"><input type="radio" name="edit-deploy" value="terminal"> Station in a live, unoccupied terminal</label>
+                <select id="edit-terminal">
+                  <option value="">Select a terminal</option>
+                </select>
+                <p class="field-hint">Uses the original /station rules. The primary agent stays in term0. Finish active work before moving someone.</p>
+              </fieldset>
+            </section>
+            <div class="create-actions">
+              <button type="button" class="text-btn" id="edit-cancel">Cancel</button>
+              <button type="submit">Save</button>
+            </div>
+          </form>
         </div>
       </div>
 
@@ -118,6 +174,15 @@
           </div>
           <div class="member-chooser" id="session-members" hidden></div>
         </form>
+        <div class="session-edit" id="session-edit" hidden>
+          <h3>This session’s teammates</h3>
+          <p class="hint compact">Membership is a subset of the parent team. Host already includes everyone and cannot be edited this way.</p>
+          <div class="member-chooser" id="session-edit-members"></div>
+          <div class="create-actions">
+            <button type="button" class="text-btn" id="session-edit-cancel">Cancel</button>
+            <button type="button" id="session-edit-save">Save teammates</button>
+          </div>
+        </div>
       </div>
 
       <div class="panel workspace-panel" id="workspace-panel" hidden role="dialog" aria-label="Workspace">
@@ -142,11 +207,42 @@
         </div>
         <div class="term-meta" id="term-meta"></div>
       </div>
+
+      <div class="panel settings-panel" id="settings-panel" hidden role="dialog" aria-label="Settings">
+        <div class="panel-head">
+          <h2>Settings</h2>
+          <button type="button" class="icon-btn close-panel" data-close="settings" aria-label="Close">×</button>
+        </div>
+        <section class="hire-section">
+          <h4>Appearance</h4>
+          <fieldset class="hire-fieldset">
+            <legend>Theme for this app</legend>
+            <label class="choice"><input type="radio" name="theme" value="light" checked> Light</label>
+            <label class="choice"><input type="radio" name="theme" value="dark"> Dark</label>
+          </fieldset>
+        </section>
+        <section class="hire-section">
+          <h4>Agent mode</h4>
+          <p class="field-hint">This is the parent CLI /mode setting. It applies to work sent from com.</p>
+          <div class="mode-list" id="mode-list"></div>
+        </section>
+        <section class="hire-section">
+          <h4>CLI messages</h4>
+          <p class="field-hint">Notices from the parent laintas-cli inbox, the same list as /messages.</p>
+          <div class="message-toolbar" id="message-actions">
+            <button type="button" class="text-btn" id="messages-seen">Mark all read</button>
+            <button type="button" class="text-btn" id="messages-clear">Clear</button>
+          </div>
+          <ul class="message-list" id="message-list"></ul>
+        </section>
+      </div>
     </div>
 
     <main class="canvas">
       <div class="thread" id="thread"></div>
     </main>
+
+    <div class="approval-dock" id="approval-dock" hidden></div>
 
     <form class="composer" id="composer">
       <input id="composer-input" type="text" autocomplete="off" placeholder="Message the team" aria-label="Message the team">

@@ -85,15 +85,20 @@ class ComManifestTests(unittest.TestCase):
             for forbidden in ("Muse", "Grok Bot"):
                 self.assertNotIn(forbidden, text)
 
-    def test_header_chrome_has_no_ambiguous_settings_or_theme_icon(self):
+    def test_header_has_a_labeled_settings_control(self):
         html = (app_host.bundled_manifest_dir() / "com" / "static" / "index.html").read_text(encoding="utf-8")
         js = (app_host.bundled_manifest_dir() / "com" / "static" / "app.js").read_text(encoding="utf-8")
-        for forbidden in ("settings-trigger", "title=\"Settings\"", "dark-mode", "night-mode", "theme-toggle"):
-            self.assertNotIn(forbidden, html)
-            self.assertNotIn(forbidden, js)
+        self.assertIn('id="settings-trigger"', html)
+        self.assertIn("Settings", html)
+        self.assertIn('aria-controls="settings-panel"', html)
+        # Theme is inside Settings, not a standalone sun/gear in the header.
+        self.assertNotIn("theme-toggle", html)
+        self.assertNotIn("dark-mode", html)
+        self.assertNotIn("night-mode", html)
         self.assertIn("Change portrait", js)
         self.assertIn("agentLabel", js)
         self.assertIn("positionPanel", js)
+        self.assertIn("Edit settings", js)
 
     def test_preset_portraits_are_sliced_raster_art(self):
         presets = json.loads(
@@ -446,3 +451,21 @@ class HostBridgeHireTests(unittest.TestCase):
         status, body = app_host_bridge.hire_host_agent({"name": "ok-name", "tools": "mystery"})
         self.assertEqual(status, 400)
         self.assertIn("tools", body["error"].lower())
+
+
+    def test_update_agent_requires_id(self):
+        import app_host_bridge
+        status, body = app_host_bridge.update_host_agent({"name": "x"})
+        self.assertEqual(status, 400)
+        self.assertIn("id", body["error"].lower())
+
+    def test_station_requires_target(self):
+        import app_host_bridge
+        status, body = app_host_bridge.station_host_agent({"id": "willow"})
+        self.assertEqual(status, 400)
+        self.assertIn("terminal", body["error"].lower())
+
+    def test_set_host_mode_requires_name(self):
+        import app_host_bridge
+        status, body = app_host_bridge.set_host_mode({})
+        self.assertEqual(status, 400)

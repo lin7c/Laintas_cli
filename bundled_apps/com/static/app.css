@@ -945,3 +945,192 @@ button:focus-visible, input:focus-visible {
   font-weight: 600;
 }
 .hire-form .create-actions button[type="submit"]:hover { background: #292524; }
+
+.topbar .settings-trigger {
+  margin-left: auto;
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  border-radius: 999px;
+  padding: 6px 12px;
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: -0.01em;
+}
+.topbar .settings-trigger:hover,
+.topbar .settings-trigger[aria-expanded="true"] {
+  background: var(--soft);
+}
+.settings-badge {
+  min-width: 16px;
+  height: 16px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--surface);
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 16px;
+  text-align: center;
+}
+.settings-panel {
+  width: min(420px, calc(100% - 32px));
+  max-height: min(84vh, 720px);
+  overflow: auto;
+}
+.mode-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.mode-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  text-align: left;
+  width: 100%;
+}
+.mode-item[aria-pressed="true"] {
+  border-color: var(--ink);
+  background: var(--soft);
+}
+.mode-item strong {
+  display: block;
+  font-size: 13px;
+}
+.mode-item span {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.4;
+}
+.message-toolbar {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 8px;
+}
+.message-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.message-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+.message-card.is-unread {
+  background: var(--soft);
+}
+.message-card h5 {
+  margin: 0 0 4px;
+  font-size: 13px;
+}
+.message-card p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+.message-card .message-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 8px;
+}
+.session-edit {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+  animation: msg-in 180ms cubic-bezier(.22,.7,.25,1) both;
+}
+.session-edit h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+}
+.team-card .team-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 0 4px 8px 52px;
+}
+.approval-dock {
+  margin: 0 22px 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  animation: msg-in 180ms cubic-bezier(.22,.7,.25,1) both;
+}
+.approval-dock h3 {
+  margin: 0 0 4px;
+  font-size: 14px;
+}
+.approval-dock p {
+  margin: 0 0 10px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--muted);
+  white-space: pre-wrap;
+}
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+}
+.approval-actions button[data-decision="approve"] {
+  border: 0;
+  background: var(--ink);
+  color: var(--surface);
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+html[data-theme="dark"] {
+  --bg: #1c1917;
+  --surface: #292524;
+  --ink: #f5f5f4;
+  --muted: #a8a29e;
+  --line: #44403c;
+  --soft: #35302c;
+  --shadow: 0 16px 36px rgba(0, 0, 0, 0.45);
+  --working: #a5b4fc;
+  --working-bg: #1e1b4b;
+  --idle: #a8a29e;
+  --idle-bg: #35302c;
+  --complete: #86efac;
+  --complete-bg: #14532d;
+  --user-bubble: #e7e5e4;
+  --focus: 0 0 0 2px #292524, 0 0 0 4px #f5f5f4;
+}
+html[data-theme="dark"] body { background: var(--bg); color: var(--ink); }
+html[data-theme="dark"] .topbar { border-bottom-color: rgba(68, 64, 60, 0.9); }
+html[data-theme="dark"] .team-trigger:hover,
+html[data-theme="dark"] .team-trigger[aria-expanded="true"] { background: var(--surface); }
+html[data-theme="dark"] .avatar-stack .av { border-color: var(--surface); background: #44403c; }
+html[data-theme="dark"] .hire-form textarea,
+html[data-theme="dark"] .create-form input,
+html[data-theme="dark"] .create-form select,
+html[data-theme="dark"] .tool-picker,
+html[data-theme="dark"] .composer input {
+  background: #1c1917;
+  color: var(--ink);
+  border-color: var(--line);
+}
+html[data-theme="dark"] .ghost-btn { background: var(--surface); }

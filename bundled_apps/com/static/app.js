@@ -17,6 +17,14 @@
     memberIds: ["primary"],
     seq: 0,
     streaming: null,
+    theme: "light",
+    modes: [],
+    activeMode: "act",
+    messages: [],
+    messageUnread: 0,
+    approvals: [],
+    editingAgentId: null,
+    lastSnapshotAt: 0,
     presets: { styles: [], labels: LABELS, style_labels: {} },
   };
 
@@ -51,6 +59,30 @@
     hireModelHint: document.getElementById("hire-model-hint"),
     hireTerminal: document.getElementById("hire-terminal"),
     hireCancel: document.getElementById("hire-cancel"),
+    editForm: document.getElementById("edit-form"),
+    editName: document.getElementById("edit-name"),
+    editProfile: document.getElementById("edit-profile"),
+    editProfileDesc: document.getElementById("edit-profile-desc"),
+    editToolsPresetLabel: document.getElementById("edit-tools-preset-label"),
+    editToolPicker: document.getElementById("edit-tool-picker"),
+    editPrompt: document.getElementById("edit-prompt"),
+    editModel: document.getElementById("edit-model"),
+    editTerminal: document.getElementById("edit-terminal"),
+    editCancel: document.getElementById("edit-cancel"),
+    editIdLine: document.getElementById("edit-id-line"),
+    editDeployFields: document.getElementById("edit-deploy-fields"),
+    settingsTrigger: document.getElementById("settings-trigger"),
+    settingsPanel: document.getElementById("settings-panel"),
+    settingsBadge: document.getElementById("settings-badge"),
+    modeList: document.getElementById("mode-list"),
+    messageList: document.getElementById("message-list"),
+    messagesSeen: document.getElementById("messages-seen"),
+    messagesClear: document.getElementById("messages-clear"),
+    sessionEdit: document.getElementById("session-edit"),
+    sessionEditMembers: document.getElementById("session-edit-members"),
+    sessionEditSave: document.getElementById("session-edit-save"),
+    sessionEditCancel: document.getElementById("session-edit-cancel"),
+    approvalDock: document.getElementById("approval-dock"),
     termOpen: document.getElementById("term-open"),
     termForm: document.getElementById("term-form"),
     termName: document.getElementById("term-name"),
@@ -67,11 +99,13 @@
     team: els.teamPanel,
     session: els.sessionPanel,
     workspace: els.workspacePanel,
+    settings: els.settingsPanel,
   };
   const triggers = {
     team: els.teamTrigger,
     session: els.sessionTrigger,
     workspace: els.workspaceTrigger,
+    settings: els.settingsTrigger,
   };
 
   const json = async (url, options) => {
@@ -166,9 +200,11 @@
     if (state.open !== "team") {
       setHiringMode(false);
       if (els.hireForm) els.hireForm.hidden = true;
+      if (els.editForm) els.editForm.hidden = true;
     }
     if (state.open === "workspace") refreshSnapshot();
-    if (state.open === "session") loadSessions().then(renderSessions).catch(() => renderSessions());
+    if (state.open === "session") loadSessions().then(() => { renderSessions(); renderSessionEditor(); }).catch(() => renderSessions());
+    if (state.open === "settings") loadSettingsPanel().catch(() => {});
     if (state.open) requestAnimationFrame(() => positionPanel(state.open));
   }
 
@@ -318,6 +354,20 @@
           renderWorkspace();
         }
       });
+      if (agent.role !== "subagent") {
+        const actions = document.createElement("div");
+        actions.className = "team-actions";
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "text-btn";
+        editBtn.textContent = "Edit settings";
+        editBtn.addEventListener("click", (event) => {
+          event.stopPropagation();
+          openEditForm(agent.id);
+        });
+        actions.appendChild(editBtn);
+        li.appendChild(actions);
+      }
       els.teamList.appendChild(li);
     });
   }
@@ -350,6 +400,20 @@
         close.textContent = "Close";
         close.addEventListener("click", () => closeSession(session.id));
         actions.appendChild(close);
+      }
+      if (session.current && session.kind === "members") {
+        const edit = document.createElement("button");
+        edit.type = "button";
+        edit.textContent = "Edit teammates";
+        edit.addEventListener("click", (event) => {
+          event.stopPropagation();
+          if (els.sessionEdit) {
+            els.sessionEdit.hidden = false;
+            renderSessionEditor();
+            positionPanel("session");
+          }
+        });
+        actions.appendChild(edit);
       }
       els.sessionList.appendChild(li);
     });
@@ -396,7 +460,14 @@
     const current = terminals.find((term) => term.name === state.activeTerminal) || terminals[0];
     const owner = workplaceOwner(current);
     const cwd = current.last_cwd || "the current project folder";
-    els.termMeta.innerHTML = `<span>CWD: ${escapeText(cwd)}</span><span>Owner: ${escapeText(owner ? agentLabel(owner) : "Unassigned")}</span>`;
+    const bits = [
+      `<span>CWD: ${escapeText(cwd)}</span>`,
+      `<span>Stationed: ${escapeText(owner ? agentLabel(owner) : "none")}</span>`,
+    ];
+    if (current.parent) bits.push(`<span>Parent: ${escapeText(current.parent)}</span>`);
+    if (current.kind && current.kind !== "shell") bits.push(`<span>Kind: ${escapeText(current.kind)}</span>`);
+    bits.push(`<span>${current.alive === false ? "Not live" : "Live"}</span>`);
+    els.termMeta.innerHTML = bits.join("");
     if (state.open === "workspace") positionPanel("workspace");
   }
 
@@ -512,6 +583,7 @@
     } catch (error) {
       els.termOutput.textContent = error.message || "Could not read this workplace.";
     }
+    state.lastSnapshotAt = Date.now();
     positionPanel("workspace");
   }
 
@@ -760,6 +832,18 @@
           fillBubble(bubble, bubble.dataset.raw || bubble.textContent || "", { markdown: true });
         }
         state.streaming = null;
+      } else if (type === "needs-approval" || type === "approval_requested") {
+        const meta = event.meta || {};
+        const target = meta.targetReqId || event.reqId;
+        const detail = meta.command || meta.summary || event.content || "A command needs approval.";
+        showApproval({
+          targetReqId: target,
+          command: detail,
+          cwd: meta.cwd || "",
+          autoApproveAfter: meta.autoApproveAfter,
+        });
+      } else if (type === "approval-decided") {
+        hideApproval((event.meta || {}).targetReqId);
       } else if (type === "final") {
         const meta = event.meta || {};
         const text = stripTrailingDone(meta.summary || event.content || "");
@@ -801,9 +885,14 @@
       await loadRoster();
       renderHeader();
       if (state.open === "team") renderTeam();
-      if (state.open === "workspace") renderWorkspace();
+      if (state.open === "workspace") {
+        renderWorkspace();
+        if (Date.now() - (state.lastSnapshotAt || 0) > 900) refreshSnapshot();
+      }
+      if (state.open === "settings") renderSettingsChrome();
       if (state.open) positionPanel(state.open);
       refreshThreadAvatars();
+      refreshApprovals().catch(() => {});
     } catch (_) {}
   }
 
@@ -832,7 +921,8 @@
       setOpen(state.open === name ? null : name);
       if (state.open === "team") renderTeam();
       if (state.open === "workspace") renderWorkspace();
-      if (state.open === "session") renderSessions();
+      if (state.open === "session") { renderSessions(); renderSessionEditor(); }
+      if (state.open === "settings") loadSettingsPanel().catch(() => {});
     });
   });
   document.querySelectorAll(".close-panel").forEach((button) => {
@@ -964,11 +1054,12 @@
     return items.some((tool) => selected.has(tool.name));
   }
 
-  function setHiringMode(on) {
+  function setHiringMode(on, title) {
     if (!els.teamPanel) return;
     els.teamPanel.classList.toggle("is-hiring", Boolean(on));
     const heading = els.teamPanel.querySelector(".panel-head h2");
-    if (heading) heading.textContent = on ? "Hire teammate" : "Team";
+    if (heading) heading.textContent = on ? (title || "Hire teammate") : "Team";
+    if (!on && els.editForm) els.editForm.hidden = true;
   }
 
   function syncHireToolPicker() {
@@ -1089,7 +1180,8 @@
 
   if (els.hireOpen) els.hireOpen.addEventListener("click", () => {
     resetHireForm();
-    setHiringMode(true);
+    if (els.editForm) els.editForm.hidden = true;
+    setHiringMode(true, "Hire teammate");
     toggleForm(els.hireForm, true);
   });
   if (els.hireCancel) els.hireCancel.addEventListener("click", () => {
@@ -1254,6 +1346,7 @@
       if (boot.session) state.currentSession = boot.session;
       state.hostConfigured = Boolean(boot.host_bridge_configured);
       state.appConfigured = Boolean(boot.app_bridge_configured);
+      if (boot.appearance && boot.appearance.theme) applyTheme(boot.appearance.theme);
       if (!boot.host_bridge_configured) {
         appendSystem("The parent team is not connected. Restart com from the parent CLI to publish primary, scout, foreman, and the existing terminal tree.");
       }
@@ -1271,8 +1364,549 @@
     }
     renderAll();
     await loadTranscript();
+    loadSettingsPanel().catch(() => {});
     schedulePoll();
   }
+
+
+  function applyTheme(theme) {
+    const next = theme === "dark" ? "dark" : "light";
+    state.theme = next;
+    document.documentElement.setAttribute("data-theme", next);
+    document.querySelectorAll('input[name="theme"]').forEach((input) => {
+      input.checked = input.value === next;
+    });
+  }
+
+  async function saveTheme(theme) {
+    applyTheme(theme);
+    try {
+      await json("/api/appearance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ theme: state.theme }),
+      });
+    } catch (error) {
+      appendSystem(error.message || "Could not save the appearance.");
+    }
+  }
+
+  function renderSettingsChrome() {
+    if (els.settingsBadge) {
+      const unread = state.messageUnread || 0;
+      els.settingsBadge.hidden = unread < 1;
+      els.settingsBadge.textContent = unread > 9 ? "9+" : String(unread);
+    }
+  }
+
+  function renderModes() {
+    if (!els.modeList) return;
+    els.modeList.innerHTML = "";
+    (state.modes || []).forEach((mode) => {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "mode-item";
+      button.setAttribute("aria-pressed", String(mode.name === state.activeMode));
+      button.innerHTML = "<strong></strong><span></span>";
+      button.querySelector("strong").textContent = mode.title || (mode.name || "").toUpperCase();
+      button.querySelector("span").textContent = mode.description || "";
+      button.addEventListener("click", () => setMode(mode.name));
+      els.modeList.appendChild(button);
+    });
+  }
+
+  function renderMessages() {
+    if (!els.messageList) return;
+    els.messageList.innerHTML = "";
+    const items = state.messages || [];
+    if (!items.length) {
+      const empty = document.createElement("li");
+      empty.className = "message-card";
+      empty.innerHTML = "<p></p>";
+      empty.querySelector("p").textContent = "No CLI messages right now.";
+      els.messageList.appendChild(empty);
+      return;
+    }
+    items.forEach((item) => {
+      const li = document.createElement("li");
+      li.className = "message-card" + (item.read ? "" : " is-unread");
+      li.innerHTML = "<h5></h5><p></p><div class=\"message-row\"></div>";
+      li.querySelector("h5").textContent = item.title || item.key;
+      li.querySelector("p").textContent = item.body || "";
+      const row = li.querySelector(".message-row");
+      if (!item.read) {
+        const read = document.createElement("button");
+        read.type = "button";
+        read.className = "text-btn";
+        read.textContent = "Mark read";
+        read.addEventListener("click", () => actMessage("read", item.key));
+        row.appendChild(read);
+      }
+      const dismiss = document.createElement("button");
+      dismiss.type = "button";
+      dismiss.className = "text-btn";
+      dismiss.textContent = "Dismiss";
+      dismiss.addEventListener("click", () => actMessage("dismiss", item.key));
+      row.appendChild(dismiss);
+      els.messageList.appendChild(li);
+    });
+    renderSettingsChrome();
+  }
+
+  async function loadSettingsPanel() {
+    try {
+      const modes = await json("/api/modes");
+      state.modes = modes.modes || [];
+      state.activeMode = modes.active || "act";
+    } catch (_) {}
+    try {
+      const mail = await json("/api/messages");
+      state.messages = mail.items || [];
+      state.messageUnread = mail.unread || 0;
+    } catch (_) {}
+    renderModes();
+    renderMessages();
+    renderSettingsChrome();
+    if (state.open === "settings") positionPanel("settings");
+  }
+
+  async function setMode(name) {
+    try {
+      const result = await json("/api/modes", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: name }),
+      });
+      state.activeMode = result.active || name;
+      if (result.message) appendSystem(result.message);
+      await loadSettingsPanel();
+    } catch (error) {
+      appendSystem(error.message || "Could not switch mode.");
+    }
+  }
+
+  async function actMessage(action, key) {
+    try {
+      const mail = await json("/api/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, key }),
+      });
+      state.messages = mail.items || [];
+      state.messageUnread = mail.unread || 0;
+      renderMessages();
+    } catch (error) {
+      appendSystem(error.message || "Could not update messages.");
+    }
+  }
+
+  function showApproval(item) {
+    if (!item || !item.targetReqId || !els.approvalDock) return;
+    const existing = state.approvals.find((row) => row.targetReqId === item.targetReqId);
+    if (!existing) state.approvals.push(item);
+    els.approvalDock.hidden = false;
+    els.approvalDock.innerHTML = "";
+    const title = document.createElement("h3");
+    title.textContent = "Approval needed";
+    const body = document.createElement("p");
+    body.textContent = item.command + (item.cwd ? `\nWorking directory: ${item.cwd}` : "");
+    const actions = document.createElement("div");
+    actions.className = "approval-actions";
+    const reject = document.createElement("button");
+    reject.type = "button";
+    reject.className = "text-btn";
+    reject.textContent = "Reject";
+    reject.addEventListener("click", () => respondApproval(item.targetReqId, "reject"));
+    const approve = document.createElement("button");
+    approve.type = "button";
+    approve.dataset.decision = "approve";
+    approve.textContent = "Approve";
+    approve.addEventListener("click", () => respondApproval(item.targetReqId, "approve"));
+    actions.append(reject, approve);
+    els.approvalDock.append(title, body, actions);
+  }
+
+  function hideApproval(target) {
+    if (target) {
+      state.approvals = state.approvals.filter((item) => item.targetReqId !== target);
+    } else {
+      state.approvals = [];
+    }
+    if (!state.approvals.length && els.approvalDock) {
+      els.approvalDock.hidden = true;
+      els.approvalDock.innerHTML = "";
+    } else if (state.approvals.length) {
+      showApproval(state.approvals[0]);
+    }
+  }
+
+  async function respondApproval(targetReqId, decision) {
+    try {
+      await json("/api/approval", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ targetReqId, decision }),
+      });
+      hideApproval(targetReqId);
+    } catch (error) {
+      appendSystem(error.message || "Could not send the approval response.");
+    }
+  }
+
+  async function refreshApprovals() {
+    try {
+      const data = await json("/api/approvals");
+      const items = data.items || [];
+      items.forEach((item) => {
+        if (item.targetReqId && item.command) showApproval(item);
+      });
+    } catch (_) {}
+  }
+
+  function currentMemberSession() {
+    return (state.sessions || []).find((session) => session.current && session.kind === "members") || null;
+  }
+
+  function renderSessionEditor() {
+    if (!els.sessionEdit) return;
+    const session = currentMemberSession();
+    if (!session) {
+      els.sessionEdit.hidden = true;
+      return;
+    }
+    const ids = new Set(session.agent_ids || []);
+    state.memberIds = [...ids];
+    if (els.sessionEditMembers) {
+      // Reuse the create-session picker look, bound to session-edit-members.
+      const mount = els.sessionEditMembers;
+      mount.innerHTML = "";
+      (state.availableAgents || state.agents || []).forEach((agent) => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "member-card" + (ids.has(agent.id) ? " is-on" : "");
+        button.setAttribute("aria-pressed", String(ids.has(agent.id)));
+        button.innerHTML = `<span class="av"><img alt=""></span><span></span>`;
+        const img = button.querySelector("img");
+        const full = byId(agent.id) || agent;
+        img.src = avatarUrl(full, presentationOf(full));
+        button.querySelector("span:last-child").textContent = agentLabel(full);
+        button.addEventListener("click", () => {
+          if (ids.has(agent.id)) ids.delete(agent.id);
+          else ids.add(agent.id);
+          state.memberIds = [...ids];
+          renderSessionEditor();
+        });
+        mount.appendChild(button);
+      });
+    }
+  }
+
+  async function saveSessionMembers() {
+    const session = currentMemberSession();
+    if (!session) return;
+    const ids = state.memberIds.length ? state.memberIds : ["primary"];
+    try {
+      await json("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: session.id, title: session.title, agent_ids: ids }),
+      });
+      await loadSessions();
+      await loadRoster();
+      renderSessions();
+      renderSessionEditor();
+      renderAll();
+      await loadTranscript();
+    } catch (error) {
+      appendSystem(error.message || "Could not update session membership.");
+    }
+  }
+
+  function selectedEditRole() {
+    const id = els.editProfile ? els.editProfile.value : "";
+    return (state.hireOptions.roles || []).find((role) => (role.id || "") === id) || { id: "", title: "General Agent", description: "General-purpose autonomous employee.", allowed_tools: [] };
+  }
+
+  function updateEditProfileSummary() {
+    const role = selectedEditRole();
+    const allTools = state.hireOptions.tools || [];
+    if (els.editProfileDesc) {
+      els.editProfileDesc.textContent = role.description || (role.id ? "" : "General-purpose autonomous employee.");
+    }
+    if (els.editToolsPresetLabel) {
+      if (role.id && (role.allowed_tools || []).length) {
+        const n = role.allowed_tools.length;
+        els.editToolsPresetLabel.textContent = `Use this profile’s ${n} tool${n === 1 ? "" : "s"} (${role.allowed_tools.slice(0, 4).join(", ")}${n > 4 ? "…" : ""})`;
+      } else {
+        const n = allTools.length;
+        els.editToolsPresetLabel.textContent = n
+          ? `Snapshot current tools (${n} tools, frozen)`
+          : "Snapshot current tools";
+      }
+    }
+  }
+
+  function renderEditToolPicker(preselected) {
+    if (!els.editToolPicker) return;
+    const role = selectedEditRole();
+    const selected = new Set(preselected || (role.allowed_tools && role.allowed_tools.length
+      ? role.allowed_tools
+      : (state.hireOptions.tools || []).map((tool) => tool.name)));
+    const groups = new Map();
+    (state.hireOptions.tools || []).forEach((tool) => {
+      const group = tool.group || "core";
+      if (!groups.has(group)) groups.set(group, []);
+      groups.get(group).push(tool);
+    });
+    const ordered = [...groups.entries()].sort((left, right) => {
+      const leftSel = left[1].some((tool) => selected.has(tool.name));
+      const rightSel = right[1].some((tool) => selected.has(tool.name));
+      if (leftSel !== rightSel) return leftSel ? -1 : 1;
+      return 0;
+    });
+    els.editToolPicker.innerHTML = "";
+    const meta = document.createElement("div");
+    meta.className = "tool-picker-meta";
+    els.editToolPicker.appendChild(meta);
+    const updateMeta = () => {
+      const boxes = els.editToolPicker.querySelectorAll('input[type="checkbox"]');
+      const n = Array.from(boxes).filter((box) => box.checked).length;
+      meta.textContent = `${n} of ${boxes.length} tools selected`;
+    };
+    ordered.forEach(([group, items]) => {
+      const wrap = document.createElement("div");
+      wrap.className = "tool-group";
+      const head = document.createElement("div");
+      head.className = "tool-group-head";
+      const title = document.createElement("strong");
+      title.textContent = group;
+      const toggle = document.createElement("button");
+      toggle.type = "button";
+      toggle.textContent = "All";
+      toggle.addEventListener("click", () => {
+        const boxes = wrap.querySelectorAll('input[type="checkbox"]');
+        const allOn = Array.from(boxes).every((box) => box.checked);
+        boxes.forEach((box) => { box.checked = !allOn; });
+        updateMeta();
+      });
+      head.append(title, toggle);
+      wrap.appendChild(head);
+      items.forEach((tool) => {
+        const label = document.createElement("label");
+        label.className = "tool-item";
+        label.title = tool.description || tool.name;
+        const box = document.createElement("input");
+        box.type = "checkbox";
+        box.value = tool.name;
+        box.checked = selected.has(tool.name);
+        box.addEventListener("change", updateMeta);
+        const span = document.createElement("span");
+        span.textContent = tool.name;
+        label.append(box, span);
+        wrap.appendChild(label);
+      });
+      els.editToolPicker.appendChild(wrap);
+    });
+    updateMeta();
+  }
+
+  function syncEditToolPicker() {
+    const selected = document.querySelector('input[name="edit-tools"]:checked');
+    const choose = selected && selected.value === "choose";
+    if (els.editToolPicker) els.editToolPicker.hidden = !choose;
+  }
+
+  function syncEditTerminal() {
+    const deploy = document.querySelector('input[name="edit-deploy"]:checked');
+    const useTerminal = deploy && deploy.value === "terminal";
+    if (els.editTerminal) {
+      els.editTerminal.disabled = !useTerminal;
+      els.editTerminal.hidden = !useTerminal;
+    }
+  }
+
+  function fillEditSelects() {
+    if (els.editProfile) {
+      const current = els.editProfile.value;
+      els.editProfile.innerHTML = "";
+      (state.hireOptions.roles || []).forEach((role) => {
+        const option = document.createElement("option");
+        option.value = role.id || "";
+        option.textContent = role.title || role.name || "General Agent";
+        els.editProfile.appendChild(option);
+      });
+      if ([...els.editProfile.options].some((option) => option.value === current)) {
+        els.editProfile.value = current;
+      }
+    }
+    if (els.editModel) {
+      const current = els.editModel.value;
+      els.editModel.innerHTML = "";
+      const def = document.createElement("option");
+      def.value = "";
+      def.textContent = "Backend default";
+      els.editModel.appendChild(def);
+      (state.hireOptions.models || []).forEach((model) => {
+        const option = document.createElement("option");
+        option.value = model.id;
+        option.textContent = model.provider ? `${model.id} (${model.provider})` : model.id;
+        els.editModel.appendChild(option);
+      });
+      if ([...els.editModel.options].some((option) => option.value === current)) {
+        els.editModel.value = current;
+      }
+    }
+  }
+
+  async function openEditForm(agentId) {
+    try {
+      if (!state.hireOptions.tools || !state.hireOptions.tools.length) {
+        await loadHireOptions();
+      }
+      const data = await json(`/api/agents/${encodeURIComponent(agentId)}/settings`);
+      const agent = data.agent;
+      if (!agent || !agent.can_edit) {
+        appendSystem(agent && !agent.can_edit ? "This agent cannot be edited." : "Could not load agent settings.");
+        return;
+      }
+      state.editingAgentId = agent.id;
+      if (els.hireForm) els.hireForm.hidden = true;
+      fillEditSelects();
+      if (els.editIdLine) els.editIdLine.textContent = `Agent id: ${agent.id}`;
+      if (els.editName) els.editName.value = agent.name || agent.id;
+      if (els.editProfile) els.editProfile.value = agent.profile || "";
+      if (els.editPrompt) els.editPrompt.value = agent.prompt || "";
+      if (els.editModel) els.editModel.value = agent.base_model || "";
+      const toolMode = agent.tool_mode === "inherit" ? "inherit" : (agent.tool_mode === "choose" ? "choose" : "preset");
+      const toolRadio = document.querySelector(`input[name="edit-tools"][value="${toolMode}"]`);
+      if (toolRadio) toolRadio.checked = true;
+      const deployed = Boolean(agent.deployment_terminal);
+      const deployRadio = document.querySelector(`input[name="edit-deploy"][value="${deployed ? "terminal" : "none"}"]`);
+      if (deployRadio) deployRadio.checked = true;
+      if (els.editTerminal) {
+        const current = agent.deployment_terminal || "";
+        els.editTerminal.innerHTML = "";
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = "Select a terminal";
+        els.editTerminal.appendChild(placeholder);
+        const home = state.hireOptions.home_terminal || "term0";
+        (state.hireOptions.terminals || state.terminals || []).forEach((term) => {
+          const option = document.createElement("option");
+          const name = term.name || term;
+          option.value = name;
+          const bits = [name];
+          if (name === home) bits.push("home");
+          if (term.alive === false) bits.push("not live");
+          if (term.stationed_agent_id && term.stationed_agent_id !== agent.id) bits.push(`occupied by ${term.stationed_agent_id}`);
+          if (term.stationed_agent_id === agent.id) bits.push("current station");
+          option.textContent = bits.join(" · ");
+          const available = term.available !== undefined
+            ? (term.available || term.stationed_agent_id === agent.id)
+            : (term.alive !== false && (!term.stationed_agent_id || term.stationed_agent_id === agent.id));
+          option.disabled = !available && name !== current;
+          els.editTerminal.appendChild(option);
+        });
+        els.editTerminal.value = current;
+      }
+      if (els.editDeployFields) els.editDeployFields.hidden = !agent.can_deploy && !agent.can_undeploy && agent.role === "primary";
+      updateEditProfileSummary();
+      renderEditToolPicker(agent.tools || []);
+      syncEditToolPicker();
+      syncEditTerminal();
+      setOpen("team");
+      setHiringMode(true, "Edit teammate");
+      toggleForm(els.editForm, true);
+    } catch (error) {
+      appendSystem(error.message || "Could not open agent settings.");
+    }
+  }
+
+  async function submitEdit(event) {
+    event.preventDefault();
+    const id = state.editingAgentId;
+    if (!id) return;
+    const toolMode = (document.querySelector('input[name="edit-tools"]:checked') || {}).value || "preset";
+    let tools = toolMode;
+    if (toolMode === "choose") {
+      tools = Array.from(els.editToolPicker.querySelectorAll('input[type="checkbox"]:checked')).map((box) => box.value);
+    }
+    const deploy = (document.querySelector('input[name="edit-deploy"]:checked') || {}).value || "none";
+    const terminal = els.editTerminal ? els.editTerminal.value : "";
+    try {
+      await json("/api/agents/update", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          id,
+          name: els.editName ? els.editName.value.trim() : "",
+          profile: els.editProfile ? els.editProfile.value : "",
+          prompt: els.editPrompt ? els.editPrompt.value : "",
+          tools,
+          model: els.editModel ? els.editModel.value : "",
+        }),
+      });
+      const settings = await json(`/api/agents/${encodeURIComponent(id)}/settings`).catch(() => null);
+      const canStation = settings && settings.agent && (settings.agent.can_deploy || settings.agent.can_undeploy);
+      const currentDeploy = settings && settings.agent && settings.agent.deployment_terminal;
+      if (canStation) {
+        if (deploy === "none" && currentDeploy) {
+          await json("/api/station", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id, undeploy: true }),
+          });
+        } else if (deploy === "terminal" && terminal && terminal !== currentDeploy) {
+          await json("/api/station", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id, terminal }),
+          });
+        }
+      }
+      setHiringMode(false);
+      toggleForm(els.editForm, false);
+      await loadRoster();
+      if (state.hireOptions) await loadHireOptions().catch(() => {});
+      renderAll();
+    } catch (error) {
+      appendSystem(error.message || "Could not save those settings.");
+    }
+  }
+
+  document.querySelectorAll('input[name="theme"]').forEach((input) => {
+    input.addEventListener("change", () => {
+      if (input.checked) saveTheme(input.value);
+    });
+  });
+  if (els.messagesSeen) els.messagesSeen.addEventListener("click", () => actMessage("seen"));
+  if (els.messagesClear) els.messagesClear.addEventListener("click", () => actMessage("clear"));
+  if (els.sessionEditSave) els.sessionEditSave.addEventListener("click", saveSessionMembers);
+  if (els.sessionEditCancel) els.sessionEditCancel.addEventListener("click", () => {
+    if (els.sessionEdit) els.sessionEdit.hidden = true;
+  });
+  if (els.editCancel) els.editCancel.addEventListener("click", () => {
+    setHiringMode(false);
+    toggleForm(els.editForm, false);
+  });
+  if (els.editForm) els.editForm.addEventListener("submit", submitEdit);
+  if (els.editProfile) {
+    els.editProfile.addEventListener("change", () => {
+      updateEditProfileSummary();
+      renderEditToolPicker();
+      syncEditToolPicker();
+    });
+  }
+  document.querySelectorAll('input[name="edit-tools"]').forEach((input) => {
+    input.addEventListener("change", () => {
+      if (input.value === "choose") renderEditToolPicker();
+      syncEditToolPicker();
+    });
+  });
+  document.querySelectorAll('input[name="edit-deploy"]').forEach((input) => {
+    input.addEventListener("change", syncEditTerminal);
+  });
+
 
   start();
 })();

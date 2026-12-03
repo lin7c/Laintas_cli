@@ -465,6 +465,92 @@ def create_terminal(body: dict) -> tuple[int, object]:
     return _bridge_request("POST", "/api/local-term", body or {}, timeout=30.0)
 
 
+def get_agent_settings(agent_id: str) -> tuple[int, object]:
+    quoted = urllib.parse.quote(agent_id, safe="")
+    return _bridge_request("GET", f"/api/agents/{quoted}/settings")
+
+
+def update_agent(body: dict) -> tuple[int, object]:
+    return _bridge_request("POST", "/api/local-agent-update", body or {}, timeout=30.0)
+
+
+def station_agent(body: dict) -> tuple[int, object]:
+    return _bridge_request("POST", "/api/local-station", body or {}, timeout=30.0)
+
+
+def list_modes() -> tuple[int, object]:
+    return _bridge_request("GET", "/api/local-modes")
+
+
+def set_mode(body: dict) -> tuple[int, object]:
+    return _bridge_request("POST", "/api/local-modes", body or {})
+
+
+def list_messages() -> tuple[int, object]:
+    return _bridge_request("GET", "/api/local-messages")
+
+
+def act_message(body: dict) -> tuple[int, object]:
+    return _bridge_request("POST", "/api/local-messages", body or {})
+
+
+def list_approvals() -> tuple[int, object]:
+    return _bridge_request("GET", "/api/local-approvals")
+
+
+def send_approval(body: dict) -> tuple[int, object]:
+    cfg = _target_config()
+    agent_id = chat_agent_id(cfg) or cfg.get("agent_id") or "primary"
+    req_id = f"com-appr-{secrets.token_hex(8)}"
+    payload = {
+        "targetReqId": body.get("targetReqId") or body.get("target") or "",
+        "decision": body.get("decision") or "reject",
+        "feedback": body.get("feedback") or "",
+    }
+    status, result = _bridge_request(
+        "POST", f"/api/agents/{urllib.parse.quote(agent_id, safe='')}/send",
+        {"kind": "approval-response", "reqId": req_id, "payload": payload},
+    )
+    if isinstance(result, dict) and result.get("ok"):
+        result["reqId"] = result.get("reqId") or req_id
+    return status, result
+
+
+def appearance_file() -> Path:
+    return state_dir() / "appearance.json"
+
+
+def load_appearance() -> dict:
+    path = appearance_file()
+    theme = "light"
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                theme = str(data.get("theme") or "light").strip().lower()
+        except (OSError, ValueError):
+            theme = "light"
+    if theme not in {"light", "dark"}:
+        theme = "light"
+    return {"theme": theme}
+
+
+def save_appearance(theme: str) -> dict:
+    theme = str(theme or "light").strip().lower()
+    if theme not in {"light", "dark"}:
+        raise ValueError("theme must be light or dark")
+    record = {"theme": theme}
+    path = appearance_file()
+    tmp = path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+    return record
+
+
 def send_chat(message: str) -> tuple[int, object]:
     cfg = _target_config()
     agent_id = chat_agent_id(cfg)
@@ -751,6 +837,21 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, PRESETS)
         if path == "/api/roles":
             return self._json(200, {"roles": list_roles()})
+        if path == "/api/appearance":
+            return self._json(200, load_appearance())
+        if path == "/api/modes":
+            status, payload = list_modes()
+            return self._json(status, payload)
+        if path == "/api/messages":
+            status, payload = list_messages()
+            return self._json(status, payload)
+        if path == "/api/approvals":
+            status, payload = list_approvals()
+            return self._json(status, payload)
+        if path.startswith("/api/agents/") and path.endswith("/settings"):
+            agent_id = path[len("/api/agents/"):-len("/settings")]
+            status, payload = get_agent_settings(agent_id)
+            return self._json(status, payload)
         if path == "/api/hire-options":
             return self._json(200, list_hire_options())
         if path.startswith("/api/terminals/") and path.endswith("/snapshot"):
@@ -802,6 +903,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(400, {"error": "id is required"})
             status, payload = switch_session(session_id)
             return self._json(status, payload)
+        if path == "/api/appearance":
+            try:
+                record = save_appearance(body.get("theme"))
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            return self._json(200, {"ok": True, **record})
+        if path == "/api/modes":
+            status, payload = set_mode(body)
+            return self._json(status, payload)
+        if path == "/api/messages":
+            status, payload = act_message(body)
+            return self._json(status, payload)
+        if path == "/api/approval":
+            status, payload = send_approval(body)
+            return self._json(status, payload)
+        if path == "/api/agents/update":
+            status, payload = update_agent(body)
+            return self._json(status, payload)
+        if path == "/api/station":
+            status, payload = station_agent(body)
+            return self._json(status, payload)
         if path == "/api/sessions/close":
             user = str(body.get("user") or body.get("id") or "").strip()
             if not user or user == _HOST_SESSION:
@@ -823,6 +945,7 @@ class Handler(BaseHTTPRequestHandler):
             "host_bridge_configured": bool(host["url"] and host["token"]),
             "app_bridge_configured": bool(app["url"] and app["token"]),
             "presets": PRESETS,
+            "appearance": load_appearance(),
         }
 
     def _decorate_roster(self, roster: dict) -> dict:
