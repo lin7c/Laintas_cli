@@ -782,7 +782,7 @@ button:focus-visible, input:focus-visible {
 }
 .team-panel.is-hiring {
   width: min(520px, calc(100% - 32px));
-  max-height: min(84vh, 760px);
+  max-height: min(88vh, 820px);
   overflow: auto;
 }
 .team-panel.is-hiring > .hint,
@@ -799,7 +799,7 @@ button:focus-visible, input:focus-visible {
   display: none;
 }
 
-.hire-form { gap: 14px; }
+.hire-form { gap: 10px; }
 .hire-form-head h3 {
   margin: 0 0 4px;
   font-size: 14px;
@@ -809,8 +809,8 @@ button:focus-visible, input:focus-visible {
 .hire-section {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding-top: 10px;
+  gap: 5px;
+  padding-top: 8px;
   border-top: 1px solid var(--line);
   animation: msg-in 180ms cubic-bezier(.22,.7,.25,1) both;
 }
@@ -825,7 +825,7 @@ button:focus-visible, input:focus-visible {
 .field-hint, .hire-profile-desc {
   margin: 0;
   font-size: 12px;
-  line-height: 1.45;
+  line-height: 1.4;
   color: var(--muted);
 }
 .hire-profile-desc { margin-top: 2px; }
@@ -838,7 +838,7 @@ button:focus-visible, input:focus-visible {
   font-size: 13px;
   line-height: 1.45;
   resize: vertical;
-  min-height: 5.5em;
+  min-height: 4.4em;
 }
 .hire-fieldset {
   border: 0;
@@ -872,7 +872,7 @@ button:focus-visible, input:focus-visible {
 }
 .tool-picker {
   margin-top: 4px;
-  max-height: 240px;
+  max-height: 200px;
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: 12px;
@@ -919,8 +919,13 @@ button:focus-visible, input:focus-visible {
 .tool-item input { margin: 3px 0 0; accent-color: var(--ink); }
 .tool-item span { color: var(--ink); }
 .hire-form .create-actions {
-  padding-top: 4px;
+  position: sticky;
+  bottom: -10px;
+  z-index: 2;
+  margin-top: 4px;
+  padding: 10px 6px 10px;
   border-top: 1px solid var(--line);
+  background: #fff;
 }
 .hire-form .create-actions button[type="submit"] {
   border: 0;
