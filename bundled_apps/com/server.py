@@ -411,6 +411,34 @@ def chat_agent_id(cfg: dict | None = None) -> str:
     return str(cfg.get("agent_id") or "primary")
 
 
+
+def list_roles() -> list[dict]:
+    try:
+        status, body = _bridge_request("GET", "/api/local-roles", timeout=8.0)
+        if status == 200 and isinstance(body, dict) and isinstance(body.get("roles"), list):
+            return body["roles"]
+    except Exception:
+        pass
+    try:
+        import agent_roles
+        return [{
+            "id": role.name,
+            "name": role.name,
+            "title": getattr(role, "title", "") or role.name,
+            "description": getattr(role, "description", "") or "",
+        } for role in agent_roles.list_roles()]
+    except Exception:
+        return []
+
+
+def hire_agent(body: dict) -> tuple[int, object]:
+    return _bridge_request("POST", "/api/local-hire", body or {}, timeout=30.0)
+
+
+def create_terminal(body: dict) -> tuple[int, object]:
+    return _bridge_request("POST", "/api/local-term", body or {}, timeout=30.0)
+
+
 def send_chat(message: str) -> tuple[int, object]:
     cfg = _target_config()
     agent_id = chat_agent_id(cfg)
@@ -695,6 +723,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(status, body)
         if path == "/api/presets":
             return self._json(200, PRESETS)
+        if path == "/api/roles":
+            return self._json(200, {"roles": list_roles()})
         if path.startswith("/api/terminals/") and path.endswith("/snapshot"):
             name = urllib.parse.unquote(path[len("/api/terminals/"):-len("/snapshot")])
             status, body = read_snapshot(name)
@@ -714,6 +744,12 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(message, str) or not message.strip():
                 return self._json(400, {"error": "message must be a non-empty string"})
             status, payload = send_chat(message.strip())
+            return self._json(status, payload)
+        if path == "/api/agents":
+            status, payload = hire_agent(body)
+            return self._json(status, payload)
+        if path == "/api/terminals":
+            status, payload = create_terminal(body)
             return self._json(status, payload)
         if path == "/api/avatars/assign":
             agent_id = str(body.get("agent_id") or "").strip()

@@ -12,6 +12,8 @@
     editingAvatar: null,
     availableAgents: [],
     chatAgentId: "primary",
+    roles: [],
+    memberIds: ["primary"],
     seq: 0,
     streaming: null,
     presets: { styles: [], labels: LABELS, style_labels: {} },
@@ -34,6 +36,17 @@
     sessionNew: document.getElementById("session-new"),
     sessionUser: document.getElementById("session-user"),
     sessionMembers: document.getElementById("session-members"),
+    sessionMembersToggle: document.getElementById("session-members-toggle"),
+    sessionMembersSummary: document.getElementById("session-members-summary"),
+    hireOpen: document.getElementById("hire-open"),
+    hireForm: document.getElementById("hire-form"),
+    hireName: document.getElementById("hire-name"),
+    hireProfile: document.getElementById("hire-profile"),
+    hireCancel: document.getElementById("hire-cancel"),
+    termOpen: document.getElementById("term-open"),
+    termForm: document.getElementById("term-form"),
+    termName: document.getElementById("term-name"),
+    termCancel: document.getElementById("term-cancel"),
     termTabs: document.getElementById("term-tabs"),
     termOutput: document.getElementById("term-output"),
     termMeta: document.getElementById("term-meta"),
@@ -115,26 +128,57 @@
   }
 
   function setOpen(name) {
-    state.open = name || null;
+    const next = name || null;
+    const prev = state.open;
+    state.open = next;
     const any = Boolean(state.open);
-    els.overlay.hidden = !any;
+    if (any) els.overlay.hidden = false;
     Object.entries(panels).forEach(([key, node]) => {
-      node.hidden = state.open !== key;
+      const shouldOpen = state.open === key;
+      if (shouldOpen) {
+        node.hidden = false;
+        requestAnimationFrame(() => {
+          positionPanel(key);
+          node.classList.add("is-open");
+        });
+      } else if (node.classList.contains("is-open") || (prev === key && !node.hidden)) {
+        node.classList.remove("is-open");
+        window.setTimeout(() => {
+          if (state.open !== key) node.hidden = true;
+          if (!state.open) els.overlay.hidden = true;
+        }, 200);
+      } else {
+        node.hidden = true;
+      }
     });
+    if (!any && !(prev && panels[prev])) els.overlay.hidden = true;
     Object.entries(triggers).forEach(([key, node]) => {
       node.setAttribute("aria-expanded", String(state.open === key));
     });
     if (state.open === "workspace") refreshSnapshot();
     if (state.open === "session") loadSessions().then(renderSessions).catch(() => renderSessions());
-    if (state.open) {
-      requestAnimationFrame(() => positionPanel(state.open));
+    if (state.open) requestAnimationFrame(() => positionPanel(state.open));
+  }
+
+  function setAvatarSrc(img, url, presentation) {
+    if (!img) return;
+    const current = img.getAttribute("src") || "";
+    if (presentation) {
+      const wrap = img.closest(".av, .msg-av, .team-card, .member-card");
+      if (wrap) wrap.dataset.presentation = presentation;
     }
+    if (current === url) return;
+    img.classList.add("is-swapping");
+    window.setTimeout(() => {
+      img.src = url;
+      img.classList.remove("is-swapping");
+    }, 80);
   }
 
   function refreshThreadAvatars() {
     document.querySelectorAll(".msg-av img[data-agent-id]").forEach((img) => {
       const agent = byId(img.getAttribute("data-agent-id"));
-      if (agent) img.src = avatarUrl(agent, presentationOf(agent));
+      if (agent) setAvatarSrc(img, avatarUrl(agent, presentationOf(agent)), presentationOf(agent));
     });
   }
 
@@ -147,6 +191,7 @@
       const img = document.createElement("img");
       img.alt = agentLabel(agent);
       img.src = avatarUrl(agent, presentationOf(agent));
+      wrap.dataset.presentation = presentationOf(agent);
       wrap.appendChild(img);
       els.stack.appendChild(wrap);
     });
@@ -351,6 +396,89 @@
       .replace(/"/g, "&quot;");
   }
 
+  function stripTrailingDone(value) {
+    return String(value || "")
+      .replace(/\n(?:done|complete|finished|ok)\s*$/i, "")
+      .replace(/^(?:done|complete|finished|ok)\s*$/i, "")
+      .trimEnd();
+  }
+
+  function isGenericStatus(value) {
+    return /^(?:done|complete|finished|ok|success)$/i.test(String(value || "").trim());
+  }
+
+  function inlineMarkdown(escaped) {
+    return escaped
+      .replace(/`([^`]+)`/g, "<code>$1</code>")
+      .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+      .replace(/(^|[\s(])\*([^*]+)\*(?=$|[\s).,!?])/g, "$1<em>$2</em>")
+      .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  }
+
+  function renderMarkdown(source) {
+    const text = stripTrailingDone(source);
+    if (!text) return "";
+    const blocks = [];
+    const parts = text.split(/(```[\w-]*\n[\s\S]*?```)/);
+    parts.forEach((part) => {
+      const fence = part.match(/^```([\w-]*)\n([\s\S]*?)```$/);
+      if (fence) {
+        blocks.push(`<pre><code>${escapeText(fence[2].replace(/\n$/, ""))}</code></pre>`);
+        return;
+      }
+      const chunks = part.split(/\n{2,}/);
+      chunks.forEach((chunk) => {
+        const lines = chunk.split("\n");
+        const list = lines.length && lines.every((line) => /^\s*(?:[-*] |\d+\. )/.test(line));
+        if (list) {
+          const ordered = /^\s*\d+\. /.test(lines[0]);
+          const items = lines.map((line) => `<li>${inlineMarkdown(escapeText(line.replace(/^\s*(?:[-*] |\d+\. )/, "")))}</li>`).join("");
+          blocks.push(ordered ? `<ol>${items}</ol>` : `<ul>${items}</ul>`);
+          return;
+        }
+        const html = inlineMarkdown(escapeText(chunk)).replace(/\n/g, "<br>");
+        if (html.trim()) blocks.push(`<p>${html}</p>`);
+      });
+    });
+    return blocks.join("");
+  }
+
+  function fillBubble(bubble, text, { markdown = true } = {}) {
+    const cleaned = stripTrailingDone(text);
+    bubble.dataset.raw = cleaned;
+    if (markdown) {
+      bubble.classList.add("md");
+      bubble.innerHTML = renderMarkdown(cleaned);
+    } else {
+      bubble.classList.remove("md");
+      bubble.textContent = cleaned;
+    }
+  }
+
+  function attachActions(row) {
+    if (row.querySelector(".msg-actions")) return;
+    const tools = document.createElement("div");
+    tools.className = "msg-actions";
+    const copy = document.createElement("button");
+    copy.type = "button";
+    copy.textContent = "Copy";
+    copy.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const bubble = row.querySelector(".bubble");
+      const raw = (bubble && (bubble.dataset.raw || bubble.innerText || bubble.textContent)) || "";
+      try {
+        await navigator.clipboard.writeText(raw);
+        copy.textContent = "Copied";
+        window.setTimeout(() => { copy.textContent = "Copy"; }, 1200);
+      } catch (_) {
+        copy.textContent = "Copy failed";
+        window.setTimeout(() => { copy.textContent = "Copy"; }, 1200);
+      }
+    });
+    tools.appendChild(copy);
+    row.appendChild(tools);
+  }
+
   function snapshotText(data) {
     if (!data) return "";
     if (typeof data.output === "string") return data.output;
@@ -401,16 +529,17 @@
     state.seq = 0;
   }
 
-  function appendMessage({ role, name, agent, text, time, pending, id }) {
+  function appendMessage({ role, name, agent, text, time, pending, id, kind, failed }) {
     clearEmpty();
     const row = document.createElement("div");
     row.className = "msg " + (role === "user" ? "user" : "agent");
     if (pending) row.className += " pending";
+    if (failed || kind === "turn_failed") row.className += " is-failed";
     if (id) row.dataset.id = id;
     const when = time || new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     if (role === "user") {
       row.innerHTML = `<div><div class="bubble"></div></div>`;
-      row.querySelector(".bubble").textContent = text;
+      fillBubble(row.querySelector(".bubble"), text, { markdown: false });
     } else {
       const src = agent ? avatarUrl(agent, presentationOf(agent)) : "/avatars/preset/char-1/idle.png";
       row.innerHTML = `
@@ -421,19 +550,21 @@
         </div>`;
       row.querySelector("strong").textContent = name || agentLabel(agent);
       row.querySelector(".meta span").textContent = when;
-      row.querySelector(".bubble").textContent = text;
+      fillBubble(row.querySelector(".bubble"), text, { markdown: true });
     }
+    attachActions(row);
     els.thread.appendChild(row);
     els.thread.parentElement.scrollTop = els.thread.parentElement.scrollHeight;
     return row;
   }
 
   function appendSystem(text) {
+    if (!text || isGenericStatus(text)) return;
     clearEmpty();
     const row = document.createElement("div");
     row.className = "msg system";
     row.innerHTML = `<div class="bubble"></div>`;
-    row.querySelector(".bubble").textContent = text;
+    fillBubble(row.querySelector(".bubble"), text, { markdown: false });
     els.thread.appendChild(row);
   }
 
@@ -461,29 +592,62 @@
     return data;
   }
 
+  function selectedMemberIds() {
+    if (state.memberIds && state.memberIds.length) return state.memberIds.slice();
+    return ["primary"];
+  }
+
+  function updateMemberSummary() {
+    const ids = selectedMemberIds();
+    if (els.sessionMembersSummary) {
+      els.sessionMembersSummary.textContent = ids.length === 1 && ids[0] === "primary"
+        ? "Includes primary only"
+        : `Includes ${ids.join(", ")}`;
+    }
+    if (els.sessionMembersToggle) {
+      els.sessionMembersToggle.textContent = els.sessionMembers && !els.sessionMembers.hidden
+        ? "Hide teammates"
+        : "Add teammates";
+    }
+  }
+
   function renderMemberPicks() {
     if (!els.sessionMembers) return;
     const agents = state.availableAgents.length ? state.availableAgents : state.agents;
-    const previous = new Set(
-      Array.from(els.sessionMembers.querySelectorAll("input:checked")).map((node) => node.value)
-    );
+    const selected = new Set(selectedMemberIds());
     els.sessionMembers.innerHTML = "";
     agents.forEach((agent) => {
       const id = agent.id || agent.name;
       if (!id) return;
-      const label = document.createElement("label");
-      label.className = "member-pick";
-      const box = document.createElement("input");
-      box.type = "checkbox";
-      box.name = "member";
-      box.value = id;
-      if (previous.has(id) || (!previous.size && id === "primary")) box.checked = true;
-      label.appendChild(box);
-      const text = document.createElement("span");
-      text.textContent = id;
-      label.appendChild(text);
-      els.sessionMembers.appendChild(label);
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "member-card" + (selected.has(id) ? " is-selected" : "");
+      button.dataset.id = id;
+      const full = byId(id) || agent;
+      const img = document.createElement("img");
+      img.alt = "";
+      img.src = avatarUrl(full, presentationOf(full) || "idle");
+      button.appendChild(img);
+      const meta = document.createElement("span");
+      meta.className = "meta";
+      meta.innerHTML = "<strong></strong><span></span>";
+      meta.querySelector("strong").textContent = id;
+      meta.querySelector("span").textContent = agentRole(full) || "Teammate";
+      button.appendChild(meta);
+      button.addEventListener("click", () => {
+        const current = new Set(selectedMemberIds());
+        if (current.has(id)) {
+          if (current.size === 1) return;
+          current.delete(id);
+        } else {
+          current.add(id);
+        }
+        state.memberIds = Array.from(current);
+        renderMemberPicks();
+      });
+      els.sessionMembers.appendChild(button);
     });
+    updateMemberSummary();
   }
 
   async function loadTranscript() {
@@ -499,6 +663,8 @@
           name: role === "agent" ? agentLabel(agent || { name: "primary" }) : "You",
           agent,
           text: item.content,
+          kind: item.kind,
+          failed: item.kind === "turn_failed",
         });
       });
     } catch (_) {
@@ -549,7 +715,16 @@
     }
   }
 
+  async function reloadTranscriptSoft() {
+    const seq = state.seq;
+    els.thread.innerHTML = "";
+    state.streaming = null;
+    await loadTranscript();
+    state.seq = seq;
+  }
+
   function handleEvents(events) {
+    let finished = false;
     (events || []).forEach((event) => {
       const type = event.type;
       if (type === "ai_stream") {
@@ -563,22 +738,29 @@
             id: event.reqId,
           });
         }
-        state.streaming.querySelector(".bubble").textContent += event.content || "";
+        const bubble = state.streaming.querySelector(".bubble");
+        const next = (bubble.dataset.raw || "") + (event.content || "");
+        fillBubble(bubble, next, { markdown: true });
         els.thread.parentElement.scrollTop = els.thread.parentElement.scrollHeight;
       } else if (type === "ai_end") {
+        if (state.streaming) {
+          const bubble = state.streaming.querySelector(".bubble");
+          fillBubble(bubble, bubble.dataset.raw || bubble.textContent || "", { markdown: true });
+        }
         state.streaming = null;
       } else if (type === "final") {
         const meta = event.meta || {};
-        const text = (meta.summary || event.content || "").trim();
+        const text = stripTrailingDone(meta.summary || event.content || "");
         if (state.streaming) {
-          if (text && !state.streaming.querySelector(".bubble").textContent.trim()) {
-            state.streaming.querySelector(".bubble").textContent = text;
+          const bubble = state.streaming.querySelector(".bubble");
+          if (text && !isGenericStatus(text) && !(bubble.dataset.raw || "").trim()) {
+            fillBubble(bubble, text, { markdown: true });
+          } else {
+            fillBubble(bubble, bubble.dataset.raw || bubble.textContent || "", { markdown: true });
           }
           state.streaming = null;
-        } else if (text && meta.status && meta.status !== "success") {
-          appendSystem(text);
-        } else if (text) {
-          const already = text && Array.from(els.thread.querySelectorAll(".bubble")).some((node) => node.textContent === text);
+        } else if (text && !isGenericStatus(text) && meta.status === "success") {
+          const already = Array.from(els.thread.querySelectorAll(".bubble")).some((node) => (node.dataset.raw || node.textContent) === text);
           if (!already) {
             const agent = primaryAgent();
             appendMessage({
@@ -589,8 +771,10 @@
             });
           }
         }
+        finished = true;
       }
     });
+    if (finished) reloadTranscriptSoft().catch(() => {});
   }
 
   async function poll() {
@@ -656,11 +840,107 @@
     if (state.open) positionPanel(state.open);
   });
 
+
+  if (els.sessionMembersToggle) {
+    els.sessionMembersToggle.addEventListener("click", (event) => {
+      event.preventDefault();
+      const open = els.sessionMembers.hidden;
+      els.sessionMembers.hidden = !open;
+      els.sessionMembersToggle.setAttribute("aria-expanded", String(open));
+      if (open) renderMemberPicks();
+      else updateMemberSummary();
+      if (state.open === "session") positionPanel("session");
+    });
+  }
+
+  async function loadRoles() {
+    try {
+      const data = await json("/api/roles");
+      state.roles = data.roles || [];
+    } catch (_) {
+      state.roles = [];
+    }
+    if (!els.hireProfile) return;
+    const current = els.hireProfile.value;
+    els.hireProfile.innerHTML = "";
+    const general = document.createElement("option");
+    general.value = "";
+    general.textContent = "General";
+    els.hireProfile.appendChild(general);
+    state.roles.forEach((role) => {
+      const option = document.createElement("option");
+      option.value = role.id || role.name;
+      option.textContent = role.title || role.name;
+      els.hireProfile.appendChild(option);
+    });
+    if (current) els.hireProfile.value = current;
+  }
+
+  function toggleForm(form, open) {
+    if (!form) return;
+    form.hidden = !open;
+    if (open) {
+      const first = form.querySelector("input, select");
+      if (first) first.focus();
+    }
+    if (state.open) positionPanel(state.open);
+  }
+
+  if (els.hireOpen) els.hireOpen.addEventListener("click", () => toggleForm(els.hireForm, true));
+  if (els.hireCancel) els.hireCancel.addEventListener("click", () => toggleForm(els.hireForm, false));
+  if (els.termOpen) els.termOpen.addEventListener("click", () => toggleForm(els.termForm, true));
+  if (els.termCancel) els.termCancel.addEventListener("click", () => toggleForm(els.termForm, false));
+
+  if (els.hireForm) {
+    els.hireForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const name = els.hireName.value.trim();
+      if (!name) return;
+      try {
+        await json("/api/agents", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name, profile: els.hireProfile.value || "" }),
+        });
+        els.hireName.value = "";
+        toggleForm(els.hireForm, false);
+        await loadRoster();
+        await loadSessions();
+        renderAll();
+      } catch (error) {
+        appendSystem(error.message || "Could not hire that teammate.");
+      }
+    });
+  }
+
+  if (els.termForm) {
+    els.termForm.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const name = els.termName.value.trim();
+      if (!name) return;
+      try {
+        await json("/api/terminals", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ name }),
+        });
+        els.termName.value = "";
+        toggleForm(els.termForm, false);
+        state.activeTerminal = name;
+        await loadRoster();
+        renderAll();
+        if (state.open === "workspace") refreshSnapshot();
+      } catch (error) {
+        appendSystem(error.message || "Could not create that terminal.");
+      }
+    });
+  }
+
   els.sessionNew.addEventListener("submit", async (event) => {
     event.preventDefault();
     const user = els.sessionUser.value.trim();
     if (!user) return;
-    const agentIds = Array.from(els.sessionMembers.querySelectorAll("input:checked")).map((node) => node.value);
+    const agentIds = selectedMemberIds();
     if (!agentIds.length) {
       appendSystem("Choose at least one teammate for the new session.");
       return;
@@ -672,6 +952,10 @@
         body: JSON.stringify({ id: user, title: user, agent_ids: agentIds }),
       });
       els.sessionUser.value = "";
+      state.memberIds = ["primary"];
+      if (els.sessionMembers) els.sessionMembers.hidden = true;
+      if (els.sessionMembersToggle) els.sessionMembersToggle.setAttribute("aria-expanded", "false");
+      updateMemberSummary();
       clearThread();
       state.activeTerminal = null;
       await loadSessions();
@@ -721,6 +1005,9 @@
       if (!boot.host_bridge_configured) {
         appendSystem("The parent team is not connected. Restart com from the parent CLI to publish primary, scout, foreman, and the existing terminal tree.");
       }
+    } catch (_) {}
+    try {
+      await loadRoles();
     } catch (_) {}
     try {
       await loadSessions();

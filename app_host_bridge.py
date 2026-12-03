@@ -201,6 +201,193 @@ def _terminal_output(name: str) -> tuple[Optional[str], Optional[str]]:
     return text, None
 
 
+
+def refresh_host_session(registry=None) -> dict:
+    """Attach the official account login to the host agent registry.
+
+    ``laintas-cli --launch-app`` does not call AgentRegistry.register(), so
+    a remote chat would otherwise run with empty credentials even when the
+    parent account already has a valid official session on disk.
+    """
+    registry = registry if registry is not None else find_agent_registry()
+    loaded = None
+    try:
+        import laintas_cli
+        loaded = laintas_cli.load_session()
+    except Exception:
+        loaded = None
+    if registry is not None and isinstance(loaded, dict) and loaded.get("userId"):
+        registry._session = loaded
+    if isinstance(loaded, dict) and loaded.get("userId"):
+        return loaded
+    current = getattr(registry, "_session", None) if registry is not None else None
+    return current if isinstance(current, dict) else {}
+
+
+def list_hire_roles() -> list[dict]:
+    try:
+        import agent_roles
+    except Exception:
+        return []
+    roles = []
+    for role in agent_roles.list_roles():
+        roles.append({
+            "id": role.name,
+            "name": role.name,
+            "title": getattr(role, "title", "") or role.name,
+            "description": getattr(role, "description", "") or "",
+        })
+    return roles
+
+
+def hire_host_agent(body: dict) -> tuple[int, dict]:
+    """Hire through the existing /hire path: register_agent + persistence."""
+    name = str((body or {}).get("name") or "").strip()
+    profile = str((body or {}).get("profile") or (body or {}).get("role") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name):
+        return 400, {"error": "name may contain letters, numbers, dot, underscore, and hyphen (max 64)"}
+    try:
+        import agent_loop as runtime
+        import agent_persistence
+        import laintas_cli as cli
+    except Exception as exc:
+        return 503, {"error": f"host hire path is unavailable: {exc}"}
+    if runtime.get_agent(name) is not None:
+        return 409, {"error": f"Agent '{name}' already exists."}
+    parts = [name]
+    if profile:
+        parts += ["--profile", profile]
+    try:
+        hire_name, employee_profile, hire_options = cli._parse_hire_profile(parts)
+    except Exception as exc:
+        return 400, {"error": str(exc)}
+    owner = runtime.get_current_agent() or runtime.get_agent("primary")
+    home_terminal = runtime.agent_scope_terminal(owner) if owner else "term0"
+    home_terminal = home_terminal or "term0"
+    requested = str(hire_options.get("terminal") or (body or {}).get("terminal") or "").strip()
+    if requested.lower() in {"current", "here"}:
+        requested = home_terminal
+    if requested == home_terminal:
+        return 400, {"error": "A newly hired agent cannot be deployed directly into the current terminal."}
+    try:
+        agent_info = runtime.register_agent(
+            name=hire_name, depth=1, role="pool",
+            parent_id=owner.id if owner else None,
+            profile=employee_profile, replace_existing=False)
+    except ValueError as exc:
+        return 400, {"error": str(exc)}
+    agent_info.state["_persisted_employee"] = True
+    agent_info.home_terminal = home_terminal
+    agent_info.parent_terminal = home_terminal
+    if (not agent_info.profile.prompt.strip()
+            and not agent_info.profile.specialist_role):
+        agent_info.profile.prompt = (
+            f"You are {agent_info.name}, a hired employee of this project. "
+            f"You are registered under terminal {home_terminal}. Use only your "
+            "assigned capabilities, work only on explicit assignments, and "
+            "report concrete results to the manager."
+        )
+    if requested and not runtime.station_agent(agent_info.id, requested):
+        runtime.unregister_agent(agent_info.id, delete_persisted=True)
+        return 409, {"error": f"Could not deploy agent '{agent_info.id}' to terminal '{requested}'."}
+    agent_persistence.save_agent_state(agent_info)
+    return 200, {
+        "ok": True,
+        "agent": {
+            "id": agent_info.id,
+            "name": agent_info.name,
+            "role": agent_info.role,
+            "title": getattr(agent_info.profile, "title", "") or "",
+            "home_terminal": agent_info.home_terminal,
+            "stationed_terminal": agent_info.stationed_terminal,
+        },
+    }
+
+
+def create_host_terminal(body: dict) -> tuple[int, dict]:
+    """Create a sub-terminal through the existing /term <name> path."""
+    name = str((body or {}).get("name") or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", name) or name.lower() == "term0":
+        return 400, {"error": "Use letters, numbers, dot, underscore, or hyphen; term0 is reserved."}
+    try:
+        import agent_loop as runtime
+        import laintas_cli as cli
+        import terminal_link
+        from terminal_link_runtime import LinkedTerminal
+    except Exception as exc:
+        return 503, {"error": f"host terminal path is unavailable: {exc}"}
+    existing = runtime.get_terminal(name)
+    if (existing and existing.session and not isinstance(existing.session, LinkedTerminal)
+            and not existing.session.is_alive()):
+        runtime.unregister_terminal(name)
+        existing = None
+    if existing is not None:
+        return 409, {"error": f"Terminal '{name}' already exists."}
+    service = None
+    invitation = None
+    try:
+        terminal_link.check_terminal_creation()
+        try:
+            service = terminal_link.get_service()
+        except terminal_link.LinkError:
+            if terminal_link._service is not None:
+                raise
+        if service is not None:
+            owner = runtime.get_current_agent() or runtime.get_agent("primary")
+            instance, invitation = service.prepare_created(name, owner.id if owner else "")
+    except Exception as exc:
+        return 400, {"error": str(exc)}
+    registry = find_agent_registry()
+    parent_identity = (
+        (getattr(registry, "terminal_meta", None) or {}).get("name")
+        if registry and getattr(registry, "depth", 0) > 0 else cli._LOCAL_TERMINAL_NAME
+    ) or cli._LOCAL_TERMINAL_NAME
+    if service is not None:
+        lain_cmd = cli._build_connected_subterminal_cmd(
+            name,
+            registry.agent_id if registry else None,
+            parent_terminal=parent_identity,
+            depth=cli._REPL_PROCESS_DEPTH + 1,
+            env={"LAINTAS_INSTANCE_ID": instance, "LAINTAS_TERM_INVITE": json.dumps(invitation)},
+        )
+        command = "laintas-cli"
+        kind = "nested_cli"
+    else:
+        lain_cmd = cli.DEFAULT_SHELL
+        command = cli.DEFAULT_SHELL
+        kind = "shell"
+    sub = None
+    try:
+        sub = cli.SubTerminalSession(lain_cmd, use_tmux=False)
+        sub.start()
+        import time as _time
+        _time.sleep(0.1)
+        if not sub.is_alive():
+            raise RuntimeError("Terminal did not start")
+        sub.read_output(timeout=0.1)
+        runtime.register_terminal(
+            sub, command, 0, name=name,
+            parent_terminal="term0",
+            kind=kind)
+        if invitation is not None:
+            runtime.get_terminal(name).link_creation_id = invitation["id"]
+    except BaseException as exc:
+        if sub is not None:
+            try:
+                sub.close()
+            except Exception:
+                pass
+        if service is not None:
+            try:
+                service.release(name)
+            except Exception:
+                pass
+        if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+            raise
+        return 502, {"error": f"Could not create terminal '{name}': {exc}"}
+    return 200, {"ok": True, "terminal": {"name": name, "kind": kind, "parent_terminal": "term0"}}
+
+
 def _roster_payload() -> dict:
     try:
         import agent_loop as runtime
@@ -306,6 +493,8 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query)
         if path == "/api/local-roster":
             return self._json(200, _roster_payload())
+        if path == "/api/local-roles":
+            return self._json(200, {"roles": list_hire_roles()})
         if path == "/api/local-transcript":
             agent_id = (qs.get("agent_id") or ["primary"])[0]
             return self._json(200, _transcript_payload(agent_id))
@@ -338,6 +527,12 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/agents/") and path.endswith("/send"):
             agent_id = path[len("/api/agents/"):-len("/send")]
             return self._handle_send(agent_id, self._read_json())
+        if path == "/api/local-hire":
+            status, payload = hire_host_agent(self._read_json())
+            return self._json(status, payload)
+        if path == "/api/local-term":
+            status, payload = create_host_terminal(self._read_json())
+            return self._json(status, payload)
         self._json(404, {"error": "not found"})
 
     def _handle_send(self, agent_id: str, body: dict) -> None:
@@ -349,6 +544,7 @@ class Handler(BaseHTTPRequestHandler):
         kind = body.get("kind") or "chat"
         if kind != "chat":
             return self._json(403, {"error": f"kind '{kind}' is not available on the host bridge"})
+        refresh_host_session(registry)
         req_id = body.get("reqId") or body.get("id") or f"host-{secrets.token_hex(8)}"
         payload = body.get("payload") or {}
         _install_event_intercept(registry)
@@ -398,6 +594,7 @@ def start(registry=None, token: Optional[str] = None, port: int = 0) -> dict:
             _registry = find_agent_registry()
         if _registry is not None:
             _install_event_intercept(_registry)
+            refresh_host_session(_registry)
             if getattr(_registry, "agent_id", None):
                 # Prefer a stable "primary" label for the host team chat.
                 _agent_id = "primary"

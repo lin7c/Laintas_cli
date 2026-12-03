@@ -39,6 +39,21 @@
         </div>
         <p class="hint">Choose a portrait on a teammate. Bindings stay in this app’s state, keyed by agent id.</p>
         <ul class="team-list" id="team-list"></ul>
+        <div class="create-block">
+          <button type="button" class="ghost-btn" id="hire-open">Hire teammate</button>
+          <form class="create-form" id="hire-form" hidden>
+            <label for="hire-name">Name</label>
+            <input id="hire-name" type="text" maxlength="64" placeholder="agent-name" autocomplete="off" pattern="[A-Za-z0-9._-]{1,64}" required>
+            <label for="hire-profile">Profile</label>
+            <select id="hire-profile">
+              <option value="">General</option>
+            </select>
+            <div class="create-actions">
+              <button type="button" class="text-btn" id="hire-cancel">Cancel</button>
+              <button type="submit">Hire</button>
+            </div>
+          </form>
+        </div>
       </div>
 
       <div class="panel session-panel" id="session-panel" hidden role="dialog" aria-label="Sessions">
@@ -50,12 +65,15 @@
         <ul class="session-list" id="session-list"></ul>
         <form class="session-new" id="session-new">
           <label for="session-user">New session</label>
-          <p class="hint compact">Choose at least one teammate from the parent CLI team. A one-agent session shows only that teammate.</p>
           <div class="session-new-row">
             <input id="session-user" type="text" maxlength="64" placeholder="session-name" autocomplete="off" pattern="[A-Za-z0-9._-]{1,64}">
             <button type="submit">Create</button>
           </div>
-          <div class="member-picks" id="session-members"></div>
+          <div class="member-reveal">
+            <p class="chooser-summary" id="session-members-summary">Includes primary only</p>
+            <button type="button" class="text-btn" id="session-members-toggle" aria-expanded="false">Add teammates</button>
+          </div>
+          <div class="member-chooser" id="session-members" hidden></div>
         </form>
       </div>
 
@@ -64,7 +82,18 @@
           <h2>Workspace</h2>
           <button type="button" class="icon-btn close-panel" data-close="workspace" aria-label="Close">×</button>
         </div>
-        <div class="term-tabs" id="term-tabs"></div>
+        <div class="workspace-toolbar">
+          <div class="term-tabs" id="term-tabs"></div>
+          <button type="button" class="ghost-btn compact" id="term-open">New terminal</button>
+        </div>
+        <form class="create-form" id="term-form" hidden>
+          <label for="term-name">Terminal name</label>
+          <div class="session-new-row">
+            <input id="term-name" type="text" maxlength="64" placeholder="terminal-name" autocomplete="off" pattern="[A-Za-z0-9._-]+" required>
+            <button type="submit">Create</button>
+          </div>
+          <button type="button" class="text-btn" id="term-cancel">Cancel</button>
+        </form>
         <div class="term-frame">
           <pre class="term-output" id="term-output">Select a workplace to read its latest output.</pre>
         </div>

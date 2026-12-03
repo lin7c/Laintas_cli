@@ -401,3 +401,27 @@ class ComHttpTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HostBridgeHireTests(unittest.TestCase):
+    def test_hire_rejects_invalid_names(self):
+        import app_host_bridge
+        status, body = app_host_bridge.hire_host_agent({"name": "bad name"})
+        self.assertEqual(status, 400)
+        self.assertIn("name", body["error"].lower())
+
+    def test_term_rejects_reserved_name(self):
+        import app_host_bridge
+        status, body = app_host_bridge.create_host_terminal({"name": "term0"})
+        self.assertEqual(status, 400)
+
+    def test_refresh_host_session_copies_loaded_login(self):
+        import app_host_bridge
+        import types
+        registry = types.SimpleNamespace(_session=None)
+        session = {"userId": "abc", "cookies": {"__Secure-laintas-v2.session_token": "x"}}
+        fake = types.SimpleNamespace(load_session=lambda: session)
+        with mock.patch.dict("sys.modules", {"laintas_cli": fake}):
+            loaded = app_host_bridge.refresh_host_session(registry)
+        self.assertEqual(loaded["userId"], "abc")
+        self.assertEqual(registry._session["userId"], "abc")
