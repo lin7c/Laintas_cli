@@ -14,22 +14,29 @@
 -->
 <style>
 :root{
-  --bg:#f3f4f6;--panel:#ffffff;--panel2:#f7f8fa;--ink:#15171c;--dim:#606774;--faint:#99a0ac;--line:#e3e6eb;--line2:#d3d8df;
-  --accent:#3b6ef5;--accent-soft:#e9effe;--ok:#1f9d63;--cut:#e0464b;--cut-soft:#fdecec;--warn:#c9761a;--warn-soft:#fdf2e3;
+  --bg:#f4f4f5;--panel:#ffffff;--panel2:#ececee;--ink:#09090b;--dim:#52525b;--faint:#a1a1aa;--line:#e4e4e7;--line2:#d4d4d8;
+  --accent:#09090b;--accent-soft:#e9e9ec;--ok:#16a34a;--cut:#dc2626;--cut-soft:#fdecec;--warn:#d97706;--warn-soft:#fdf2e3;
+  scrollbar-color:rgba(9,9,11,.28) transparent;
   --shadow:0 1px 2px rgba(16,24,40,.05),0 1px 3px rgba(16,24,40,.06);
   --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
   color-scheme:light;
 }
 @media (prefers-color-scheme: dark){:root:not([data-helpwo-theme="light"]){
-  --bg:#0e1014;--panel:#161920;--panel2:#1b1f27;--ink:#e8eaef;--dim:#9aa2b0;--faint:#687080;--line:#262b34;--line2:#333946;
-  --accent:#7196ff;--accent-soft:#1b2542;--cut-soft:#3a1c1f;--warn-soft:#382813;--shadow:none;color-scheme:dark;
+  --bg:#09090b;--panel:#101013;--panel2:#17171b;--ink:#fafafa;--dim:#a1a1aa;--faint:#63636b;--line:#1f1f23;--line2:#2c2c31;
+  --accent:#fafafa;--accent-soft:#26262b;--ok:#4ade80;--cut:#f87171;--cut-soft:#3a1c1f;--warn:#fbbf24;--warn-soft:#382813;--shadow:none;color-scheme:dark;
+  scrollbar-color:rgba(250,250,250,.25) transparent;
 }}
 :root[data-helpwo-theme="dark"]{
-  --bg:#0e1014;--panel:#161920;--panel2:#1b1f27;--ink:#e8eaef;--dim:#9aa2b0;--faint:#687080;--line:#262b34;--line2:#333946;
-  --accent:#7196ff;--accent-soft:#1b2542;--cut-soft:#3a1c1f;--warn-soft:#382813;--shadow:none;color-scheme:dark;
+  --bg:#09090b;--panel:#101013;--panel2:#17171b;--ink:#fafafa;--dim:#a1a1aa;--faint:#63636b;--line:#1f1f23;--line2:#2c2c31;
+  --accent:#fafafa;--accent-soft:#26262b;--ok:#4ade80;--cut:#f87171;--cut-soft:#3a1c1f;--warn:#fbbf24;--warn-soft:#382813;--shadow:none;color-scheme:dark;
+  scrollbar-color:rgba(250,250,250,.25) transparent;
+}
+:root[data-helpwo-theme="light"]{
+  --bg:#f4f4f5;--panel:#ffffff;--panel2:#ececee;--ink:#09090b;--dim:#52525b;--faint:#a1a1aa;--line:#e4e4e7;--line2:#d4d4d8;
+  --accent:#09090b;--accent-soft:#e9e9ec;--ok:#16a34a;--cut:#dc2626;--cut-soft:#fdecec;--warn:#d97706;--warn-soft:#fdf2e3;color-scheme:light;
 }
 *{box-sizing:border-box}
-html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:13.5px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:12.5px/1.5 system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
 body{display:flex;flex-direction:column;overflow:hidden}
 button,input,select{font:inherit;color:inherit}
 button{cursor:pointer}
@@ -68,8 +75,8 @@ header.top{flex:none;display:flex;align-items:center;gap:12px;flex-wrap:wrap;pad
 .adv input:disabled{opacity:.55;cursor:not-allowed}
 button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 /* ── three panes ──────────────────────────────────────────────────── */
-.app{flex:1;min-height:0;display:grid;grid-template-columns:250px minmax(0,1fr) 360px;position:relative}
-.app.notree{grid-template-columns:0 minmax(0,1fr) 360px}
+.app{flex:1;min-height:0;display:grid;grid-template-columns:232px minmax(0,1fr) 336px;position:relative}
+.app.notree{grid-template-columns:0 minmax(0,1fr) 336px}
 .pane{min-height:0;overflow:auto}
 nav.tree{background:var(--panel);border-right:1px solid var(--line);display:flex;flex-direction:column}
 .app.notree nav.tree{visibility:hidden;border:0}
@@ -213,6 +220,37 @@ details[open]>summary::before{content:"▾"}
 .toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 14px;border-radius:9px;font-size:13px;opacity:0;transition:opacity .2s;pointer-events:none;z-index:50;max-width:80vw}
 .toast.show{opacity:.96}
 .empty{padding:14px 0;color:var(--dim);font-size:12.5px}
+/* ── console design (2026-11-26): monochrome chrome, colour only in the
+   bands; segmented mono stats; bands as separated tiles on a dotted grid ── */
+header.top{padding:8px 14px;gap:10px}
+.brand h1{font-size:14px;letter-spacing:.01em}
+.stats{gap:0;border:1px solid var(--line2);border-radius:7px;overflow:hidden;background:var(--panel)}
+.stat{min-width:0;border:0;border-radius:0;background:transparent;padding:3px 10px}
+.stat + .stat{border-left:1px solid var(--line)}
+.stat .k{font-size:10px;text-transform:uppercase;letter-spacing:.08em}
+.stat .v{font-family:var(--mono);font-size:14px;font-weight:600}
+.btn{border-radius:6px;padding:5px 11px}
+.btn.primary{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.btn.primary:hover:not(:disabled){color:var(--bg);filter:brightness(1.12)}
+.tb{border-radius:5px;height:26px}
+.trow{height:25px;font-size:12px}
+.trow.sel{border-left-color:var(--ink)}
+.canvas{background-color:var(--panel2);border-color:var(--line2);border-radius:10px;background-image:radial-gradient(color-mix(in srgb,var(--ink) 8%,transparent) 1px,transparent 1.2px);background-size:18px 18px}
+.band{clip-path:inset(1.5px 5px round 7px)}
+.band>.bg{opacity:.16}
+.band:hover>.bg{opacity:.26}
+.band.d1>.bg{opacity:.2} .band.d2>.bg{opacity:.26}
+.hd .pct{font-family:var(--mono);font-weight:600}
+.hd .tok{font-family:var(--mono)}
+.divider .grip{width:40px;height:15px;border-radius:4px}
+.divider .grip i{width:14px}
+.pill{border-radius:4px}
+.share{border-radius:7px}
+.num,.lock,.tab{border-radius:5px}
+.textmap{border-radius:7px}
+::selection{background:color-mix(in srgb,var(--ink) 18%,transparent)}
+button,.trow,.kid{transition:background-color .12s ease,color .12s ease,border-color .12s ease}
+@media (prefers-reduced-motion: reduce){*{transition:none!important}}
 /* narrower: the tree becomes a drawer over the canvas */
 @media (max-width:1100px){
   .app,.app.notree{grid-template-columns:minmax(0,1fr) 330px}
@@ -505,8 +543,8 @@ function nameOf(id) {
   const n = id.split(".").pop();
   return L.names[n] || n.replace(/_/g, " ").replace(/([a-z])([A-Z])/g, "$1 $2").replace(/^./, (c) => c.toUpperCase());
 }
-const PALETTE = ["#3b82f6", "#8b5cf6", "#14b8a6", "#f59e0b", "#ec4899", "#22c55e", "#06b6d4", "#6366f1", "#f97316", "#84cc16", "#0ea5e9", "#a855f7", "#10b981", "#eab308", "#f43f5e"];
-const COLOR = {"@": "#6366f1", "": "#6366f1", output: "#64748b", input: "#0ea5e9", system: "#3b82f6", tools: "#8b5cf6", live: "#f59e0b", thread: "#22c55e"};
+const PALETTE = ["#38bdf8", "#a78bfa", "#2dd4bf", "#fbbf24", "#fb7185", "#4ade80", "#22d3ee", "#818cf8", "#fb923c", "#a3e635", "#60a5fa", "#e879f9", "#34d399", "#facc15", "#f472b6"];
+const COLOR = {"@": "#e4e4e7", "": "#e4e4e7", output: "#a1a1aa", input: "#38bdf8", system: "#38bdf8", tools: "#a78bfa", live: "#fbbf24", thread: "#4ade80"};
 {
   // Stable for the page's life: the order of text in the request, not shares.
   const parents = new Set([...ALL].map(parentOf).filter(Boolean));

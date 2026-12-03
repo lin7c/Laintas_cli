@@ -404,6 +404,126 @@ class TestStorage(VaultDirTest):
         self.assertTrue(self.vault.update_entry(sid, origins=[]))
         self.assertEqual(self.vault.list_entries()[0]["origins"], [])
 
+    def test_policy_trust_tiers_roundtrip_and_validation(self):
+        self.vault.create(PASS)
+        eid = self.vault.add_entry("Low risk", ["https://dev.example.com"],
+                                   "u", "p", policy="auto")
+        self.assertEqual(self.vault.list_entries()[0]["policy"], "auto")
+        self.assertTrue(self.vault.update_entry(eid, policy="manual"))
+        self.vault.lock()
+        # Locked listing from meta.json preserves policy.
+        self.assertEqual(self.vault.list_entries()[0]["policy"], "manual")
+        self.assertTrue(self.vault.unlock(PASS))
+        with self.assertRaises(pv.VaultError):
+            self.vault.add_entry("Bad", ["https://example.com"], "u", "p", policy="invalid")
+        with self.assertRaises(pv.VaultError):
+            self.vault.update_entry(eid, policy="invalid")
+
+    def test_coerce_origin_and_password_generator_strength(self):
+        self.assertEqual(
+            pv.coerce_origin("https://GitHub.com/login?return_to=%2Fsettings#top"),
+            "https://github.com",
+        )
+        self.assertEqual(
+            pv.coerce_origin("https://app.example.com:8443/auth/signin"),
+            "https://app.example.com:8443",
+        )
+        for bad in ("http://example.com/login", "example.com/path",
+                    "https://u:p@example.com/login", "https://*.example.com/a", ""):
+            self.assertIsNone(pv.coerce_origin(bad), bad)
+        pw = pv.generate_password(20)
+        self.assertEqual(len(pw), 20)
+        strength = pv.password_strength(pw)
+        self.assertGreaterEqual(strength["score"], 3)
+        self.assertEqual(pv.password_strength("1234")["label"], "weak")
+
+    def test_export_and_import_encrypted_backup(self):
+        self.vault.create(PASS)
+        self.vault.add_entry("GitHub", ["https://github.com"], "octo", "gh-pw-1", policy="approve")
+        self.vault.add_entry("API Key", None, kind="secret", secret="sk-backup-1", policy="manual")
+        backup_file = os.path.join(self.dir, "backup.bin")
+        self.vault.export_backup(backup_file)
+        self.assertEqual(os.stat(backup_file).st_mode & 0o777, 0o600)
+        raw_backup = open(backup_file, "rb").read()
+        self.assertNotIn(b"gh-pw-1", raw_backup)
+        self.assertNotIn(b"sk-backup-1", raw_backup)
+
+        target = pv.PasswordVault(os.path.join(self.dir, "vault2"))
+        target.create("other-passphrase")
+        with self.assertRaises(pv.VaultAuthError):
+            target.import_backup(backup_file, "wrong-pass")
+        stats = target.import_backup(backup_file, PASS)
+        self.assertEqual(stats, {"imported": 2, "updated": 0, "skipped": 0})
+        # Second import skips already-present entries cleanly.
+        stats2 = target.import_backup(backup_file, PASS)
+        self.assertEqual(stats2, {"imported": 0, "updated": 0, "skipped": 2})
+        entries = target.list_entries()
+        self.assertEqual(len(entries), 2)
+
+    def test_import_csv_dedup_and_https_only(self):
+        self.vault.create(PASS)
+        csv_text = (
+            "name,url,username,password,note\n"
+            "GitHub,https://github.com/login,octo,pw-gh-123,work\n"
+            "Insecure,http://insecure.example.com/login,u,pw-bad,skip\n"
+            "EmptyPw,https://empty.example.com,u,,skip\n"
+            "GitHub,https://github.com/sessions,octo,pw-gh-123,dup\n"
+        )
+        stats = self.vault.import_csv(csv_text)
+        self.assertEqual(stats["imported"], 1)
+        self.assertEqual(stats["skipped"], 3)
+        entries = self.vault.list_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0]["origins"], ["https://github.com"])
+        self.assertEqual(self.vault.get_secret(entries[0]["id"])["password"], "pw-gh-123")
+        meta_raw = open(self.vault._meta_path, "rb").read()
+        self.assertNotIn(b"pw-gh-123", meta_raw)
+
+    def test_per_account_legacy_vault_migration(self):
+        legacy_dir = os.path.join(self.dir, "legacy")
+        legacy = pv.PasswordVault(legacy_dir)
+        legacy.create(PASS)
+        legacy.add_entry("Migrated", ["https://mig.example.com"], "u1", "p1", policy="auto")
+        legacy.lock()
+
+        acct_vault = pv.PasswordVault(os.path.join(self.dir, "acct_a"))
+        with self.assertRaises(pv.VaultAuthError):
+            acct_vault.migrate_legacy_vault("wrong-pass", legacy_dir=legacy_dir)
+        self.assertFalse(acct_vault.exists())
+        count = acct_vault.migrate_legacy_vault(PASS, legacy_dir=legacy_dir)
+        self.assertEqual(count, 1)
+        self.assertTrue(acct_vault.is_unlocked())
+        entries = acct_vault.list_entries()
+        self.assertEqual(entries[0]["description"], "Migrated")
+        self.assertEqual(entries[0]["policy"], "auto")
+        self.assertEqual(acct_vault.get_secret(entries[0]["id"])["password"], "p1")
+
+    def test_clipboard_copy_with_autoclear_and_flush(self):
+        import password_vault_ui as ui
+        clip = {"value": b""}
+
+        def fake_run(cmd, input=None, **kwargs):
+            res = mock.Mock(returncode=0, stdout=b"")
+            if cmd == ["fake-copy"]:
+                clip["value"] = input or b""
+            elif cmd == ["fake-paste"]:
+                res.stdout = clip["value"]
+            return res
+
+        with mock.patch.object(ui, "_clipboard_commands", return_value=(["fake-copy"], ["fake-paste"])), \
+                mock.patch.object(ui.subprocess, "run", side_effect=fake_run):
+            ok = ui._copy_secret_with_autoclear("super-secret-value", timeout_s=60)
+            self.assertTrue(ok)
+            self.assertEqual(clip["value"], b"super-secret-value")
+            # Flushing wipes matching secret immediately.
+            ui._flush_clipboard_now()
+            self.assertEqual(clip["value"], b"")
+            # If user copies something else before flush, do NOT overwrite their new clipboard.
+            ui._copy_secret_with_autoclear("secret-2", timeout_s=60)
+            clip["value"] = b"user-copied-text"
+            ui._flush_clipboard_now()
+            self.assertEqual(clip["value"], b"user-copied-text")
+
     def _write_v1_vault(self, sub: str, passphrase: str, blob: dict) -> str:
         import base64 as _b64
         vdir = os.path.join(self.dir, sub)
