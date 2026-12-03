@@ -983,7 +983,10 @@
   function syncHireTerminal() {
     const deploy = document.querySelector('input[name="hire-deploy"]:checked');
     const useTerminal = deploy && deploy.value === "terminal";
-    if (els.hireTerminal) els.hireTerminal.disabled = !useTerminal;
+    if (els.hireTerminal) {
+      els.hireTerminal.disabled = !useTerminal;
+      els.hireTerminal.hidden = !useTerminal;
+    }
   }
 
   function resetHireForm() {
