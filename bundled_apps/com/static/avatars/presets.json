@@ -1,11 +1,13 @@
 {
   "styles": [
-    "ink",
-    "bloom",
-    "cedar",
-    "tide",
-    "ember",
-    "glen"
+    "char-1",
+    "char-2",
+    "char-3",
+    "char-4",
+    "char-5",
+    "char-6",
+    "char-7",
+    "char-8"
   ],
   "states": [
     "idle",
@@ -16,5 +18,15 @@
     "idle": "Idle",
     "working": "Working",
     "success": "Complete"
+  },
+  "style_labels": {
+    "char-1": "Character 1",
+    "char-2": "Character 2",
+    "char-3": "Character 3",
+    "char-4": "Character 4",
+    "char-5": "Character 5",
+    "char-6": "Character 6",
+    "char-7": "Character 7",
+    "char-8": "Character 8"
   }
 }

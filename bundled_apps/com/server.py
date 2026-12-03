@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 """com — local web server for the /app team session.
 
-Talks to the host bridge from this process using LAINTAS_APP_TOKEN.
-The browser only talks to this origin. Do not expose the operator token
-to the page.
+The browser only talks to this origin. Operator and session tokens stay here.
+
+Visible team and terminals come from the parent CLI through the host bridge
+when this process is hosted as an /app. Application sessions (open, list,
+switch, close) use the hosted app bridge's existing session kinds. Avatar
+bindings live under this app's state, keyed by agent id, not in core records.
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import secrets
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +28,7 @@ from urllib.parse import parse_qs, urlparse
 HOST = "127.0.0.1"
 PORT = 8787
 COMPLETE_HOLD_SECONDS = 4.0
+USER_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 
 HERE = Path(__file__).resolve().parent
 STATIC = HERE / "static"
@@ -30,14 +36,13 @@ PRESET_DIR = STATIC / "avatars"
 PRESET_INDEX = PRESET_DIR / "presets.json"
 
 _STYLE_DEFAULTS = {
-    "primary": "ink",
-    "conductor": "ink",
-    "operator": "cedar",
-    "explorer": "bloom",
-    "reviewer": "tide",
+    "primary": "char-1",
+    "scout": "char-2",
+    "foreman": "char-3",
 }
-_FALLBACK_STYLES = ("ink", "bloom", "cedar", "tide", "ember", "glen")
+_FALLBACK_STYLES = tuple(f"char-{i}" for i in range(1, 9))
 _BUSY = frozenset({"queued", "running", "thinking", "waiting"})
+_HOST_SESSION = "host"
 
 
 def _load_presets() -> dict:
@@ -52,6 +57,7 @@ def _load_presets() -> dict:
         "styles": list(_FALLBACK_STYLES),
         "states": ["idle", "working", "success"],
         "labels": {"idle": "Idle", "working": "Working", "success": "Complete"},
+        "style_labels": {name: f"Character {name.split('-')[-1]}" for name in _FALLBACK_STYLES},
     }
 
 
@@ -109,7 +115,7 @@ def default_style_for(agent_id: str) -> str:
     if agent_id in _STYLE_DEFAULTS and _STYLE_DEFAULTS[agent_id] in styles:
         return _STYLE_DEFAULTS[agent_id]
     if not styles:
-        return "ink"
+        return "char-1"
     digest = int(hashlib.sha256(agent_id.encode("utf-8")).hexdigest()[:8], 16)
     return styles[digest % len(styles)]
 
@@ -183,9 +189,9 @@ def present_status(agent_id: str, raw: str, busy: bool) -> str:
         return "idle"
 
 
-# ── bridge client ───────────────────────────────────────────────────────
+# ── bridges and sessions ────────────────────────────────────────────────
 
-def bridge_config() -> dict:
+def app_bridge_config() -> dict:
     return {
         "name": os.environ.get("LAINTAS_APP_NAME") or "com",
         "url": (os.environ.get("LAINTAS_APP_BRIDGE_URL") or "").rstrip("/"),
@@ -194,18 +200,50 @@ def bridge_config() -> dict:
     }
 
 
-def _bridge_request(method: str, path: str, body: dict | None = None,
-                    timeout: float = 20.0) -> tuple[int, object]:
-    cfg = bridge_config()
-    if not cfg["url"] or not cfg["token"]:
+def host_bridge_config() -> dict:
+    return {
+        "url": (os.environ.get("LAINTAS_HOST_BRIDGE_URL") or "").rstrip("/"),
+        "token": os.environ.get("LAINTAS_HOST_BRIDGE_TOKEN") or "",
+        "agent_id": os.environ.get("LAINTAS_HOST_BRIDGE_AGENT_ID") or "primary",
+    }
+
+
+_session_lock = threading.Lock()
+_current_session = _HOST_SESSION
+_user_sessions: dict[str, dict] = {}
+_app_event_since = 0
+
+
+def current_session_id() -> str:
+    with _session_lock:
+        return _current_session
+
+
+def _target_config(session_id: str | None = None) -> dict:
+    sid = session_id or current_session_id()
+    if sid == _HOST_SESSION:
+        cfg = host_bridge_config()
+        cfg["kind"] = "host"
+        cfg["session"] = _HOST_SESSION
+        return cfg
+    with _session_lock:
+        record = dict(_user_sessions.get(sid) or {})
+    record["kind"] = "user"
+    record["session"] = sid
+    return record
+
+
+def _http_request(url: str, token: str, method: str, path: str,
+                  body: dict | None = None, timeout: float = 20.0) -> tuple[int, object]:
+    if not url or not token:
         return 503, {"error": "bridge is not configured"}
-    url = cfg["url"] + path
+    target = url.rstrip("/") + path
     data = None
-    headers = {"Authorization": f"token {cfg['token']}"}
+    headers = {"Authorization": f"token {token}"}
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
-    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    request = urllib.request.Request(target, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
@@ -220,17 +258,79 @@ def _bridge_request(method: str, path: str, body: dict | None = None,
     try:
         return status, json.loads(raw.decode("utf-8"))
     except ValueError:
-        return status, {"error": "bridge returned non-JSON", "text": raw[:500].decode("utf-8", "replace")}
+        return status, {"error": "bridge returned non-JSON",
+                        "text": raw[:500].decode("utf-8", "replace")}
+
+
+def _bridge_request(method: str, path: str, body: dict | None = None,
+                    timeout: float = 20.0, session_id: str | None = None) -> tuple[int, object]:
+    cfg = _target_config(session_id)
+    return _http_request(cfg.get("url") or "", cfg.get("token") or "",
+                         method, path, body, timeout)
+
+
+def _app_request(method: str, path: str, body: dict | None = None,
+                 timeout: float = 20.0) -> tuple[int, object]:
+    cfg = app_bridge_config()
+    return _http_request(cfg["url"], cfg["token"], method, path, body, timeout)
+
+
+def _wait_final(agent_id: str, req_id: str, timeout: float = 30.0) -> tuple[int, object]:
+    global _app_event_since
+    quoted = urllib.parse.quote(agent_id, safe="")
+    deadline = time.time() + timeout
+    since = _app_event_since
+    while time.time() < deadline:
+        status, body = _app_request("GET", f"/api/agents/{quoted}/updates?since={since}")
+        if status >= 300 or not isinstance(body, dict):
+            time.sleep(0.15)
+            continue
+        since = int(body.get("seq") or since)
+        _app_event_since = since
+        for event in body.get("events") or []:
+            if event.get("reqId") != req_id:
+                continue
+            if event.get("type") != "final":
+                continue
+            meta = event.get("meta") or {}
+            summary = meta.get("summary") or event.get("content") or ""
+            if meta.get("status") != "success":
+                return 502, {"error": summary or "session request failed"}
+            if isinstance(summary, str) and summary.lstrip().startswith(("{", "[")):
+                try:
+                    return 200, json.loads(summary)
+                except ValueError:
+                    pass
+            return 200, {"result": summary}
+        time.sleep(0.15)
+    return 504, {"error": "timed out waiting for the session API"}
+
+
+def call_session_kind(kind: str, payload: dict | None = None,
+                      timeout: float = 90.0) -> tuple[int, object]:
+    cfg = app_bridge_config()
+    if not cfg["url"] or not cfg["token"] or not cfg["agent_id"]:
+        return 503, {"error": "application session APIs are not configured"}
+    req_id = f"com-session-{secrets.token_hex(8)}"
+    status, payload_ack = _app_request(
+        "POST",
+        f"/api/agents/{urllib.parse.quote(cfg['agent_id'], safe='')}/send",
+        {"kind": kind, "reqId": req_id, "payload": payload or {}},
+        timeout=20.0,
+    )
+    if status >= 300 or not isinstance(payload_ack, dict) or not payload_ack.get("ok"):
+        return status, payload_ack if isinstance(payload_ack, dict) else {"error": "session request failed"}
+    return _wait_final(cfg["agent_id"], payload_ack.get("reqId") or req_id, timeout=timeout)
 
 
 def send_chat(message: str) -> tuple[int, object]:
-    cfg = bridge_config()
-    agent_id = cfg["agent_id"]
+    cfg = _target_config()
+    agent_id = cfg.get("agent_id") or ""
     if not agent_id:
         return 503, {"error": "bridge agent id is missing"}
     req_id = f"com-{secrets.token_hex(8)}"
     status, payload = _bridge_request(
-        "POST", f"/api/agents/{urllib.request.quote(agent_id, safe='')}/send",
+        "POST", f"/api/agents/{urllib.parse.quote(agent_id, safe='')}/send",
         {"kind": "chat", "reqId": req_id, "payload": {"message": message}},
     )
     if isinstance(payload, dict) and payload.get("ok"):
@@ -239,46 +339,119 @@ def send_chat(message: str) -> tuple[int, object]:
 
 
 def poll_updates(since: int) -> tuple[int, object]:
-    cfg = bridge_config()
-    agent_id = cfg["agent_id"]
+    cfg = _target_config()
+    agent_id = cfg.get("agent_id") or ""
     if not agent_id:
         return 503, {"error": "bridge agent id is missing"}
-    path = f"/api/agents/{urllib.request.quote(agent_id, safe='')}/updates?since={int(since)}"
+    path = f"/api/agents/{urllib.parse.quote(agent_id, safe='')}/updates?since={int(since)}"
     return _bridge_request("GET", path)
 
 
-def query_snapshot(name: str) -> tuple[int, object]:
-    cfg = bridge_config()
-    agent_id = cfg["agent_id"]
-    if not agent_id:
-        return 503, {"error": "bridge agent id is missing"}
-    req_id = f"com-snap-{secrets.token_hex(6)}"
-    quoted = urllib.request.quote(agent_id, safe="")
-    status, payload = _bridge_request(
-        "POST", f"/api/agents/{quoted}/send",
-        {"kind": "query", "reqId": req_id,
-         "payload": {"what": "term-snapshot", "target": name}},
-    )
-    if status >= 300 or not isinstance(payload, dict) or not payload.get("ok"):
-        return status, payload if isinstance(payload, dict) else {"error": "query failed"}
-    deadline = time.time() + 8
-    since = 0
-    while time.time() < deadline:
-        st, body = _bridge_request("GET", f"/api/agents/{quoted}/updates?since={since}")
-        if st >= 300 or not isinstance(body, dict):
-            time.sleep(0.15)
-            continue
-        since = int(body.get("seq") or since)
-        for event in body.get("events") or []:
-            if event.get("reqId") != req_id:
+def read_snapshot(name: str) -> tuple[int, object]:
+    quoted = urllib.parse.quote(name, safe="")
+    status, body = _bridge_request(
+        "GET", f"/api/local-terminal-snapshot?name={quoted}")
+    if status == 404:
+        # Host or session bridges without the direct snapshot route.
+        return status, body if isinstance(body, dict) else {"error": "snapshot failed"}
+    return status, body
+
+
+def list_sessions_view() -> dict:
+    host = host_bridge_config()
+    app = app_bridge_config()
+    current = current_session_id()
+    sessions = [{
+        "id": _HOST_SESSION,
+        "kind": "host",
+        "title": "Host",
+        "description": "The parent CLI team: primary, scout, foreman, and hired agents.",
+        "alive": bool(host["url"] and host["token"]),
+        "current": current == _HOST_SESSION,
+        "closeable": False,
+    }]
+    max_sessions = None
+    status, body = call_session_kind("session-list", {}, timeout=20.0)
+    if status == 200 and isinstance(body, dict):
+        max_sessions = body.get("max")
+        for item in body.get("sessions") or []:
+            if not isinstance(item, dict):
                 continue
-            if event.get("type") == "final":
-                meta = event.get("meta") or {}
-                if meta.get("status") == "success":
-                    return 200, {"name": name, "data": meta.get("data")}
-                return 502, {"error": meta.get("summary") or event.get("content") or "snapshot failed"}
-        time.sleep(0.15)
-    return 504, {"error": "timed out waiting for a terminal snapshot"}
+            user = str(item.get("user") or "").strip()
+            if not user:
+                continue
+            sessions.append({
+                "id": user,
+                "kind": "user",
+                "title": user,
+                "description": "An isolated application session.",
+                "alive": bool(item.get("alive", True)),
+                "current": current == user,
+                "closeable": True,
+            })
+    elif status != 503:
+        # Surface a failure only when the app bridge is present but unhappy.
+        pass
+    return {
+        "current": current,
+        "sessions": sessions,
+        "max": max_sessions,
+        "host_configured": bool(host["url"] and host["token"]),
+        "app_configured": bool(app["url"] and app["token"] and app["agent_id"]),
+    }
+
+
+def open_user_session(user: str, *, switch: bool = True) -> tuple[int, object]:
+    if not USER_ID_RE.fullmatch(user) or user in {"primary", "term0", "host", "current"}:
+        return 400, {"error": "user must match [A-Za-z0-9._-]{1,64} and not be a reserved name"}
+    status, body = call_session_kind("session-open", {"user": user}, timeout=90.0)
+    if status != 200 or not isinstance(body, dict):
+        return status, body if isinstance(body, dict) else {"error": "session-open failed"}
+    record = {
+        "url": (body.get("url") or "").rstrip("/"),
+        "token": body.get("token") or "",
+        "agent_id": body.get("agentId") or body.get("agent_id") or "",
+        "persistent": bool(body.get("persistent")),
+        "user": user,
+    }
+    if not record["url"] or not record["token"] or not record["agent_id"]:
+        return 502, {"error": "session-open did not return a complete bridge"}
+    with _session_lock:
+        _user_sessions[user] = record
+        if switch:
+            global _current_session
+            _current_session = user
+    return 200, {"ok": True, "session": user, "current": current_session_id(),
+                 "persistent": record["persistent"]}
+
+
+def close_user_session(user: str) -> tuple[int, object]:
+    if not USER_ID_RE.fullmatch(user):
+        return 400, {"error": "invalid user"}
+    status, body = call_session_kind("session-close", {"user": user}, timeout=30.0)
+    with _session_lock:
+        _user_sessions.pop(user, None)
+        global _current_session
+        if _current_session == user:
+            _current_session = _HOST_SESSION
+    if status != 200:
+        return status, body if isinstance(body, dict) else {"error": "session-close failed"}
+    return 200, {"ok": True, "user": user, "closed": (body or {}).get("closed", True),
+                 "current": current_session_id()}
+
+
+def switch_session(session_id: str) -> tuple[int, object]:
+    if session_id == _HOST_SESSION:
+        with _session_lock:
+            global _current_session
+            _current_session = _HOST_SESSION
+        return 200, {"ok": True, "current": _HOST_SESSION}
+    if session_id in _user_sessions:
+        with _session_lock:
+            _current_session = session_id
+        return 200, {"ok": True, "current": session_id}
+    # Credentials are not persisted in this process; opening is idempotent.
+    return open_user_session(session_id, switch=True)
 
 
 # ── HTTP ────────────────────────────────────────────────────────────────
@@ -296,7 +469,7 @@ MIME = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "com/1.0"
+    server_version = "com/1.1"
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
@@ -332,11 +505,14 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         if path == "/api/health":
-            cfg = bridge_config()
+            app = app_bridge_config()
+            host = host_bridge_config()
             return self._json(200, {
                 "ok": True,
-                "app": cfg["name"],
-                "bridge": bool(cfg["url"] and cfg["token"]),
+                "app": app["name"],
+                "bridge": bool(app["url"] and app["token"]),
+                "host_bridge": bool(host["url"] and host["token"]),
+                "session": current_session_id(),
                 "url": f"http://{HOST}:{PORT}",
             })
         if path == "/api/bootstrap":
@@ -344,7 +520,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/roster":
             return self._roster()
         if path == "/api/transcript":
-            return self._forward("GET", "/api/local-transcript")
+            return self._transcript()
+        if path == "/api/sessions":
+            return self._json(200, list_sessions_view())
         if path == "/api/updates":
             qs = parse_qs(parsed.query)
             try:
@@ -356,8 +534,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/presets":
             return self._json(200, PRESETS)
         if path.startswith("/api/terminals/") and path.endswith("/snapshot"):
-            name = path[len("/api/terminals/"):-len("/snapshot")]
-            status, body = query_snapshot(name)
+            name = urllib.parse.unquote(path[len("/api/terminals/"):-len("/snapshot")])
+            status, body = read_snapshot(name)
             return self._json(status, body)
         if path.startswith("/avatars/preset/"):
             return self._preset_asset(path[len("/avatars/preset/"):])
@@ -383,11 +561,35 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._json(400, {"error": str(exc)})
             return self._json(200, {"ok": True, "agent_id": agent_id, "binding": record})
+        if path == "/api/sessions":
+            user = str(body.get("user") or body.get("id") or "").strip()
+            status, payload = open_user_session(user, switch=True)
+            return self._json(status, payload)
+        if path == "/api/sessions/switch":
+            session_id = str(body.get("id") or body.get("user") or "").strip()
+            if not session_id:
+                return self._json(400, {"error": "id is required"})
+            status, payload = switch_session(session_id)
+            return self._json(status, payload)
+        if path == "/api/sessions/close":
+            user = str(body.get("user") or body.get("id") or "").strip()
+            if not user or user == _HOST_SESSION:
+                return self._json(400, {"error": "a closeable session id is required"})
+            status, payload = close_user_session(user)
+            return self._json(status, payload)
         self._json(404, {"error": "not found"})
 
-    def _forward(self, method: str, bridge_path: str) -> None:
-        status, body = _bridge_request(method, bridge_path)
-        self._json(status, body)
+    def _bootstrap(self) -> dict:
+        app = app_bridge_config()
+        host = host_bridge_config()
+        return {
+            "app": app["name"],
+            "agent_id": host["agent_id"] or app["agent_id"],
+            "session": current_session_id(),
+            "host_bridge_configured": bool(host["url"] and host["token"]),
+            "app_bridge_configured": bool(app["url"] and app["token"]),
+            "presets": PRESETS,
+        }
 
     def _decorate_roster(self, roster: dict) -> dict:
         bindings = load_bindings()
@@ -405,100 +607,53 @@ class Handler(BaseHTTPRequestHandler):
         roster = dict(roster)
         roster["agents"] = agents
         roster["presets"] = PRESETS
+        roster["session"] = current_session_id()
         return roster
 
     def _roster(self) -> None:
         status, body = _bridge_request("GET", "/api/local-roster")
         if status == 200 and isinstance(body, dict):
             return self._json(200, self._decorate_roster(body))
-        # Manifest-only fallback if the host has no roster route yet.
-        if status in {404, 503, 502}:
-            return self._json(200, self._decorate_roster(self._manifest_roster()))
-        self._json(status, body if isinstance(body, dict) else {"error": "roster failed"})
-
-    def _manifest_roster(self) -> dict:
-        path = HERE.parent / "com.json"
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            data = {}
-        agents = [{
-            "id": "primary",
-            "name": "primary",
-            "title": (data.get("agent") or {}).get("title") or "Conductor",
-            "description": (data.get("agent") or {}).get("description") or "",
-            "status": "idle",
-            "role": "primary",
-            "home_terminal": "term0",
-            "deployment_terminal": "term0",
-            "stationed_terminal": "term0",
-            "busy": False,
-        }]
-        occupied = {}
-        for spec in data.get("agents") or []:
-            if not isinstance(spec, dict) or not spec.get("name"):
-                continue
-            terminal = spec.get("terminal")
-            agents.append({
-                "id": spec["name"],
-                "name": spec["name"],
-                "title": spec.get("title") or spec["name"],
-                "description": spec.get("description") or "",
-                "profile": spec.get("profile"),
-                "status": "idle",
-                "role": "pool",
-                "home_terminal": terminal,
-                "deployment_terminal": terminal,
-                "stationed_terminal": terminal,
-                "busy": False,
-            })
-            if terminal:
-                occupied[terminal] = spec["name"]
-        terminals = []
-        for spec in data.get("terminals") or []:
-            if not isinstance(spec, dict) or not spec.get("name"):
-                continue
-            terminals.append({
-                "name": spec["name"],
-                "command": spec.get("command") or "bash",
-                "parent": "term0",
-                "alive": False,
-                "stationed_agent_id": occupied.get(spec["name"]),
-                "last_cwd": None,
-                "kind": "shell",
-            })
-        return {"app": "com", "agents": agents, "terminals": terminals, "source": "manifest"}
-
-    def _bootstrap(self) -> dict:
-        cfg = bridge_config()
-        return {
-            "app": cfg["name"],
-            "agent_id": cfg["agent_id"],
-            "bridge_configured": bool(cfg["url"] and cfg["token"]),
-            "presets": PRESETS,
+        empty = {
+            "app": "com",
+            "source": "unavailable",
+            "agents": [],
+            "terminals": [],
+            "error": (body or {}).get("error") if isinstance(body, dict)
+            else "host roster is not available",
         }
+        self._json(status if status >= 400 else 503, self._decorate_roster(empty))
+
+    def _transcript(self) -> None:
+        status, body = _bridge_request("GET", "/api/local-transcript")
+        if status == 200 and isinstance(body, dict):
+            return self._json(status, body)
+        self._json(status, body if isinstance(body, dict) else {"messages": []})
 
     def _preset_asset(self, rest: str) -> None:
-        # rest: style/state.svg or style/state
         rest = rest.strip("/")
-        if rest.endswith(".svg"):
-            rest = rest[:-4]
+        for suffix in (".png", ".svg"):
+            if rest.endswith(suffix):
+                rest = rest[:-len(suffix)]
+                break
         parts = rest.split("/")
         if len(parts) != 2:
             return self._json(404, {"error": "not found"})
         style, state = parts
         if style not in (PRESETS.get("styles") or []) or state not in ("idle", "working", "success"):
             return self._json(404, {"error": "not found"})
-        path = (PRESET_DIR / style / f"{state}.svg").resolve()
-        if not str(path).startswith(str(PRESET_DIR.resolve())) or not path.is_file():
-            return self._json(404, {"error": "not found"})
-        data = path.read_bytes()
-        self.send_response(200)
-        self.send_header("Content-Type", "image/svg+xml")
-        self.send_header("Cache-Control", "public, max-age=86400")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        for ext, mime in ((".png", "image/png"), (".svg", "image/svg+xml")):
+            path = (PRESET_DIR / style / f"{state}{ext}").resolve()
+            if str(path).startswith(str(PRESET_DIR.resolve())) and path.is_file():
+                data = path.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+                return
+        self._json(404, {"error": "not found"})
 
     def _static(self, path: str) -> None:
         if ".." in path or path.startswith("//"):
@@ -522,17 +677,21 @@ def main() -> int:
     if not STATIC.is_dir():
         print(f"com: static files missing at {STATIC}", file=sys.stderr)
         return 1
-    cfg = bridge_config()
+    app = app_bridge_config()
+    host = host_bridge_config()
     try:
         server = ThreadingHTTPServer((HOST, PORT), Handler)
     except OSError as exc:
         print(f"com: could not bind {HOST}:{PORT}: {exc}", file=sys.stderr)
         return 1
     print(f"com listening on http://{HOST}:{PORT}", flush=True)
-    if cfg["url"]:
-        print(f"com bridge {cfg['url']} agent {cfg['agent_id']}", flush=True)
+    if host["url"]:
+        print(f"com host bridge {host['url']} agent {host['agent_id']}", flush=True)
     else:
-        print("com: LAINTAS_APP_BRIDGE_URL is not set; UI will run with limited data", flush=True)
+        print("com: LAINTAS_HOST_BRIDGE_URL is not set; the visible team cannot be loaded from the parent CLI",
+              flush=True)
+    if app["url"]:
+        print(f"com app bridge {app['url']} agent {app['agent_id']}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

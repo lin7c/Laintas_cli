@@ -3,24 +3,34 @@
   const state = {
     agents: [],
     terminals: [],
+    sessions: [],
+    currentSession: "host",
+    hostConfigured: false,
+    appConfigured: false,
     open: null,
     activeTerminal: null,
     seq: 0,
     streaming: null,
-    presets: { styles: [], labels: LABELS },
+    presets: { styles: [], labels: LABELS, style_labels: {} },
   };
 
   const els = {
     stack: document.getElementById("avatar-stack"),
     cue: document.getElementById("workspace-cue-text"),
+    sessionTitle: document.getElementById("session-title"),
     teamTrigger: document.getElementById("team-trigger"),
+    sessionTrigger: document.getElementById("session-trigger"),
     workspaceTrigger: document.getElementById("workspace-trigger"),
     settingsTrigger: document.getElementById("settings-trigger"),
     overlay: document.getElementById("overlay-layer"),
     teamPanel: document.getElementById("team-panel"),
+    sessionPanel: document.getElementById("session-panel"),
     workspacePanel: document.getElementById("workspace-panel"),
     settingsPanel: document.getElementById("settings-panel"),
     teamList: document.getElementById("team-list"),
+    sessionList: document.getElementById("session-list"),
+    sessionNew: document.getElementById("session-new"),
+    sessionUser: document.getElementById("session-user"),
     termTabs: document.getElementById("term-tabs"),
     termOutput: document.getElementById("term-output"),
     termMeta: document.getElementById("term-meta"),
@@ -44,12 +54,12 @@
 
   const avatarUrl = (agent, presentation) => {
     const binding = agent && agent.avatar;
-    const style = (binding && binding.style) || "ink";
+    const style = (binding && binding.style) || "char-1";
     const key = presentation || "idle";
     const mapped = (binding && binding.states && binding.states[key]) || `preset:${style}/${key}`;
     if (String(mapped).startsWith("preset:")) {
       const rest = String(mapped).slice("preset:".length);
-      return `/avatars/preset/${rest}.svg`;
+      return `/avatars/preset/${rest}.png`;
     }
     return mapped;
   };
@@ -57,15 +67,19 @@
   const displayName = (agent) => (agent && (agent.title || agent.name || agent.id)) || "Agent";
   const workplaceOf = (agent) =>
     (agent && (agent.stationed_terminal || agent.deployment_terminal || agent.home_terminal)) || "";
-  const visibleWorkplace = (name) => name && name !== "term0";
   const byId = (id) => state.agents.find((agent) => agent.id === id);
-
   const presentationOf = (agent) => (agent && agent.presentation) || "idle";
+  const styleLabel = (style) => (state.presets.style_labels && state.presets.style_labels[style]) || style;
+  const sessionTitle = () => {
+    if (state.currentSession === "host") return "Host";
+    return state.currentSession || "Session";
+  };
 
   function setOpen(name) {
     state.open = name || null;
     const map = {
       team: els.teamPanel,
+      session: els.sessionPanel,
       workspace: els.workspacePanel,
       settings: els.settingsPanel,
     };
@@ -75,9 +89,11 @@
       node.hidden = state.open !== key;
     });
     els.teamTrigger.setAttribute("aria-expanded", String(state.open === "team"));
+    els.sessionTrigger.setAttribute("aria-expanded", String(state.open === "session"));
     els.workspaceTrigger.setAttribute("aria-expanded", String(state.open === "workspace"));
     els.settingsTrigger.setAttribute("aria-expanded", String(state.open === "settings"));
     if (state.open === "workspace") refreshSnapshot();
+    if (state.open === "session") loadSessions().then(renderSessions).catch(() => renderSessions());
   }
 
   function renderHeader() {
@@ -92,12 +108,13 @@
       wrap.appendChild(img);
       els.stack.appendChild(wrap);
     });
+    els.sessionTitle.textContent = sessionTitle();
 
     const working = state.agents.filter((agent) => presentationOf(agent) === "working");
     if (working.length) {
       const lead = working[0];
       const place = workplaceOf(lead);
-      els.cue.textContent = visibleWorkplace(place)
+      els.cue.textContent = place
         ? `${displayName(lead)} is working in ${place}`
         : `${displayName(lead)} is working`;
     } else {
@@ -110,6 +127,16 @@
 
   function renderTeam() {
     els.teamList.innerHTML = "";
+    if (!state.agents.length) {
+      const li = document.createElement("li");
+      li.className = "team-card";
+      li.innerHTML = `<div class="role"></div>`;
+      li.querySelector(".role").textContent = state.hostConfigured
+        ? "No agents are visible in this session."
+        : "The parent team is not connected. Restart com from the parent CLI so the host bridge can publish the existing roster.";
+      els.teamList.appendChild(li);
+      return;
+    }
     state.agents.forEach((agent) => {
       const li = document.createElement("li");
       const status = presentationOf(agent);
@@ -123,12 +150,13 @@
         </div>
         <span class="badge ${status}"></span>`;
       li.querySelector(".name").textContent = displayName(agent);
-      li.querySelector(".role").textContent = agent.description
+      const subtitle = agent.description
         ? agent.description
-        : (visibleWorkplace(place) ? `Stationed in ${place}` : "Undeployed");
+        : (place ? `Stationed in ${place}` : "No workplace assigned");
+      li.querySelector(".role").textContent = subtitle;
       li.querySelector(".badge").textContent = LABELS[status] || status;
       li.addEventListener("click", () => {
-        if (visibleWorkplace(place)) {
+        if (place) {
           state.activeTerminal = place;
           setOpen("workspace");
           renderWorkspace();
@@ -138,12 +166,45 @@
     });
   }
 
+  function renderSessions() {
+    els.sessionList.innerHTML = "";
+    (state.sessions || []).forEach((session) => {
+      const li = document.createElement("li");
+      li.className = "session-card" + (session.current ? " current" : "");
+      li.innerHTML = `
+        <div>
+          <div class="name"></div>
+          <div class="role"></div>
+        </div>
+        <div class="session-actions"></div>`;
+      li.querySelector(".name").textContent = session.title || session.id;
+      li.querySelector(".role").textContent = session.description || "";
+      const actions = li.querySelector(".session-actions");
+      if (!session.current) {
+        const use = document.createElement("button");
+        use.type = "button";
+        use.className = "primary";
+        use.textContent = "Switch";
+        use.addEventListener("click", () => switchSession(session.id));
+        actions.appendChild(use);
+      }
+      if (session.closeable) {
+        const close = document.createElement("button");
+        close.type = "button";
+        close.textContent = "Close";
+        close.addEventListener("click", () => closeSession(session.id));
+        actions.appendChild(close);
+      }
+      els.sessionList.appendChild(li);
+    });
+  }
+
   function workplaceOwner(term) {
     return byId(term.stationed_agent_id) || state.agents.find((agent) => workplaceOf(agent) === term.name);
   }
 
   function renderWorkspace() {
-    const terminals = state.terminals.filter((term) => term.name !== "term0");
+    const terminals = state.terminals.slice();
     if (!state.activeTerminal && terminals.length) {
       const busy = terminals.find((term) => {
         const owner = workplaceOwner(term);
@@ -170,7 +231,7 @@
       els.termTabs.appendChild(button);
     });
     if (!terminals.length) {
-      els.termOutput.textContent = "No workplaces are declared in this session.";
+      els.termOutput.textContent = "No terminals are visible in this session.";
       els.termMeta.textContent = "";
       return;
     }
@@ -188,13 +249,23 @@
       .replace(/"/g, "&quot;");
   }
 
+  function snapshotText(data) {
+    if (!data) return "";
+    if (typeof data.output === "string") return data.output;
+    if (typeof data.data === "string") return data.data;
+    if (data.data && typeof data.data === "object") {
+      return data.data.output || data.data.text || JSON.stringify(data.data, null, 2);
+    }
+    return "";
+  }
+
   async function refreshSnapshot() {
     const name = state.activeTerminal;
     if (!name || state.open !== "workspace") return;
     els.termOutput.textContent = "Reading workplace output…";
     try {
       const data = await json(`/api/terminals/${encodeURIComponent(name)}/snapshot`);
-      const text = (data && data.data) || "";
+      const text = snapshotText(data);
       els.termOutput.textContent = text.trim() || "(no recent output)";
     } catch (error) {
       els.termOutput.textContent = error.message || "Could not read this workplace.";
@@ -204,10 +275,17 @@
   function renderSettings() {
     const styles = state.presets.styles || [];
     els.settingsBody.innerHTML = "";
+    if (!state.agents.length) {
+      const empty = document.createElement("p");
+      empty.className = "hint";
+      empty.textContent = "Avatars will appear once the parent team is connected.";
+      els.settingsBody.appendChild(empty);
+      return;
+    }
     state.agents.forEach((agent) => {
       const row = document.createElement("div");
       row.className = "settings-row";
-      const current = (agent.avatar && agent.avatar.style) || "ink";
+      const current = (agent.avatar && agent.avatar.style) || "char-1";
       row.innerHTML = `
         <div class="mini"><img alt="" src="${avatarUrl(agent, presentationOf(agent))}"></div>
         <div>
@@ -219,8 +297,14 @@
       styles.forEach((style) => {
         const button = document.createElement("button");
         button.type = "button";
-        button.textContent = style;
+        button.className = "portrait-pick";
+        button.title = styleLabel(style);
+        button.setAttribute("aria-label", styleLabel(style));
         button.setAttribute("aria-pressed", String(style === current));
+        const img = document.createElement("img");
+        img.alt = "";
+        img.src = `/avatars/preset/${style}/idle.png`;
+        button.appendChild(img);
         button.addEventListener("click", async () => {
           try {
             await json("/api/avatars/assign", {
@@ -245,13 +329,21 @@
     const empty = document.createElement("div");
     empty.className = "empty";
     empty.id = "empty-state";
-    empty.textContent = "This is the team session. Message the team to assign work.";
+    empty.textContent = state.currentSession === "host"
+      ? "This is the host team session. Message the parent CLI team to assign work."
+      : `This is an isolated session for ${state.currentSession}.`;
     els.thread.appendChild(empty);
   }
 
   function clearEmpty() {
     const empty = document.getElementById("empty-state");
     if (empty) empty.remove();
+  }
+
+  function clearThread() {
+    els.thread.innerHTML = "";
+    state.streaming = null;
+    state.seq = 0;
   }
 
   function appendMessage({ role, name, agent, text, time, pending, id }) {
@@ -265,7 +357,7 @@
       row.innerHTML = `<div><div class="bubble"></div></div>`;
       row.querySelector(".bubble").textContent = text;
     } else {
-      const src = agent ? avatarUrl(agent, presentationOf(agent)) : "/avatars/preset/ink/idle.svg";
+      const src = agent ? avatarUrl(agent, presentationOf(agent)) : "/avatars/preset/char-1/idle.png";
       row.innerHTML = `
         <div class="msg-av"><img alt="" src="${src}"></div>
         <div>
@@ -290,7 +382,7 @@
     els.thread.appendChild(row);
   }
 
-  function conductor() {
+  function primaryAgent() {
     return state.agents.find((agent) => agent.role === "primary" || agent.id === "primary") || state.agents[0];
   }
 
@@ -299,6 +391,16 @@
     state.agents = roster.agents || [];
     state.terminals = roster.terminals || [];
     if (roster.presets) state.presets = roster.presets;
+    if (roster.session) state.currentSession = roster.session;
+  }
+
+  async function loadSessions() {
+    const data = await json("/api/sessions");
+    state.sessions = data.sessions || [];
+    state.currentSession = data.current || state.currentSession;
+    state.hostConfigured = Boolean(data.host_configured);
+    state.appConfigured = Boolean(data.app_configured);
+    return data;
   }
 
   async function loadTranscript() {
@@ -308,18 +410,60 @@
       items.forEach((item) => {
         if (!item || !item.content) return;
         const role = item.role === "user" ? "user" : "agent";
-        const agent = role === "agent" ? conductor() : null;
+        const agent = role === "agent" ? primaryAgent() : null;
         appendMessage({
           role,
-          name: role === "agent" ? displayName(agent || { title: "Conductor" }) : "You",
+          name: role === "agent" ? displayName(agent || { name: "primary" }) : "You",
           agent,
           text: item.content,
         });
       });
     } catch (_) {
-      // A missing transcript route is fine on first boot.
+      // A missing transcript is fine on first boot.
     }
     ensureEmptyState();
+  }
+
+  async function switchSession(id) {
+    try {
+      await json("/api/sessions/switch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      clearThread();
+      state.activeTerminal = null;
+      await loadSessions();
+      await loadRoster();
+      renderAll();
+      await loadTranscript();
+    } catch (error) {
+      appendSystem(error.message || "Could not switch session.");
+    }
+  }
+
+  async function closeSession(id) {
+    try {
+      await json("/api/sessions/close", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id }),
+      });
+      const stayed = state.currentSession === id;
+      await loadSessions();
+      if (stayed || state.currentSession === "host") {
+        clearThread();
+        state.activeTerminal = null;
+        await loadRoster();
+        renderAll();
+        await loadTranscript();
+      } else {
+        renderSessions();
+        renderHeader();
+      }
+    } catch (error) {
+      appendSystem(error.message || "Could not close that session.");
+    }
   }
 
   function handleEvents(events) {
@@ -327,10 +471,10 @@
       const type = event.type;
       if (type === "ai_stream") {
         if (!state.streaming) {
-          const agent = conductor();
+          const agent = primaryAgent();
           state.streaming = appendMessage({
             role: "agent",
-            name: displayName(agent || { title: "Conductor" }),
+            name: displayName(agent || { name: "primary" }),
             agent,
             text: "",
             id: event.reqId,
@@ -353,10 +497,10 @@
         } else if (text) {
           const already = text && Array.from(els.thread.querySelectorAll(".bubble")).some((node) => node.textContent === text);
           if (!already) {
-            const agent = conductor();
+            const agent = primaryAgent();
             appendMessage({
               role: "agent",
-              name: displayName(agent || { title: "Conductor" }),
+              name: displayName(agent || { name: "primary" }),
               agent,
               text,
             });
@@ -386,39 +530,57 @@
   function renderAll() {
     renderHeader();
     renderTeam();
+    renderSessions();
     renderWorkspace();
     renderSettings();
   }
 
-  els.teamTrigger.addEventListener("click", (event) => {
-    event.stopPropagation();
-    setOpen(state.open === "team" ? null : "team");
-    if (state.open === "team") renderTeam();
-  });
-  els.workspaceTrigger.addEventListener("click", (event) => {
-    event.stopPropagation();
-    setOpen(state.open === "workspace" ? null : "workspace");
-    if (state.open === "workspace") renderWorkspace();
-  });
-  els.settingsTrigger.addEventListener("click", (event) => {
-    event.stopPropagation();
-    setOpen(state.open === "settings" ? null : "settings");
-    if (state.open === "settings") renderSettings();
+  const triggers = [
+    [els.teamTrigger, "team", renderTeam],
+    [els.sessionTrigger, "session", renderSessions],
+    [els.workspaceTrigger, "workspace", renderWorkspace],
+    [els.settingsTrigger, "settings", renderSettings],
+  ];
+  triggers.forEach(([node, name, render]) => {
+    node.addEventListener("click", (event) => {
+      event.stopPropagation();
+      setOpen(state.open === name ? null : name);
+      if (state.open === name) render();
+    });
   });
   document.querySelectorAll(".close-panel").forEach((button) => {
     button.addEventListener("click", () => setOpen(null));
   });
   document.addEventListener("click", (event) => {
     if (!state.open) return;
-    const layer = els.overlay;
-    if (layer.contains(event.target)) return;
-    if (els.teamTrigger.contains(event.target) || els.workspaceTrigger.contains(event.target) || els.settingsTrigger.contains(event.target)) {
-      return;
-    }
+    if (els.overlay.contains(event.target)) return;
+    if (triggers.some(([node]) => node.contains(event.target))) return;
     setOpen(null);
   });
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape") setOpen(null);
+  });
+
+  els.sessionNew.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const user = els.sessionUser.value.trim();
+    if (!user) return;
+    try {
+      await json("/api/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ user }),
+      });
+      els.sessionUser.value = "";
+      clearThread();
+      state.activeTerminal = null;
+      await loadSessions();
+      await loadRoster();
+      renderAll();
+      await loadTranscript();
+    } catch (error) {
+      appendSystem(error.message || "Could not open that session.");
+    }
   });
 
   els.form.addEventListener("submit", async (event) => {
@@ -442,9 +604,15 @@
     try {
       const boot = await json("/api/bootstrap");
       if (boot.presets) state.presets = boot.presets;
-      if (!boot.bridge_configured) {
-        appendSystem("The team bridge is not configured in this process. Start com with /app start com.");
+      if (boot.session) state.currentSession = boot.session;
+      state.hostConfigured = Boolean(boot.host_bridge_configured);
+      state.appConfigured = Boolean(boot.app_bridge_configured);
+      if (!boot.host_bridge_configured) {
+        appendSystem("The parent team is not connected. Restart com from the parent CLI to publish primary, scout, foreman, and the existing terminal tree.");
       }
+    } catch (_) {}
+    try {
+      await loadSessions();
     } catch (_) {}
     try {
       await loadRoster();

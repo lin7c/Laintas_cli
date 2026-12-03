@@ -1,51 +1,16 @@
 {
   "name": "com",
-  "description": "A web workspace for a shared team session: persistent agents with status-aware avatars, and terminals as each agent's workplace.",
+  "description": "A web workspace over the existing CLI team: agents, sub-terminals, and application sessions.",
   "persistence": "workspace",
   "command": "\"$LAINTAS_PYTHON\" \"$LAINTAS_CLI_ROOT/bundled_apps/com/server.py\"",
   "app_url": "http://127.0.0.1:8787",
-  "prompt": "You are the conductor of a shared team session. This process is the application's own CLI, separate from the operator's top-level terminal. Persistent agents and named sub-terminals are first-class and distinct: an agent is a participant (conversation, role, tools); a sub-terminal is that agent's workplace (a shell with a cwd and a parent tree) and can host at most one stationed agent. The operator talks to the team through the web app at the project URL. Use agent.list and terminal.list to discover the manifest roster. Assign work from the team session. When a task needs its own shell, use a sub-terminal rather than reusing someone else's workplace. Do not collapse an agent's identity into a terminal name. Scout and foreman live in the parent CLI, not here.",
+  "prompt": "This process hosts the com web application and its session tools. The visible team is the parent CLI roster (primary, scout, foreman, and any hired agents). Sub-terminals belong to that parent tree. Do not invent a parallel team or a replacement set of workplaces.",
   "session_tools": ["*"],
   "auto_approve": false,
   "agent": {
-    "title": "Conductor",
-    "description": "Coordinates the team session and routes work to stationed specialists.",
-    "prompt": "You conduct the team session. Keep agents and their workplaces distinct. Prefer routing work to a specialist already stationed in the right workplace over doing everything yourself. When you need a new shell, create a sub-terminal rather than reusing someone else's.",
+    "title": "com runtime",
+    "description": "Hosts the com web app and application session tools. It is not a member of the visible team.",
+    "prompt": "You host the com web application. The visible team and terminals live in the parent CLI. Session-open, session-close, and session-list are your job. Do not invent a second team.",
     "tools": ["*"]
-  },
-  "terminals": [
-    {
-      "name": "work",
-      "command": "bash",
-      "cwd": "."
-    },
-    {
-      "name": "explore",
-      "command": "bash",
-      "cwd": "."
-    }
-  ],
-  "agents": [
-    {
-      "name": "operator",
-      "parent": "primary",
-      "terminal": "work",
-      "title": "Operator",
-      "description": "Does concrete work in the work workplace: edits, commands, and follow-through.",
-      "prompt": "You are the Operator. You are stationed in the work workplace. Carry out concrete tasks there: inspect files, run commands, and apply changes. Report what you did and where.",
-      "capability_tags": ["operator", "shell"],
-      "tools": ["*"]
-    },
-    {
-      "name": "explorer",
-      "parent": "primary",
-      "terminal": "explore",
-      "profile": "explorer",
-      "title": "Explorer",
-      "description": "Investigates the workspace and the surrounding system from the explore workplace.",
-      "prompt": "You are the Explorer. You are stationed in the explore workplace. Investigate the workspace, trace how things work, and report findings. Do not take over the operator's shell.",
-      "capability_tags": ["explorer"],
-      "tools": ["*"]
-    }
-  ]
+  }
 }

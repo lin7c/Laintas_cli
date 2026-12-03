@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>com</title>
-  <link rel="icon" href="/avatars/preset/ink/idle.svg" type="image/svg+xml">
+  <link rel="icon" href="/avatars/preset/char-1/idle.png" type="image/png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
@@ -20,7 +20,10 @@
           <span class="avatar-stack" id="avatar-stack"></span>
         </button>
         <div class="session-titles">
-          <h1>Team session</h1>
+          <button type="button" class="session-trigger" id="session-trigger" aria-expanded="false" aria-controls="session-panel" title="Open sessions">
+            <span id="session-title">Host</span>
+            <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M3 4.5 6 7.5 9 4.5"></path></svg>
+          </button>
           <button type="button" class="workspace-cue" id="workspace-trigger" aria-expanded="false" aria-controls="workspace-panel">
             <span id="workspace-cue-text">Everyone is idle</span>
           </button>
@@ -46,6 +49,22 @@
         <ul class="team-list" id="team-list"></ul>
       </div>
 
+      <div class="panel session-panel" id="session-panel" hidden role="dialog" aria-label="Sessions">
+        <div class="panel-head">
+          <h2>Sessions</h2>
+          <button type="button" class="icon-btn close-panel" data-close="session" aria-label="Close">×</button>
+        </div>
+        <p class="hint">The host session is the parent CLI team. New sessions are isolated workspaces opened through the existing application session APIs.</p>
+        <ul class="session-list" id="session-list"></ul>
+        <form class="session-new" id="session-new">
+          <label for="session-user">New session</label>
+          <div class="session-new-row">
+            <input id="session-user" type="text" maxlength="64" placeholder="user-id" autocomplete="off" pattern="[A-Za-z0-9._-]{1,64}">
+            <button type="submit">Open</button>
+          </div>
+        </form>
+      </div>
+
       <div class="panel workspace-panel" id="workspace-panel" hidden role="dialog" aria-label="Workspace">
         <div class="panel-head">
           <h2>Workspace</h2>
@@ -63,7 +82,7 @@
           <h2>Avatars</h2>
           <button type="button" class="icon-btn close-panel" data-close="settings" aria-label="Close">×</button>
         </div>
-        <p class="hint">Choose a preset for each teammate. Generated and photo-based avatars can be added later; bindings already live in this app’s state, not in core agent records.</p>
+        <p class="hint">Choose a portrait for each teammate. Bindings live in this app’s state, keyed by agent id, not in core agent records.</p>
         <div id="settings-body"></div>
       </div>
     </div>

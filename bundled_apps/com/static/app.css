@@ -57,7 +57,7 @@ button { cursor: pointer; }
   gap: 12px;
   min-width: 0;
 }
-.team-trigger, .workspace-cue, .icon-btn {
+.team-trigger, .workspace-cue, .session-trigger, .icon-btn {
   border: 0;
   background: transparent;
   color: inherit;
@@ -84,19 +84,33 @@ button { cursor: pointer; }
   margin-left: -10px;
 }
 .avatar-stack .av:first-child { margin-left: 0; }
-.avatar-stack img, .team-card img, .msg-av img, .settings-row img {
+.avatar-stack img, .team-card img, .msg-av img, .settings-row img, .portrait-pick img {
   width: 100%;
   height: 100%;
   object-fit: cover;
+  object-position: 50% 28%;
   display: block;
 }
+.team-card img, .settings-row img, .portrait-pick img { object-position: 50% 40%; }
 .session-titles { min-width: 0; }
-.session-titles h1 {
+.session-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
   font-size: 16px;
   font-weight: 700;
   letter-spacing: -0.02em;
 }
+.session-trigger:hover, .session-trigger[aria-expanded="true"] {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.session-trigger svg { color: var(--muted); }
 .workspace-cue {
   display: block;
   margin-top: 1px;
@@ -151,7 +165,8 @@ button { cursor: pointer; }
   width: min(520px, 100%);
   margin-left: auto;
 }
-.settings-panel { margin-left: auto; }
+.settings-panel, .session-panel { margin-left: auto; }
+.session-panel { width: min(420px, 100%); }
 .panel[hidden] { display: none !important; }
 .panel-head {
   display: flex;
@@ -263,17 +278,17 @@ button { cursor: pointer; }
   background: #efeae3;
 }
 .style-picks { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
-.style-picks button {
+.style-picks button.portrait-pick {
   border: 1px solid var(--line);
   background: #fff;
-  border-radius: 999px;
-  padding: 3px 8px;
-  font-size: 11px;
-  text-transform: capitalize;
+  border-radius: 12px;
+  padding: 0;
+  width: 44px;
+  height: 44px;
+  overflow: hidden;
 }
-.style-picks button[aria-pressed="true"] {
-  background: var(--ink);
-  color: #fff;
+.style-picks button.portrait-pick[aria-pressed="true"] {
+  box-shadow: 0 0 0 2px var(--ink);
   border-color: var(--ink);
 }
 
@@ -380,8 +395,64 @@ button { cursor: pointer; }
 
 @media (max-width: 680px) {
   .overlay-layer { inset: 58px 12px auto; }
-  .workspace-panel, .team-panel, .settings-panel { width: 100%; margin: 0; }
+  .workspace-panel, .team-panel, .settings-panel, .session-panel { width: 100%; margin: 0; }
   #app, .topbar, .canvas, .composer { padding-left: 14px; padding-right: 14px; }
   .topbar, .composer { padding-left: 14px; padding-right: 14px; }
   .canvas { padding-left: 14px; padding-right: 14px; }
+}
+
+.session-list { list-style: none; margin: 0; padding: 0 6px 8px; }
+.session-card {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 10px;
+  align-items: center;
+  padding: 10px 12px;
+  border-radius: 14px;
+}
+.session-card + .session-card { margin-top: 2px; }
+.session-card.current, .session-card:hover { background: var(--soft); }
+.session-card .name { font-weight: 700; font-size: 14px; }
+.session-card .role { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.session-actions { display: flex; gap: 6px; }
+.session-actions button {
+  border: 1px solid var(--line);
+  background: #fff;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 12px;
+}
+.session-actions button.primary {
+  background: var(--ink);
+  color: #fff;
+  border-color: var(--ink);
+}
+.session-new {
+  padding: 8px 12px 4px;
+  border-top: 1px solid var(--line);
+  margin: 4px 8px 0;
+}
+.session-new label {
+  display: block;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.session-new-row { display: flex; gap: 8px; }
+.session-new input {
+  flex: 1;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 8px 12px;
+  font-size: 13px;
+  outline: none;
+}
+.session-new button {
+  border: 0;
+  background: var(--ink);
+  color: #fff;
+  border-radius: 999px;
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 600;
 }

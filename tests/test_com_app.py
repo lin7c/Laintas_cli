@@ -1,4 +1,4 @@
-"""Bundled com /app: manifest, discovery, launch env, roster, and avatars."""
+"""Bundled com /app: manifest, host roster reuse, sessions, and portraits."""
 from __future__ import annotations
 
 import importlib.util
@@ -6,6 +6,7 @@ import json
 import os
 import socket
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,6 +15,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import app_host
+import app_host_bridge
 import helpwo_server
 
 
@@ -25,8 +27,25 @@ def _load_com_server():
     return module
 
 
+def _agent(aid, title, role="deployed", terminal="term0", status="idle", description=""):
+    return SimpleNamespace(
+        id=aid, name=aid, status=status, role=role,
+        profile=SimpleNamespace(title=title, description=description, specialist_role=None),
+        home_terminal=terminal, stationed_terminal=terminal,
+        active_assignment=object() if status in {"queued", "running", "thinking", "waiting"} else None,
+    )
+
+
+def _term(name, parent=None, stationed=None, cwd=None, alive=True):
+    return SimpleNamespace(
+        name=name, command="bash", parent_terminal=parent,
+        stationed_agent_id=stationed, last_cwd=cwd, kind="shell",
+        session=SimpleNamespace(is_alive=lambda: alive, full_output="prompt$ ls\nREADME\n"),
+    )
+
+
 class ComManifestTests(unittest.TestCase):
-    def test_bundled_manifest_is_a_web_app_and_is_trusted(self):
+    def test_bundled_manifest_is_a_web_app_and_does_not_invent_a_team(self):
         path = app_host.bundled_manifest_dir() / "com.json"
         self.assertTrue(path.is_file())
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -37,11 +56,11 @@ class ComManifestTests(unittest.TestCase):
         self.assertTrue(manifest.command)
         self.assertTrue(manifest.app_url.startswith("http://127.0.0.1:"))
         self.assertIn("LAINTAS_CLI_ROOT", manifest.command)
-        self.assertEqual({spec["name"] for spec in manifest.terminals}, {"work", "explore"})
-        self.assertEqual({spec["name"] for spec in manifest.agents}, {"operator", "explorer"})
+        self.assertFalse(manifest.terminals)
+        self.assertFalse(manifest.agents)
         self.assertTrue(app_host.is_trusted(manifest))
         text = json.dumps(data) + manifest.prompt + manifest.description
-        for forbidden in ("Muse", "Grok Bot", "Grok", "muse"):
+        for forbidden in ("Muse", "Grok Bot", "Grok", "muse", "operator", "explorer", "Conductor"):
             self.assertNotIn(forbidden, text)
 
     def test_discover_lists_builtin_com(self):
@@ -66,32 +85,51 @@ class ComManifestTests(unittest.TestCase):
             for forbidden in ("Muse", "Grok Bot"):
                 self.assertNotIn(forbidden, text)
 
-    def test_preset_avatars_exist_without_labels(self):
+    def test_preset_portraits_are_sliced_raster_art(self):
         presets = json.loads(
             (app_host.bundled_manifest_dir() / "com" / "static" / "avatars" / "presets.json")
             .read_text(encoding="utf-8"))
+        self.assertEqual(len(presets["styles"]), 8)
+        self.assertEqual(presets["states"], ["idle", "working", "success"])
         for style in presets["styles"]:
             for state in presets["states"]:
-                path = app_host.bundled_manifest_dir() / "com" / "static" / "avatars" / style / f"{state}.svg"
+                path = app_host.bundled_manifest_dir() / "com" / "static" / "avatars" / style / f"{state}.png"
                 self.assertTrue(path.is_file(), path)
-                svg = path.read_text(encoding="utf-8")
-                self.assertNotIn("Idle", svg)
-                self.assertNotIn("Working", svg)
-                self.assertNotIn("Complete", svg)
+                self.assertGreater(path.stat().st_size, 1000)
+                self.assertEqual(path.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
+        # The hand-drawn SVG set must not still be the shipped default.
+        for legacy in ("ink", "bloom", "cedar", "tide", "ember", "glen"):
+            self.assertFalse(
+                (app_host.bundled_manifest_dir() / "com" / "static" / "avatars" / legacy).exists(),
+                legacy)
 
 
 class ComLaunchEnvTests(unittest.TestCase):
-    def test_spawn_sets_cli_root_and_python(self):
+    def test_spawn_sets_cli_root_python_and_host_bridge(self):
         with tempfile.TemporaryDirectory() as raw:
+            home = Path(raw) / "home"
+            home.mkdir()
             log = Path(raw) / "app.log"
-            proc = app_host.spawn_app_process(
-                'printf "%s\\n%s\\n" "$LAINTAS_CLI_ROOT" "$LAINTAS_PYTHON"',
-                cwd=raw, env_extra={"LAINTAS_APP_NAME": "com"}, log_path=log)
+            published = {
+                "url": "http://127.0.0.1:59999",
+                "token": "host-token",
+                "agent_id": "primary",
+            }
+            with mock.patch("paths.LAINTAS_HOME", str(home)):
+                app_host.state_root().mkdir(parents=True)
+                (app_host.state_root() / "host-bridge.json").write_text(
+                    json.dumps(published), encoding="utf-8")
+                proc = app_host.spawn_app_process(
+                    'printf "%s\\n%s\\n%s\\n%s\\n" "$LAINTAS_CLI_ROOT" "$LAINTAS_PYTHON" '
+                    '"$LAINTAS_HOST_BRIDGE_URL" "$LAINTAS_HOST_BRIDGE_AGENT_ID"',
+                    cwd=raw, env_extra={"LAINTAS_APP_NAME": "com"}, log_path=log)
             self.assertEqual(proc.wait(timeout=5), 0)
             lines = log.read_text(encoding="utf-8").strip().splitlines()
-            self.assertGreaterEqual(len(lines), 2, lines)
+            self.assertGreaterEqual(len(lines), 4, lines)
             self.assertEqual(Path(lines[0]).resolve(), Path(app_host.__file__).resolve().parent)
             self.assertEqual(lines[1], __import__("sys").executable)
+            self.assertEqual(lines[2], published["url"])
+            self.assertEqual(lines[3], "primary")
             self.assertTrue((Path(lines[0]) / "bundled_apps" / "com" / "server.py").is_file())
 
 
@@ -115,107 +153,207 @@ class ComAvatarStateTests(unittest.TestCase):
         else:
             os.environ["LAINTAS_HOME"] = self.prev_home
 
-    def test_bindings_live_under_app_state_and_complete_is_brief(self):
-        record = self.com.assign_style("operator", "bloom")
+    def test_bindings_live_under_app_state_and_defaults_follow_host_agents(self):
+        self.assertEqual(self.com.default_style_for("primary"), "char-1")
+        self.assertEqual(self.com.default_style_for("scout"), "char-2")
+        self.assertEqual(self.com.default_style_for("foreman"), "char-3")
+        record = self.com.assign_style("scout", "char-6")
         self.assertEqual(record["source"], "preset")
-        self.assertEqual(record["style"], "bloom")
-        self.assertTrue(record["states"]["success"].endswith("bloom/success"))
+        self.assertEqual(record["style"], "char-6")
+        self.assertTrue(record["states"]["success"].endswith("char-6/success"))
         saved = json.loads(self.com.avatar_file().read_text(encoding="utf-8"))
-        self.assertEqual(saved["agents"]["operator"]["style"], "bloom")
+        self.assertEqual(saved["agents"]["scout"]["style"], "char-6")
         expected = Path(self.home.name) / "app-state" / "com"
         self.assertTrue(str(self.com.avatar_file()).startswith(str(expected)))
 
-        self.assertEqual(self.com.present_status("operator", "running", True), "working")
-        self.assertEqual(self.com.present_status("operator", "idle", False), "success")
-        self.com._complete_until["operator"] = 0
-        self.assertEqual(self.com.present_status("operator", "idle", False), "idle")
+        self.assertEqual(self.com.present_status("scout", "running", True), "working")
+        self.assertEqual(self.com.present_status("scout", "idle", False), "success")
+        self.com._complete_until["scout"] = 0
+        self.assertEqual(self.com.present_status("scout", "idle", False), "idle")
 
 
-class ComRosterBridgeTests(unittest.TestCase):
+class HostBridgeTests(unittest.TestCase):
     def setUp(self):
-        self.registry = SimpleNamespace(
-            agent_id="", agent_name="com", parent_remote_id=None,
-            terminal_meta=None, app_mode=None, close=lambda: None,
-            _push_events=lambda events, req_id=None: None,
-        )
-        self._cwd = os.getcwd()
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.addCleanup(os.chdir, self._cwd)
-        self.addCleanup(helpwo_server.stop_server)
-        os.chdir(self._tmp.name)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        ok, msg = helpwo_server.start_server(
-            self.registry, port=port, session={}, token="tok",
-            agent_id="local-com-test",
-            app_profile={"name": "com", "allowed_kinds": app_host.APP_ALLOWED_KINDS})
-        self.assertTrue(ok, msg)
-        self.base = f"http://127.0.0.1:{port}"
-        self.auth = {"Authorization": "token tok"}
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.addCleanup(app_host_bridge.stop)
+        self._paths = mock.patch("paths.LAINTAS_HOME", self.home.name)
+        self._paths.start()
+        self.addCleanup(self._paths.stop)
+        app_host_bridge.stop()
 
-    def test_roster_and_transcript_require_the_token(self):
-        for path in ("/api/local-roster", "/api/local-transcript"):
-            with self.assertRaises(HTTPError) as refused:
-                urlopen(self.base + path, timeout=2)
-            self.assertEqual(refused.exception.code, 403)
-
-    def test_roster_lists_agents_and_terminals(self):
+    def test_roster_includes_default_agents_and_term0(self):
         agents = [
-            SimpleNamespace(
-                id="primary", name="primary", status="idle", role="primary",
-                profile=SimpleNamespace(title="Conductor", description="Coordinates", specialist_role=None),
-                home_terminal="term0", stationed_terminal="term0",
-                active_assignment=None,
-            ),
-            SimpleNamespace(
-                id="operator", name="operator", status="running", role="deployed",
-                profile=SimpleNamespace(title="Operator", description="Does the work", specialist_role=None),
-                home_terminal="work", stationed_terminal="work",
-                active_assignment=object(),
-            ),
+            _agent("primary", "Primary", role="primary", terminal="term0"),
+            _agent("scout", "Code Specialist", role="pool", terminal=None, description="Works on existing codebases"),
+            _agent("foreman", "Foreman", role="pool", terminal=None),
+            _agent("reviewer", "Reviewer", role="deployed", terminal="review", status="running"),
         ]
         terminals = [
-            SimpleNamespace(
-                name="term0", command="bash", parent_terminal=None,
-                stationed_agent_id="primary", last_cwd=None, kind="shell",
-                session=SimpleNamespace(is_alive=lambda: True),
-            ),
-            SimpleNamespace(
-                name="work", command="bash", parent_terminal="term0",
-                stationed_agent_id="operator", last_cwd="/tmp", kind="shell",
-                session=SimpleNamespace(is_alive=lambda: True),
-            ),
+            _term("term0", stationed="primary", cwd="/work"),
+            _term("review", parent="term0", stationed="reviewer"),
+            _term("com", parent="term0"),
         ]
+        info = app_host_bridge.start(token="tok", port=0)
+        auth = {"Authorization": "token tok"}
         with mock.patch("agent_loop.get_all_agents", return_value=agents), \
                 mock.patch("agent_loop.get_all_terminals", return_value=terminals), \
                 mock.patch("agent_loop.agent_deployment_terminal",
-                           side_effect=lambda agent: agent.stationed_terminal), \
-                mock.patch("agent_loop.get_agent", return_value=SimpleNamespace(chat_history=[])):
-            roster = json.load(urlopen(Request(self.base + "/api/local-roster", headers=self.auth), timeout=2))
-        self.assertEqual(roster["app"], "com")
-        self.assertEqual([item["id"] for item in roster["agents"]], ["primary", "operator"])
-        self.assertTrue(roster["agents"][1]["busy"])
-        self.assertEqual(roster["agents"][1]["deployment_terminal"], "work")
+                           side_effect=lambda agent: agent.stationed_terminal):
+            roster = json.load(urlopen(Request(info["url"] + "/api/local-roster", headers=auth), timeout=2))
+        self.assertEqual(roster["source"], "host")
+        self.assertEqual([item["id"] for item in roster["agents"]],
+                         ["primary", "scout", "foreman", "reviewer"])
         names = {item["name"] for item in roster["terminals"]}
-        self.assertIn("work", names)
-        self.assertNotIn("term0", names)
+        self.assertEqual(names, {"term0", "review", "com"})
+        self.assertTrue(roster["agents"][3]["busy"])
 
-    def test_transcript_flattens_chat_history(self):
-        history = [
-            {"role": "user", "content": "Hello team"},
-            {"role": "assistant", "content": "I will route that.", "message_kind": "final"},
-            {"role": "assistant", "content": [{"type": "text", "text": "Done."}]},
-            {"role": "tool", "content": "should be skipped"},
+    def test_snapshot_reads_existing_output_without_a_query(self):
+        term = _term("term0", stationed="primary")
+        info = app_host_bridge.start(token="snap-tok", port=0)
+        with mock.patch("agent_loop.get_terminal", return_value=term):
+            body = json.load(urlopen(Request(
+                info["url"] + "/api/local-terminal-snapshot?name=term0",
+                headers={"Authorization": "token snap-tok"},
+            ), timeout=2))
+        self.assertIn("README", body["output"])
+        self.assertEqual(body["name"], "term0")
+
+    def test_ensure_state_on_the_parent_publishes_the_host_bridge(self):
+        class AgentRegistry:
+            def __init__(self):
+                self.agent_id = "primary"
+                self._push_events = lambda events, req_id=None: None
+                self._handle_chat = lambda *a, **k: None
+
+        def launch():
+            agent_registry = AgentRegistry()  # noqa: F841 — found via the stack
+            return app_host.ensure_state("com", self.home.name + "/work", True)
+
+        directory, state = launch()
+        self.assertTrue(state.get("host_bridge_url"))
+        self.assertTrue(state.get("host_bridge_token"))
+        self.assertEqual(state.get("host_bridge_agent_id"), "primary")
+        published = app_host_bridge.load_published()
+        self.assertEqual(published["url"], state["host_bridge_url"])
+        self.assertTrue(directory.is_dir())
+
+
+class ComServerSessionTests(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.work = tempfile.TemporaryDirectory()
+        self.addCleanup(self.work.cleanup)
+        self.prev = {
+            key: os.environ.get(key)
+            for key in (
+                "LAINTAS_HOME", "LAINTAS_APP_BRIDGE_URL", "LAINTAS_APP_TOKEN",
+                "LAINTAS_APP_AGENT_ID", "LAINTAS_HOST_BRIDGE_URL",
+                "LAINTAS_HOST_BRIDGE_TOKEN", "LAINTAS_HOST_BRIDGE_AGENT_ID",
+            )
+        }
+        os.environ["LAINTAS_HOME"] = self.home.name
+        self._cwd = os.getcwd()
+        os.chdir(self.work.name)
+        self.addCleanup(os.chdir, self._cwd)
+        self.addCleanup(self._restore)
+        self.com = _load_com_server()
+
+    def _restore(self):
+        for key, value in self.prev.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+    def test_sessions_view_always_includes_host_and_open_uses_session_kinds(self):
+        os.environ["LAINTAS_HOST_BRIDGE_URL"] = "http://127.0.0.1:1"
+        os.environ["LAINTAS_HOST_BRIDGE_TOKEN"] = "h"
+        os.environ["LAINTAS_HOST_BRIDGE_AGENT_ID"] = "primary"
+        os.environ["LAINTAS_APP_BRIDGE_URL"] = "http://127.0.0.1:2"
+        os.environ["LAINTAS_APP_TOKEN"] = "a"
+        os.environ["LAINTAS_APP_AGENT_ID"] = "local-com"
+
+        def fake_kind(kind, payload=None, timeout=90.0):
+            if kind == "session-list":
+                return 200, {"sessions": [{"user": "alice", "alive": True}], "max": 8}
+            if kind == "session-open":
+                self.assertEqual(payload, {"user": "bob"})
+                return 200, {"user": "bob", "url": "http://127.0.0.1:3",
+                             "token": "bob-token", "agentId": "local-com-bob",
+                             "persistent": True}
+            return 500, {"error": kind}
+
+        with mock.patch.object(self.com, "call_session_kind", side_effect=fake_kind):
+            view = self.com.list_sessions_view()
+            self.assertEqual(view["current"], "host")
+            self.assertEqual(view["sessions"][0]["id"], "host")
+            self.assertEqual(view["sessions"][1]["id"], "alice")
+            status, opened = self.com.open_user_session("bob")
+        self.assertEqual(status, 200)
+        self.assertEqual(opened["current"], "bob")
+        self.assertEqual(self.com.current_session_id(), "bob")
+
+
+class ComHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.com = _load_com_server()
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        os.environ["LAINTAS_HOME"] = self.home.name
+        self.host = app_host_bridge.start(token="host-tok", port=0)
+        self.addCleanup(app_host_bridge.stop)
+        os.environ["LAINTAS_HOST_BRIDGE_URL"] = self.host["url"]
+        os.environ["LAINTAS_HOST_BRIDGE_TOKEN"] = "host-tok"
+        os.environ["LAINTAS_HOST_BRIDGE_AGENT_ID"] = "primary"
+        agents = [
+            _agent("primary", "Primary", role="primary", terminal="term0"),
+            _agent("scout", "Code Specialist", role="pool", terminal=None),
+            _agent("foreman", "Foreman", role="pool", terminal=None),
         ]
-        with mock.patch("agent_loop.get_agent", return_value=SimpleNamespace(chat_history=history)):
-            payload = json.load(urlopen(
-                Request(self.base + "/api/local-transcript", headers=self.auth), timeout=2))
-        self.assertEqual([item["role"] for item in payload["messages"]],
-                         ["user", "assistant", "assistant"])
-        self.assertEqual(payload["messages"][0]["content"], "Hello team")
-        self.assertEqual(payload["messages"][2]["content"], "Done.")
+        terminals = [_term("term0", stationed="primary"), _term("shell-2", parent="term0")]
+        self.patches = [
+            mock.patch("agent_loop.get_all_agents", return_value=agents),
+            mock.patch("agent_loop.get_all_terminals", return_value=terminals),
+            mock.patch("agent_loop.agent_deployment_terminal",
+                       side_effect=lambda agent: agent.stationed_terminal),
+            mock.patch("agent_loop.get_agent", return_value=SimpleNamespace(chat_history=[])),
+            mock.patch("agent_loop.get_terminal",
+                       side_effect=lambda name: next((t for t in terminals if t.name == name), None)),
+        ]
+        for patch in self.patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            self.port = sock.getsockname()[1]
+        # Bind the com handler on an ephemeral port without fighting 8787.
+        original_port = self.com.PORT
+        self.com.PORT = self.port
+        self.addCleanup(lambda: setattr(self.com, "PORT", original_port))
+        self.httpd = self.com.ThreadingHTTPServer(("127.0.0.1", self.port), self.com.Handler)
+        thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.httpd.shutdown)
+        self.base = f"http://127.0.0.1:{self.port}"
+
+    def test_roster_endpoint_returns_host_defaults_and_real_terminals(self):
+        roster = json.load(urlopen(self.base + "/api/roster", timeout=2))
+        self.assertEqual([item["id"] for item in roster["agents"]],
+                         ["primary", "scout", "foreman"])
+        self.assertEqual(roster["agents"][0]["avatar"]["style"], "char-1")
+        self.assertEqual(roster["agents"][1]["avatar"]["style"], "char-2")
+        self.assertEqual(roster["agents"][2]["avatar"]["style"], "char-3")
+        self.assertEqual({item["name"] for item in roster["terminals"]}, {"term0", "shell-2"})
+        self.assertEqual(roster["session"], "host")
+        sessions = json.load(urlopen(self.base + "/api/sessions", timeout=2))
+        self.assertEqual(sessions["sessions"][0]["id"], "host")
+        self.assertTrue(sessions["host_configured"])
+        snap = json.load(urlopen(self.base + "/api/terminals/term0/snapshot", timeout=2))
+        self.assertIn("README", snap.get("output") or snap.get("data") or "")
+        boot = json.load(urlopen(self.base + "/api/bootstrap", timeout=2))
+        self.assertTrue(boot["host_bridge_configured"])
 
 
 if __name__ == "__main__":

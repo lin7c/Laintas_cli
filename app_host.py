@@ -177,6 +177,16 @@ def ensure_state(app: str, root: str, persistent: bool) -> tuple[Path, dict]:
         "created_at": previous.get("created_at") or time.time(),
     }
     save_state(directory, state)
+    # When this is the parent CLI, publish its live roster so a nested
+    # web app can reuse primary, scout, foreman, hired agents, and the
+    # real terminal tree instead of inventing its own.
+    if os.environ.get("LAINTAS_HOST_BRIDGE", "1") != "0" and active_app() is None:
+        try:
+            import app_host_bridge
+            app_host_bridge.attach_to_state(directory, state)
+            state = load_state(directory)
+        except Exception:
+            pass
     return directory, state
 
 
@@ -710,6 +720,11 @@ def spawn_app_process(command: str, *, cwd: str, env_extra: dict,
     # files shipped next to the CLI without changing the user's cwd.
     env.setdefault("LAINTAS_CLI_ROOT", str(Path(__file__).resolve().parent))
     env.setdefault("LAINTAS_PYTHON", sys.executable)
+    try:
+        import app_host_bridge
+        app_host_bridge.inject_env(env)
+    except Exception:
+        pass
     _ensure_private_dir(Path(log_path).parent)
     log = open(log_path, "ab", buffering=0)
     kwargs: dict = {"cwd": cwd, "env": env, "stdin": subprocess.DEVNULL,
