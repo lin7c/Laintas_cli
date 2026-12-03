@@ -476,7 +476,7 @@
       }
     });
     tools.appendChild(copy);
-    row.appendChild(tools);
+    (row.querySelector(".msg-body") || row).appendChild(tools);
   }
 
   function snapshotText(data) {
@@ -538,13 +538,13 @@
     if (id) row.dataset.id = id;
     const when = time || new Date().toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     if (role === "user") {
-      row.innerHTML = `<div><div class="bubble"></div></div>`;
+      row.innerHTML = `<div class="msg-body"><div class="bubble"></div></div>`;
       fillBubble(row.querySelector(".bubble"), text, { markdown: false });
     } else {
       const src = agent ? avatarUrl(agent, presentationOf(agent)) : "/avatars/preset/char-1/idle.png";
       row.innerHTML = `
         <div class="msg-av"><img alt="" src="${src}" data-agent-id="${escapeText((agent && (agent.id || agent.name)) || "")}"></div>
-        <div>
+        <div class="msg-body">
           <div class="meta"><strong></strong><span></span></div>
           <div class="bubble"></div>
         </div>`;

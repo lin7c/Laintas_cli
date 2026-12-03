@@ -499,7 +499,7 @@ button:focus-visible, input:focus-visible {
   border-color: #c4bfb9;
   box-shadow: 0 0 0 3px rgba(28, 25, 23, 0.08);
 }
-.session-new button {
+.session-new-row button[type="submit"] {
   border: 0;
   background: var(--ink);
   color: #fff;
@@ -508,7 +508,7 @@ button:focus-visible, input:focus-visible {
   font-size: 13px;
   font-weight: 600;
 }
-.session-new button:hover { background: #292524; }
+.session-new-row button[type="submit"]:hover { background: #292524; }
 
 @media (max-width: 680px) {
   .topbar, .canvas, .composer { padding-left: 14px; padding-right: 14px; }
@@ -591,22 +591,26 @@ button:focus-visible, input:focus-visible {
   to { opacity: 1; transform: none; }
 }
 
+.msg .msg-body { position: relative; }
 .msg .msg-actions {
   position: absolute;
-  top: 16px;
-  right: 0;
+  top: 0;
+  left: calc(100% + 8px);
   display: flex;
   gap: 4px;
   opacity: 0;
-  transform: translateY(-2px);
-  transition: opacity var(--motion-fast), transform var(--motion-fast);
+  transition: opacity var(--motion-fast);
   pointer-events: none;
+  z-index: 2;
+  white-space: nowrap;
 }
-.msg.user .msg-actions { top: 0; left: 0; right: auto; }
+.msg.user .msg-actions {
+  left: auto;
+  right: calc(100% + 8px);
+}
 .msg:hover .msg-actions,
 .msg:focus-within .msg-actions {
   opacity: 1;
-  transform: none;
   pointer-events: auto;
 }
 .msg-actions button {
