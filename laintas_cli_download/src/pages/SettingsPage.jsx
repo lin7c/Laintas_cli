@@ -111,7 +111,7 @@ export default function SettingsPage() {
       <div className="max-w-2xl mx-auto">
         <motion.div initial={{ opacity: 0, y: 24 }} animate={{ opacity: 1, y: 0 }}
           transition={{ duration: 0.5, ease: [0.25, 0.46, 0.45, 0.94] }}>
-          <Link to="/" className="inline-flex items-center gap-2 text-sm transition-colors mb-8 font-mono"
+          <Link to="/download" className="inline-flex items-center gap-2 text-sm transition-colors mb-8 font-mono"
             style={{ color: 'var(--text-muted)' }}>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M19 12H5M12 19l-7-7 7-7" />

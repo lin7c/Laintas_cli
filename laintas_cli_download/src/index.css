@@ -282,16 +282,16 @@ body {
 }
 
 [data-theme="light"] {
-  --ops-bg: #f3f2ed;
-  --ops-surface: #faf9f5;
-  --ops-surface-2: #eae9e3;
+  --ops-bg: #FAF6EE;
+  --ops-surface: #ffffff;
+  --ops-surface-2: #f1ead9;
   --ops-ink: #111511;
   --ops-copy: #525b52;
   --ops-muted: #636d63;
   --ops-line: rgba(18, 24, 18, .12);
   --ops-line-strong: rgba(18, 24, 18, .24);
   --ops-grid: rgba(18, 24, 18, .055);
-  --ops-header: rgba(243, 242, 237, .86);
+  --ops-header: rgba(250, 246, 238, .86);
   --ops-shadow: rgba(18, 24, 18, .13);
 }
 
@@ -435,14 +435,15 @@ html { scroll-behavior: smooth; }
 .hp-flow-arrow { flex: 0 0 auto; margin-left: 2px; color: var(--ops-muted); }
 
 /* ── Chapter typography: the laintas.com voice ─────────────────────────────
-   Serif display lines with a gold italic second half, mono kickers behind a
-   short gold rule, and hairlines instead of boxes. The gold picks up the
-   lamplight in the photographs; light mode uses a deeper bronze for contrast. */
-.product-page { --st-gold: #d4a853; --st-gold-soft: rgba(212, 168, 83, .14); --st-gold-line: rgba(212, 168, 83, .38); --st-allow: #5ec68c; --st-ask: #d9a94f; --st-deny: #e0766f; }
-[data-theme="light"] .product-page { --st-gold: #946623; --st-gold-soft: rgba(148, 102, 35, .1); --st-gold-line: rgba(148, 102, 35, .36); --st-allow: #1f8a55; --st-ask: #9a6a12; --st-deny: #b8423a; }
+   Serif display lines with an italic second half, mono kickers behind a
+   short rule, and hairlines instead of boxes. The emphasis word takes
+   --st-title: gold in dark mode; in light mode the laintas.com heading
+   green ink (#22372c), while interactive accents stay bronze (--st-gold). */
+.product-page { --st-title: #d4a853; --st-gold: #d4a853; --st-gold-soft: rgba(212, 168, 83, .14); --st-gold-line: rgba(212, 168, 83, .38); --st-allow: #5ec68c; --st-ask: #d9a94f; --st-deny: #e0766f; }
+[data-theme="light"] .product-page { --st-title: #22372c; --st-gold: #8a5a36; --st-gold-soft: rgba(138, 90, 54, .1); --st-gold-line: rgba(138, 90, 54, .36); --st-allow: #1f8a55; --st-ask: #9a6a12; --st-deny: #b8423a; }
 
 .st-display { margin: 0; color: var(--ops-ink); font-family: var(--font-display); font-weight: 600; letter-spacing: -.015em; }
-.st-display em { color: var(--st-gold); font-style: italic; font-weight: 500; }
+.st-display em { color: var(--st-title); font-style: italic; font-weight: 500; }
 .st-display em:lang(zh) { font-style: normal; }
 
 
@@ -479,7 +480,7 @@ html { scroll-behavior: smooth; }
 .st-compare-row > span:nth-child(3) svg { flex: 0 0 auto; margin-top: 4px; color: var(--st-gold); }
 .st-compare-head { padding: 11px 0; }
 .st-compare-head > span { color: var(--ops-muted) !important; font: 500 10px/1.4 var(--font-mono) !important; letter-spacing: .14em; text-transform: uppercase; }
-.st-compare-head > span:nth-child(3) { color: var(--st-gold) !important; }
+.st-compare-head > span:nth-child(3) { color: var(--st-title) !important; }
 
 .st-caps { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 34px 30px; margin-top: 52px; }
 .st-caps article > svg { color: var(--st-gold); }
@@ -508,7 +509,7 @@ html { scroll-behavior: smooth; }
 
 /* Pricing: a ledger, not a card grid. */
 .st-plans { margin-top: 36px; border-top: 1px solid var(--ops-line-strong); }
-.st-plan { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 20px; gap: 24px; padding: 24px 16px 24px 0; border-bottom: 1px solid var(--ops-line); color: inherit; text-decoration: none; transition: background .2s ease; }
+.st-plan { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) 20px; gap: 24px; padding: 17px 16px 17px 0; border-bottom: 1px solid var(--ops-line); color: inherit; text-decoration: none; transition: background .2s ease; }
 .st-plan:hover { background: var(--st-gold-soft); }
 .st-plan-highlight { padding-left: 18px; background: var(--st-gold-soft); }
 .st-plan-price p { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; color: var(--ops-muted); font: 500 11px/1.4 var(--font-mono); letter-spacing: .12em; text-transform: uppercase; }
@@ -562,9 +563,11 @@ html { scroll-behavior: smooth; }
 .st-start strong { display: block; margin-top: 10px; color: var(--ops-ink); font-size: 14.5px; font-weight: 600; }
 .st-start p { margin: 6px 0 0; color: var(--ops-muted); font-size: 12.5px; line-height: 1.6; }
 
-.st-packages { display: grid; margin-top: 12px; border-top: 1px solid var(--ops-line-strong); }
-.st-packages a { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto auto; align-items: center; gap: 16px; padding: 15px 4px; border-bottom: 1px solid var(--ops-line); color: inherit; text-decoration: none; transition: background .2s ease; }
-.st-packages a:hover { background: var(--st-gold-soft); }
+.st-packages { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 14px; margin-top: 16px; }
+.st-packages a { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 8px 14px; padding: 18px 20px; border: 1px solid var(--ops-line); border-radius: var(--radius-card); background: var(--surface-1); color: inherit; text-decoration: none; transition: background .2s ease, border-color .2s ease; }
+.st-packages a:hover { background: var(--st-gold-soft); border-color: var(--st-gold-line); }
+.st-packages code { grid-column: 2; grid-row: 2; }
+.st-packages em { grid-column: 3; grid-row: 1; }
 .st-packages a > svg { color: var(--st-gold); }
 .st-packages a > span { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .st-packages strong { color: var(--ops-ink); font-size: 14.5px; font-weight: 600; }
@@ -572,11 +575,8 @@ html { scroll-behavior: smooth; }
 .st-packages code { color: var(--ops-muted); font: 500 11px/1 var(--font-mono); font-variant-numeric: tabular-nums; }
 .st-packages em { display: inline-flex; align-items: center; gap: 6px; color: var(--ops-copy); font-size: 12.5px; font-style: normal; font-weight: 600; }
 .st-packages a:hover em { color: var(--st-gold); }
-#helpwo-windows { scroll-margin-top: 96px; }
-@media (max-width: 640px) {
-  .st-packages #helpwo-windows code { display: block; grid-column: 2 / -1; grid-row: 2; line-height: 1.5; }
-  .st-packages #helpwo-windows em { grid-column: 3; grid-row: 1; }
-}
+/* The #helpwo-windows package row is no longer rendered anywhere, so its
+   rules were removed together with the package card grid above. */
 
 @media (max-width: 1180px) {
   .st-caps, .st-gates, .st-start { grid-template-columns: 1fr; }
@@ -609,7 +609,7 @@ html { scroll-behavior: smooth; }
   .st-install-line { flex-direction: column; align-items: stretch; padding: 16px; }
   .st-install-line code { font-size: 12px; }
   .st-copy { align-self: flex-end; }
-  .st-packages a { grid-template-columns: 20px minmax(0, 1fr) auto; }
+  .st-packages a { grid-template-columns: 20px minmax(0, 1fr) auto; padding: 16px; }
   .st-packages code { display: none; }
 }
 
@@ -726,4 +726,257 @@ main:focus { outline: none; }
 @media (max-width: 380px) {
   .header-brand > span:not(.laintas-mark) { display: none; }
   .header-brand { min-width: 44px; min-height: 44px; }
+}
+
+/* Demo page: one screen, one video. Scoped to .demo-page only; .hp-video
+   itself stays shared with the home hero. */
+.demo-page { padding-top: 128px; }
+.demo-page h1.st-display { font-size: clamp(34px, 3.4vw, 52px); }
+.demo-page .hp-video { margin-top: 30px; }
+@media (max-width: 640px) {
+  .demo-page { padding-top: 104px; }
+}
+
+/* ── B-scheme full-page alignment (2026-12-04) ───────────────────────────
+   Light theme is aligned to the laintas.com design language: white cards
+   on the beige ground, elevation from soft green-tinted shadows (the main
+   site --site-shadow family), dividers only in the lightest line token,
+   and one shared section rhythm. Dark theme keeps its current surfaces
+   and colours; only the shared rhythm and radii reach it. */
+.product-page {
+  --card-shadow: 0 18px 48px rgb(0 0 0 / .24);
+  --card-shadow-soft: 0 10px 30px rgb(0 0 0 / .18);
+  --media-shadow: 0 16px 48px rgb(0 0 0 / .45);
+}
+[data-theme="light"] .product-page {
+  --card-shadow: 0 18px 48px rgb(27 50 33 / .10);
+  --card-shadow-soft: 0 10px 30px rgb(27 50 33 / .07);
+  --media-shadow: 0 24px 60px rgb(27 50 33 / .16);
+}
+
+/* One section rhythm for the whole page. */
+.hp-section { padding-top: 84px; }
+.hp-flow-block, .st-gate-block { margin-top: 84px; }
+.st-head > p:last-child { margin-top: 16px; }
+.st-lead { margin-top: 20px; }
+.st-caps { margin-top: 40px; gap: 28px 30px; }
+.st-compare { margin-top: 36px; }
+.st-journey { margin-top: 36px; }
+.st-journey li { padding-bottom: 22px; }
+.st-plans { margin-top: 32px; }
+.st-eco-title { margin-top: 44px; }
+.product-footer { margin-top: 56px; }
+
+/* Dividers take the lightest line token; stronger lines stay on components. */
+.st-compare, .st-plans { border-top-color: var(--ops-line); }
+.st-facts div, .st-start li { border-top-color: var(--ops-line); }
+
+/* Install command as a main-site white card. */
+.st-install { border-radius: 14px; }
+[data-theme="light"] .st-install {
+  border-color: var(--ops-line);
+  box-shadow: var(--card-shadow);
+}
+[data-theme="light"] .st-install-line code {
+  padding: 10px 14px;
+  border-radius: 9px;
+  background: var(--ops-surface-2);
+}
+.st-copy { border-radius: 9px; }
+
+/* Media frame: main-site radius and shadow, hairline inset on the image. */
+.hp-video-frame {
+  border-radius: 14px;
+  box-shadow: var(--media-shadow), inset 0 0 0 1px oklch(1 0 0 / .08);
+}
+
+/* Safety gates become white cards in light mode; the tone edge stays. */
+[data-theme="light"] .st-gate {
+  background: var(--surface-1);
+  border-color: var(--ops-line);
+  border-top: 2px solid var(--tone);
+  box-shadow: var(--card-shadow-soft);
+}
+
+/* Pricing highlight borrows the main site rail tint in light mode. */
+[data-theme="light"] .st-plan-highlight { background: #e8eee2; }
+[data-theme="light"] .st-plan:hover { background: rgb(27 50 33 / .05); }
+
+/* Package cards calibrated to the main-site card spec. */
+.st-packages a {
+  border-radius: 14px;
+  padding: 20px;
+  transition: background var(--dur-2) ease-out, border-color var(--dur-2) ease-out, box-shadow var(--dur-2) ease-out, transform var(--dur-2) ease-out;
+}
+[data-theme="light"] .st-packages a {
+  border-color: var(--ops-line);
+  box-shadow: var(--card-shadow-soft);
+}
+[data-theme="light"] .st-packages a:hover {
+  background: var(--surface-1);
+  border-color: var(--st-gold-line);
+  box-shadow: var(--card-shadow);
+  transform: translateY(-2px);
+}
+
+/* Press feedback on the low-frequency actions. */
+.st-button:active, .st-copy:active, .st-button-primary:active { transform: scale(.97); }
+
+@media (max-width: 960px) {
+  .hp-section { padding-top: 64px; }
+  .hp-flow-block, .st-gate-block { margin-top: 64px; }
+}
+@media (max-width: 640px) {
+  .hp-section { padding-top: 56px; }
+  .hp-flow-block, .st-gate-block { margin-top: 56px; }
+  .product-footer { margin-top: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .st-packages a:hover { transform: none; }
+  .st-button:active, .st-copy:active, .st-button-primary:active { transform: none; }
+}
+
+/* ── Standalone download page (/download) ───────────────────────────────
+   Composed after the approved B-scheme concept: a centred narrow column
+   on the beige ground, deep-green serif title (light) with a brown
+   action colour, platform pills, one white install card, three steps
+   split by hairlines, and every package as a white card. Every colour
+   comes from the shared --ops / --st tokens, so the dark theme follows
+   automatically (gold takes the title/accent role there, as elsewhere
+   on the site); nothing below hard-codes a light-only surface. */
+.dlp-page { padding-top: 132px; }
+.dlp-shell { width: min(1020px, calc(100% - 48px)); margin-inline: auto; }
+.dlp-glyph-belly { fill: var(--glyph-belly, var(--ops-bg)); }
+.dlp-glyph-beak { fill: var(--st-gold); }
+
+.dlp-head { text-align: center; }
+.dlp-title { color: var(--ops-ink); font-size: clamp(38px, 4.6vw, 58px); line-height: 1.12; }
+[data-theme="light"] .dlp-title { color: var(--st-title); }
+.dlp-lead { max-width: 62ch; margin: 18px auto 0; color: var(--ops-copy); font-size: 16.5px; line-height: 1.8; }
+
+/* Platform pills: one centred row, the active platform filled. */
+.dlp-pills { display: flex; flex-wrap: wrap; justify-content: center; gap: 14px; margin-top: 36px; }
+.dlp-pill {
+  --glyph-belly: var(--ops-bg);
+  display: inline-flex; align-items: center; gap: 10px;
+  min-height: 54px; padding: 0 32px;
+  border: 1px solid var(--ops-line-strong); border-radius: 999px;
+  background: transparent; color: var(--ops-ink);
+  font: 600 16.5px var(--font-sans); cursor: pointer;
+  transition: background .2s ease-out, border-color .2s ease-out, color .2s ease-out, transform .2s ease-out;
+}
+.dlp-pill:hover { border-color: var(--st-gold-line); }
+.dlp-pill:active { transform: scale(.97); }
+.dlp-pill[aria-pressed="true"] { background: var(--st-gold); border-color: transparent; color: #17120a; --glyph-belly: var(--st-gold); }
+[data-theme="light"] .dlp-pill[aria-pressed="true"] { background: var(--st-title); color: #fffaf0; --glyph-belly: var(--st-title); }
+
+/* One-click install card. */
+.dlp-install-card {
+  margin-top: 34px; padding: 26px 28px 20px;
+  border: 1px solid var(--ops-line); border-radius: 14px;
+  background: var(--surface-1); box-shadow: var(--card-shadow-soft);
+}
+[data-theme="light"] .dlp-install-card { box-shadow: var(--card-shadow); }
+.dlp-install-title { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--ops-ink); font-size: 19px; font-weight: 650; }
+.dlp-install-desc { margin: 8px 0 0; color: var(--ops-copy); font-size: 14.5px; line-height: 1.7; }
+.dlp-command { display: flex; align-items: stretch; gap: 14px; margin-top: 20px; }
+.dlp-command code {
+  flex: 1; min-width: 0; display: flex; align-items: center;
+  padding: 14px 18px; border-radius: 9px; background: var(--ops-surface-2);
+  color: var(--ops-ink); font: 14.5px var(--font-mono);
+  white-space: nowrap; overflow-x: auto;
+}
+.dlp-command code span { margin-right: 12px; color: var(--ops-muted); user-select: none; }
+.dlp-copy {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  min-height: 50px; padding: 0 26px; border: 0; border-radius: 999px;
+  background: var(--st-gold); color: #17120a;
+  font: 600 15px var(--font-sans); cursor: pointer;
+  transition: background .2s ease-out, transform .2s ease-out;
+}
+[data-theme="light"] .dlp-copy { color: #fffaf0; }
+.dlp-copy:hover { background: color-mix(in srgb, var(--st-gold) 88%, #fff); }
+.dlp-copy:active { transform: scale(.97); }
+.dlp-feedback { min-height: 20px; margin: 12px 0 0; color: var(--ops-muted); font-size: 13px; }
+.dlp-feedback[data-state="copied"] { color: var(--st-allow); }
+.dlp-feedback[data-state="failed"] { color: var(--st-deny); }
+
+/* Three steps, split by the lightest hairline. */
+.dlp-steps { display: flex; margin: 46px 0 0; padding: 0; list-style: none; }
+.dlp-step { position: relative; flex: 1; padding: 0 20px; text-align: center; }
+.dlp-step:not(:first-child)::before {
+  content: ""; position: absolute; left: 0; top: 8px; bottom: 8px;
+  width: 1px; background: var(--ops-line);
+}
+.dlp-step-icon { display: flex; justify-content: center; margin-bottom: 12px; color: var(--ops-muted); }
+.dlp-step-title { display: flex; align-items: center; justify-content: center; gap: 9px; margin: 0; color: var(--ops-ink); font-size: 16px; font-weight: 650; }
+.dlp-step-num {
+  display: inline-flex; align-items: center; justify-content: center; flex: none;
+  width: 26px; height: 26px; border-radius: 50%;
+  background: var(--st-gold); color: #17120a; font-size: 13px; font-weight: 700;
+}
+[data-theme="light"] .dlp-step-num { color: #fffaf0; }
+.dlp-step-desc { margin: 8px 0 0; color: var(--ops-copy); font-size: 13.5px; line-height: 1.7; }
+
+/* Package cards: icon centred, name, real spec line, full-width action. */
+.dlp-packages-block { margin-top: 66px; }
+.dlp-packages-title { color: var(--ops-ink); font-size: clamp(27px, 2.8vw, 36px); }
+[data-theme="light"] .dlp-packages-title { color: var(--st-title); }
+.dlp-packages { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin-top: 24px; }
+.dlp-card {
+  --glyph-belly: var(--ops-surface);
+  display: flex; flex-direction: column; align-items: center;
+  padding: 28px 20px 22px;
+  border: 1px solid var(--ops-line); border-radius: 14px;
+  background: var(--surface-1); color: inherit; text-decoration: none;
+  box-shadow: var(--card-shadow-soft);
+  transition: background .2s ease-out, border-color .2s ease-out, box-shadow .2s ease-out, transform .2s ease-out;
+}
+.dlp-card:hover { border-color: var(--st-gold-line); box-shadow: var(--card-shadow); transform: translateY(-2px); }
+.dlp-card-glyph { display: flex; color: var(--st-title); }
+[data-theme="dark"] .dlp-card-glyph { color: var(--ops-ink); }
+.dlp-card-name { margin-top: 16px; color: var(--ops-ink); font-size: 16.5px; font-weight: 650; text-align: center; }
+.dlp-card-spec { margin-top: 6px; color: var(--ops-copy); font-size: 13px; text-align: center; }
+.dlp-card-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+  width: 100%; min-height: 46px; margin-top: 20px; border-radius: 999px;
+  background: var(--st-gold); color: #17120a; font-size: 14.5px; font-weight: 600;
+  transition: background .2s ease-out;
+}
+[data-theme="light"] .dlp-card-btn { color: #fffaf0; }
+.dlp-card:hover .dlp-card-btn { background: color-mix(in srgb, var(--st-gold) 88%, #fff); }
+
+/* Closing help links, centred, hairline-separated by middle dots. */
+.dlp-helplinks {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: center;
+  gap: 6px 12px; margin: 44px 0 0; color: var(--ops-copy);
+  font-size: 14px; text-align: center;
+}
+.dlp-helplinks a {
+  display: inline-flex; align-items: center; gap: 5px; min-height: 32px;
+  color: var(--ops-ink); text-decoration: none;
+}
+.dlp-helplinks a:hover { color: var(--st-gold); text-decoration: underline; text-underline-offset: 4px; }
+.dlp-dot { color: var(--ops-muted); }
+
+.dlp-pill:focus-visible, .dlp-copy:focus-visible, .dlp-card:focus-visible, .dlp-helplinks a:focus-visible {
+  outline: 2px solid var(--st-gold); outline-offset: 3px;
+}
+
+@media (max-width: 960px) {
+  .dlp-packages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .dlp-page { padding-top: 108px; }
+  .dlp-shell { width: calc(100% - 32px); }
+  .dlp-pill { min-height: 50px; padding: 0 22px; font-size: 15.5px; }
+  .dlp-install-card { padding: 22px 18px 16px; }
+  .dlp-command { flex-direction: column; }
+  .dlp-steps { flex-direction: column; gap: 26px; }
+  .dlp-step:not(:first-child)::before { display: none; }
+  .dlp-packages { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .dlp-card:hover { transform: none; }
+  .dlp-pill:active, .dlp-copy:active { transform: none; }
 }

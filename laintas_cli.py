@@ -9533,6 +9533,7 @@ In PLAN mode, investigate and update the approved plan through the provided plan
 - For a change, operation, or tracked task, wait until required actions and verification results are known, then call `task_complete` with a self-contained outcome summary. Do not batch `task_complete` with an operation whose result is not yet known.
 - If work remains, continue with the next useful action. If no safe progress is possible, report the concrete blocker and the smallest input or authority needed.
 - Keep the final response concise, lead with the outcome, and include file locations or source citations only when they help the user verify the result.
+- Answer in the user's language; keep code, paths, commands, API names, and quoted source text unchanged.
 </completion>
 
 <safety>
@@ -11522,8 +11523,17 @@ def _call_backend_stream_impl(
         # heuristic (which only applies when the finish is NOT clean) missed it,
         # and the call ran with args={}. Of 56 calls in one session that all
         # stopped exactly at the 512-token ceiling, only 2 were being flagged.
+        # A turn that emitted only reasoning text (empty content and zero tool
+        # calls) is a reasoning-only stall even when the provider labels it
+        # `finish_reason="stop"`. Treating it as a `reasoning` truncation gives
+        # the loop a targeted recovery hint instead of blind empty-response retries.
+        _reasoning_only_stop = (
+            not accumulated.strip()
+            and not native_calls
+            and bool(reasoning_accumulated.strip())
+        )
         _truncated_turn = (finish_reason == "length" or _hit_ceiling
-                           or bool(_damaged_calls))
+                           or bool(_damaged_calls) or _reasoning_only_stop)
 
         # Why the turn was cut off. agent_loop used to infer this from "reply is
         # empty and reasoning is not", which mis-fires on the single most common
@@ -14774,6 +14784,7 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     ("/mode", "delete"): _arg_rule(2, "/mode delete [name]"),
     ("/mode", "review"): _arg_rule(1, "/mode review"),
     ("/mode", "study"): _arg_rule(1, "/mode study"),
+    ("/mode", "lite"): _arg_rule(1, "/mode lite"),
     ("/mode", "step"): _arg_rule(1, "/mode step"),
     ("/mode", "approve"): _arg_rule(1, "/mode approve"),
     ("/mode", "list"): _arg_rule(1, "/mode list"),
@@ -19344,10 +19355,15 @@ def _print_mode_activation_note(name: str) -> None:
             f"this session.[/dim]")
         return
     if mode_manager.is_read_only_mode():
-        detail = ("You write the code and run the commands; the agent teaches "
-                  "and checks your work. "
-                  if name == "study" else
-                  "No file writes or commands. ")
+        if name == "lite":
+            detail = (
+                "Ultra-light companion mode: web search and concise Q&A only "
+                "(no file writes or shell commands; low context overhead for small models). "
+            )
+        elif name == "study":
+            detail = "You write the code and run the commands; the agent teaches and checks your work. "
+        else:
+            detail = "No file writes or commands. "
         console.print(f"[dim]↳ {detail}Use /mode act to switch back.[/dim]")
 
 
@@ -29744,10 +29760,11 @@ def _bg_reader_cbreak_mode(target_queue: queue.Queue,
                     already_set = interrupt_event.is_set()
                     interrupt_event.set()
                     if not already_set:
-                        console.print(interrupt_hint or (
-                            "\n[dim]Esc received - stopping. A tool "
-                            "already running finishes first; press "
-                            "Ctrl+C twice quickly to force exit "
+                        _hint = (interrupt_hint() if callable(interrupt_hint)
+                                 else interrupt_hint)
+                        console.print(_hint or (
+                            "\n[dim]Esc received - cancelling request... "
+                            "Press Ctrl+C twice quickly to force exit "
                             "now.[/dim]"))
                 else:
                     _set_run_input_state("input_active")
@@ -30775,6 +30792,32 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
     _old_sigint = signal.getsignal(signal.SIGINT)
 
     _last_ctrl_c = [0.0]  # closure-stored timestamp for double-press detection
+    _live_active_tool = [""]
+
+    def _running_tool_name() -> str:
+        name = _live_active_tool[0]
+        if name:
+            return name
+        if active_agent is not None:
+            active = (active_agent.state or {}).get("_active_tool")
+            if isinstance(active, dict):
+                return str(active.get("name") or "").strip()
+            if isinstance(active, str):
+                return active.strip()
+        return ""
+
+    def _esc_interrupt_hint() -> str:
+        tool_name = _running_tool_name()
+        if tool_name:
+            return (
+                f"\n[dim]Esc received - stopping after the running tool "
+                f"({escape(tool_name)}) finishes; press Ctrl+C twice "
+                f"quickly to force exit now.[/dim]"
+            )
+        return (
+            "\n[dim]Esc received - cancelling request... Press "
+            "Ctrl+C twice quickly to force exit now.[/dim]"
+        )
 
     def _soft_interrupt(signum, frame):
         # During an AI run, a single Ctrl+C is swallowed so that terminal
@@ -30791,11 +30834,15 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
             _old_sigint(signum, frame)
             return
         _last_ctrl_c[0] = now
+        tool_name = _running_tool_name()
+        _detail = (
+            f"stopping after the running tool ({escape(tool_name)}) finishes"
+            if tool_name else
+            "takes effect within a moment, including while the model is thinking"
+        )
         console.print(
-            "\n[dim]Ctrl+C ignored during AI run. Press Esc to interrupt "
-            "(takes effect within a moment, including while the model is "
-            "thinking; a tool already running finishes first), or press "
-            "Ctrl+C twice quickly to force exit.[/dim]")
+            f"\n[dim]Ctrl+C ignored during AI run. Press Esc to interrupt "
+            f"({_detail}), or press Ctrl+C twice quickly to force exit.[/dim]")
 
     signal.signal(signal.SIGINT, _soft_interrupt)
 
@@ -30831,6 +30878,13 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
     _progress_reporter = reporter
 
     def _publish_report_evidence(state, phase):
+        active = (state or {}).get("_active_tool") if isinstance(state, dict) else None
+        if isinstance(active, dict):
+            _live_active_tool[0] = str(active.get("name") or "").strip()
+        elif isinstance(active, str):
+            _live_active_tool[0] = active.strip()
+        else:
+            _live_active_tool[0] = ""
         children = []
         if active_agent is not None:
             for child_id in list(active_agent.child_ids)[:20]:
@@ -30848,7 +30902,8 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
                     })
         reporter.publish(state, phase, children)
 
-    _start_bg_input_reader(_msg_queue, _interrupt_event)
+    _start_bg_input_reader(_msg_queue, _interrupt_event,
+                           interrupt_hint=_esc_interrupt_hint)
 
     # Everything the loop prints is Agent conversation — record it into the
     # /agents mirror. Output outside a run (banner, prompts, idle chatter)
@@ -30884,7 +30939,12 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
                 subtasks = None
                 if strategy in (auto_pilot.PARALLEL_HINT, auto_pilot.PIPELINE_HINT):
                     decompose_timeout = float(get_runtime_config("auto_pilot_decompose_timeout") or 3.0)
-                    subtasks = auto_pilot.decompose_task(user_input, strategy, timeout=decompose_timeout)
+                    _plan_ctx = (run_ui.status(label="Planning…")
+                                 if run_ui is not None else nullcontext())
+                    with _plan_ctx:
+                        subtasks = auto_pilot.decompose_task(
+                            user_input, strategy, timeout=decompose_timeout,
+                            interrupt_event=_interrupt_event)
 
                 # Build hint: use decomposed hint if available, else generic.
                 if subtasks and len(subtasks) >= 2:
@@ -30928,28 +30988,42 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
         _step_cap = None
 
     try:
-        loop_agent_id = active_agent.id if active_agent is not None else None
-        with thread_agent(loop_agent_id or "primary"):
-            response = run_agent_loop(
-                deps, effective_input, session, agent_state, chat_history,
-                events_cb=events_cb,
-                existing_session=existing_session,
-                depth=(active_agent.depth if loop_agent_id else 0),
-                agent_id=loop_agent_id,
-                # This process's REPL owns the tty, whoever it is focused on.
-                # A hired agent is registered at depth 1; without this it would
-                # be rendered as if it were someone else's background worker.
-                foreground=(_repl_process_depth() == 0),
-                interrupt_event=_interrupt_event,
-                message_queue=_msg_queue,
-                continue_thread=continue_thread,
-                # STEP mode caps each run to one model iteration; the user
-                # advances with Enter (/continue). Only the foreground REPL
-                # passes this, so sub-agents are never affected.
-                max_loops_override=_step_cap,
-                step_mode=_step_cap is not None,
-                progress_cb=_publish_report_evidence,
-            )
+        if _interrupt_event.is_set():
+            console.print("\n[yellow]Interrupted by user (Esc).[/yellow]")
+            response = {
+                "success": False,
+                "msg": "",
+                "state": agent_state,
+                "session": existing_session,
+                "exit_reason": TRANSITION_INTERRUPTED,
+                "turn_status": "interrupted",
+                "task_status": "incomplete",
+                "completion_source": "",
+                "_history_recorded": False,
+            }
+        else:
+            loop_agent_id = active_agent.id if active_agent is not None else None
+            with thread_agent(loop_agent_id or "primary"):
+                response = run_agent_loop(
+                    deps, effective_input, session, agent_state, chat_history,
+                    events_cb=events_cb,
+                    existing_session=existing_session,
+                    depth=(active_agent.depth if loop_agent_id else 0),
+                    agent_id=loop_agent_id,
+                    # This process's REPL owns the tty, whoever it is focused on.
+                    # A hired agent is registered at depth 1; without this it would
+                    # be rendered as if it were someone else's background worker.
+                    foreground=(_repl_process_depth() == 0),
+                    interrupt_event=_interrupt_event,
+                    message_queue=_msg_queue,
+                    continue_thread=continue_thread,
+                    # STEP mode caps each run to one model iteration; the user
+                    # advances with Enter (/continue). Only the foreground REPL
+                    # passes this, so sub-agents are never affected.
+                    max_loops_override=_step_cap,
+                    step_mode=_step_cap is not None,
+                    progress_cb=_publish_report_evidence,
+                )
     except Exception as exc:
         run_error = f"{type(exc).__name__}: {exc}"
         _trace = traceback.format_exc()
@@ -31008,6 +31082,13 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
             "error": run_error,
         }
     finally:
+        # Pause the Thinking/Planning spinner before teardown so it never
+        # lingers on screen while closing reporters or persisting state.
+        if run_ui is not None:
+            try:
+                run_ui.pause()
+            except Exception:
+                pass
         _foreground_run_active = False
         _foreground_run_thread = None
         reporter.close()
@@ -31283,6 +31364,18 @@ def _parse_subtask_json(text: str):
         except (json.JSONDecodeError, ValueError):
             pass
 
+    # Fallback: numbered or bulleted step lists when a model answers with
+    # structured prose instead of a strict JSON array.
+    step_lines = []
+    for raw_line in text.splitlines():
+        m = _re.match(r"^\s*(?:\d+[.)]|[-*+])\s+(.+?)\s*$", raw_line)
+        if m:
+            item = m.group(1).strip().strip("`")
+            if len(item) >= 4:
+                step_lines.append(item)
+    if 2 <= len(step_lines) <= 6:
+        return step_lines
+
     # Last resort: extract individual quoted strings.
     strings = _re.findall(r'["\']([^"\']{4,})["\']', text)
     if strings and len(strings) >= 2:
@@ -31303,15 +31396,31 @@ _startup_auto_approve: Optional[str] = None
 _startup_first_message: Optional[str] = None
 
 
-def _decompose_task_via_backend(task: str, strategy: str, timeout: float):
+def _decompose_task_via_backend(task: str, strategy: str, timeout: float,
+                                interrupt_event: Optional[threading.Event] = None):
     """Bound both inference and retry delays by the decomposition deadline."""
     if not aux_calls_enabled():
+        return None
+    if interrupt_event is not None and interrupt_event.is_set():
         return None
     timeout = max(0.001, float(timeout))
     cancel = threading.Event()
     timer = threading.Timer(timeout, cancel.set)
     timer.daemon = True
     timer.start()
+    watcher_stop = threading.Event()
+
+    def _watch_interrupt():
+        while not watcher_stop.is_set() and not cancel.is_set():
+            if interrupt_event is not None and interrupt_event.is_set():
+                cancel.set()
+                return
+            watcher_stop.wait(0.05)
+
+    watcher = None
+    if interrupt_event is not None:
+        watcher = threading.Thread(target=_watch_interrupt, daemon=True)
+        watcher.start()
     try:
         mode_word = ("independent" if strategy == auto_pilot.PARALLEL_HINT
                      else "sequential")
@@ -31325,19 +31434,25 @@ def _decompose_task_via_backend(task: str, strategy: str, timeout: float):
             load_session() or {}, message=task, system_prompt=system_prompt,
             current_path=os.getcwd(), tools_enabled=False,
             task_kind="auto_pilot_decompose", interrupt_event=cancel,
+            # Short strict-JSON call: disable reasoning so thinking tokens do
+            # not consume the 500-token output cap before the JSON array starts.
+            effort_override="none",
             request_timeout_override=timeout,
             max_tokens_override=int(get_runtime_config("auto_pilot_decompose_max_tokens") or 500),
         )
-        if cancel.is_set():
+        if cancel.is_set() or (interrupt_event is not None and interrupt_event.is_set()):
             return None
         reply = (result or {}).get("reply", "")
         return _parse_subtask_json(reply) if reply else None
     except Exception:
         return None
     finally:
+        watcher_stop.set()
         cancel.set()
         timer.cancel()
         timer.join()
+        if watcher is not None:
+            watcher.join(timeout=0.5)
 
 
 def _split_startup_list(value: Optional[str]) -> list:

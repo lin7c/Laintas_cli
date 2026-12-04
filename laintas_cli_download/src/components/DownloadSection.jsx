@@ -1,45 +1,11 @@
-import { useEffect, useRef, useState } from 'react';
-import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom';
+import { Link } from 'react-router-dom';
 import {
-  ArrowDownToLine, ArrowRight, ArrowUpRight, Check, Code2, Copy,
-  Laptop, Monitor, Package, Play, Pause, RotateCcw, BookOpen,
+  ArrowRight, ArrowUpRight, BookOpen, Check, Play,
 } from 'lucide-react';
 import { useLanguage } from '@/contexts/LanguageContext';
 import SiteFooter from './SiteFooter';
-import { Tabs, TabsList, TabsTrigger, TabsContent } from './ui/tabs';
-import { useClipboard } from '../hooks/useClipboard';
-import { useRelease } from '../hooks/useRelease';
-import { useMotionPreference } from '../hooks/useMotionPreference';
-
-// The site mirrors the verified assets from the latest GitHub Release.
-const RELEASE_BASE = 'https://cli.laintas.com/releases/latest';
-// laintas-cli-windows: the CLI in its own terminal window. It is published
-// beside the Unix releases, apart from the Helpwow desktop channel in /windows/.
-const WINDOWS_DOWNLOAD = 'https://cli.laintas.com/windows-cli/beta-v5/laintas-cli-windows_beta-v5_x64-setup.exe';
-const WINDOWS_RELEASE = { version: 'beta v5', installer: WINDOWS_DOWNLOAD };
-// The Windows channel publishes its own pointer file; read it live so this
-// page can never point at a superseded installer again.
-const WINDOWS_POINTER = 'https://cli.laintas.com/windows-cli/download.json';
-const INSTALL_COMMANDS = {
-  linux: 'curl -fsSL https://cli.laintas.com/install.sh | bash',
-  mac: 'curl -fsSL https://cli.laintas.com/install.sh | bash',
-  windows: 'irm https://cli.laintas.com/install.ps1 | iex',
-};
-
-// The three tabs are equal-width flex items, so the indicator position is
-// pure arithmetic on the active index -- no measurement, no spring.
-const PLATFORM_INDEX = { linux: 0, mac: 1, windows: 2 };
-
-// Direct packages, for people who do not pipe scripts into their shell.
-// The rolling release pointer owns version and asset metadata.
-const PACKAGES = [
-  { id: 'linux-amd64', icon: Package, file: 'laintas-cli_linux_amd64.tar.gz', names: { zh: 'Linux · x86_64', en: 'Linux · x86_64' } },
-  { id: 'linux-arm64', icon: Package, file: 'laintas-cli_linux_arm64.tar.gz', names: { zh: 'Linux · arm64', en: 'Linux · arm64' } },
-  { id: 'mac-arm', icon: Laptop, file: 'laintas-cli_darwin_arm64.tar.gz', names: { zh: 'macOS · Apple Silicon', en: 'macOS · Apple Silicon' } },
-  { id: 'mac-intel', icon: Laptop, file: 'laintas-cli_darwin_amd64.tar.gz', names: { zh: 'macOS · Intel', en: 'macOS · Intel' } },
-  { id: 'windows', icon: Monitor, href: WINDOWS_DOWNLOAD, names: { zh: 'Windows 桌面版', en: 'Windows desktop' }, tag: { zh: '无需 WSL', en: 'No WSL' } },
-  { id: 'source', icon: Code2, file: 'laintas-cli_source.zip', names: { zh: '源码包', en: 'Source package' } },
-];
+import DemoVideo from './DemoVideo';
+import { InstallBar, PackageGrid, RELEASE_BASE, useInstallState } from './InstallPanel';
 
 // Pricing shown on this page mirrors laintas.com/pricing (the authoritative
 // source: laintas server/plans.js, served at laintas.com/api/plans). Values
@@ -140,33 +106,7 @@ const COPY = {
 export default function DownloadSection() {
   const { lang } = useLanguage();
   const c = COPY[lang] || COPY.en;
-  const release = useRelease();
-  const [windowsRelease, setWindowsRelease] = useState(WINDOWS_RELEASE);
-  const [params] = useSearchParams();
-  const location = useLocation();
-  const navigate = useNavigate();
-  const [detectedPlatform] = useState(() => /Windows/i.test(navigator.userAgent) ? 'windows' : /Macintosh|Mac OS X/i.test(navigator.userAgent) ? 'mac' : 'linux');
-  const platformParam = ['linux', 'mac', 'windows'].includes(params.get('platform')) ? params.get('platform') : detectedPlatform;
-  const [installPlatform, selectPlatform] = useState(platformParam);
-  useEffect(() => selectPlatform(platformParam), [platformParam]);
-  const setInstallPlatform = platform => {
-    selectPlatform(platform);
-    const next = new URLSearchParams(params);
-    next.set('platform', platform);
-    navigate({ search: `?${next}`, hash: location.hash }, { preventScrollReset: true });
-  };
-
-  useEffect(() => {
-    const controller = new AbortController();
-    fetch(WINDOWS_POINTER, { signal: controller.signal })
-      .then((response) => response.ok ? response.json() : Promise.reject(new Error('windows pointer lookup failed')))
-      .then((data) => {
-        if (!controller.signal.aborted && typeof data.label === 'string' && typeof data.installer === 'string'
-          && data.installer.startsWith('https://cli.laintas.com/windows-cli/')) setWindowsRelease({ version: data.label, installer: data.installer });
-      })
-      .catch(() => {});
-    return () => controller.abort();
-  }, []);
+  const { platform: installPlatform, setPlatform: setInstallPlatform, windowsRelease, release } = useInstallState();
 
   return (
     <main id="main-content" tabIndex={-1} className="product-page" lang={lang === 'zh' ? 'zh-CN' : 'en'}>
@@ -181,7 +121,7 @@ export default function DownloadSection() {
             </div>
             <div className="hp-quickstart">
               <InstallBar platform={installPlatform} setPlatform={setInstallPlatform} c={c} windowsRelease={windowsRelease} lang={lang} />
-              <Link className="hp-download-link" to={`/?platform=${installPlatform}#download`}>{lang === 'zh' ? '查看安装步骤与全部安装包' : 'Install steps & all packages'}<ArrowRight size={15} aria-hidden="true" /></Link>
+              <Link className="hp-download-link" to={`/download?platform=${installPlatform}`}>{lang === 'zh' ? '查看安装步骤与全部安装包' : 'Install steps & all packages'}<ArrowRight size={15} aria-hidden="true" /></Link>
             </div>
           </div>
 
@@ -264,16 +204,7 @@ export default function DownloadSection() {
           <InstallBar minimal platform={installPlatform} setPlatform={setInstallPlatform} c={c} windowsRelease={windowsRelease} lang={lang} />
           <p className="st-note st-after-install">{installPlatform === 'windows' ? c.afterInstallWindows : c.afterInstall}</p>
           <p className="st-eco-title">{c.packages}</p>
-          <div className="st-packages">
-            {PACKAGES.map(({ id, icon: Icon, file, href, names, tag }) => (
-              <a href={id === 'windows' ? windowsRelease.installer : href || `${RELEASE_BASE}/${file}`} key={id}>
-                <Icon size={18} strokeWidth={1.6} />
-                <span><strong>{names[lang] || names.en}{tag && <i className="st-pkg-tag">{tag[lang] || tag.en}</i>}</strong></span>
-                <code>{id === 'windows' ? windowsRelease.version : release}</code>
-                <em>{c.download}<ArrowDownToLine size={15} /></em>
-              </a>
-            ))}
-          </div>
+          <PackageGrid c={c} lang={lang} release={release} windowsRelease={windowsRelease} />
           <div className="st-download-links">
             <a className="st-link" href={`${RELEASE_BASE}/SHA256SUMS.txt`}>{c.checksums}<ArrowUpRight size={14} /></a>
             <Link className="st-link" to="/docs#install--requirements">{c.requirementsLink}<ArrowRight size={14} /></Link>
@@ -284,122 +215,6 @@ export default function DownloadSection() {
       <SiteFooter />
     </main>
   );
-}
-
-/* The two install entry points share platform state through the URL. */
-function InstallBar({ platform, setPlatform, c, windowsRelease, lang, minimal = false }) {
-  const { state, copy } = useClipboard(INSTALL_COMMANDS[platform]);
-  const zh = lang === 'zh';
-  return <div className="hp-install">
-    <Tabs className="st-install" value={platform} onValueChange={setPlatform}>
-      <TabsList variant="install" className="st-install-tabs" aria-label={c.platformLabel} style={{ '--tab-index': PLATFORM_INDEX[platform] ?? 0 }}>
-        <span className="install-tab-indicator" aria-hidden="true" />
-        {['linux', 'mac', 'windows'].map(p => <TabsTrigger variant="install" value={p} key={p}>
-          <span>{c[p]}</span>
-        </TabsTrigger>)}
-      </TabsList>
-      {['linux', 'mac', 'windows'].map(p => <TabsContent variant="install" value={p} key={p}>
-        <div className="st-install-line">
-          <code translate="no"><span aria-hidden="true">{p === 'windows' ? 'PS>' : '$'}</span>{INSTALL_COMMANDS[p]}</code>
-          <button type="button" className="st-copy" onClick={copy} disabled={state === 'pending'} data-state={state} aria-label={zh ? '复制安装命令' : 'Copy install command'}>
-            {state === 'copied' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
-            {state === 'copied' ? c.copied : state === 'pending' ? (zh ? '复制中…' : 'Copying…') : c.copy}
-          </button>
-        </div>
-      </TabsContent>)}
-      {minimal ? (state === 'failed' && <p className="install-feedback" role="status" data-state={state}>
-        {zh ? '无法自动复制，请选中上方命令后手动复制。' : 'Copy unavailable. Select the command above and copy it manually.'}
-      </p>) : <p className="install-feedback" role="status" data-state={state}>
-        {state === 'failed' ? (zh ? '无法自动复制，请选中上方命令后手动复制。' : 'Copy unavailable. Select the command above and copy it manually.')
-          : state === 'copied' ? (zh ? '已复制。粘贴到终端运行，然后按下方步骤启动。' : 'Copied. Paste into your terminal, then follow the launch steps below.')
-          : platform === 'windows' ? (zh ? '在 PowerShell 中运行 · 无需 WSL' : 'Run in PowerShell · No WSL needed')
-          : (zh ? '在终端中运行 · 自动识别 CPU 架构' : 'Run in your terminal · Detects your CPU architecture')}
-      </p>}
-    </Tabs>
-    {!minimal && <a className={`st-link install-alt-link${platform === 'windows' ? '' : ' is-off'}`} href={windowsRelease.installer} aria-hidden={platform !== 'windows'} tabIndex={platform === 'windows' ? undefined : -1}><ArrowDownToLine size={16} aria-hidden="true" />{c.windowsAlt} · {windowsRelease.version}</a>}
-  </div>;
-}
-
-/* Visibility may pause playback; only the visitor can undo a manual pause. */
-function DemoVideo({ lang, c }) {
-  const ref = useRef(null);
-  const visible = useRef(false);
-  const wantsPlayback = useRef(true);
-  const automaticPause = useRef(false);
-  const [playing, setPlaying] = useState(false);
-  const [failed, setFailed] = useState(false);
-  const reducedMotion = useMotionPreference();
-  const variant = lang === 'zh' ? 'zh' : 'en';
-  const zh = lang === 'zh';
-
-  useEffect(() => {
-    const video = ref.current;
-    if (!video) return;
-    wantsPlayback.current = !reducedMotion;
-    automaticPause.current = false;
-    setFailed(false);
-    setPlaying(false);
-    const pause = () => {
-      if (!video.paused) { automaticPause.current = true; video.pause(); }
-    };
-    const update = () => {
-      if (visible.current && !document.hidden && wantsPlayback.current) video.play().catch(() => {});
-      else pause();
-    };
-    const observer = new IntersectionObserver(([entry]) => {
-      visible.current = entry.isIntersecting;
-      update();
-    }, { threshold: 0.2 });
-    observer.observe(video);
-    document.addEventListener('visibilitychange', update);
-    return () => { observer.disconnect(); document.removeEventListener('visibilitychange', update); pause(); };
-  }, [variant, reducedMotion]);
-
-  function toggle() {
-    const video = ref.current;
-    if (!video) return;
-    if (video.paused) {
-      wantsPlayback.current = true;
-      video.play().catch(() => setFailed(true));
-    } else {
-      wantsPlayback.current = false;
-      video.pause();
-    }
-  }
-  function restart() {
-    const video = ref.current;
-    if (!video) return;
-    if (failed) video.load();
-    setFailed(false);
-    video.currentTime = 0;
-    wantsPlayback.current = true;
-    video.play().catch(() => setFailed(true));
-  }
-  return <figure id="demo" className="hp-video">
-    <div className="hp-video-toolbar">
-      <div><button type="button" onClick={toggle} aria-label={zh ? (playing ? '暂停演示' : '播放演示') : (playing ? 'Pause demo' : 'Play demo')} aria-pressed={playing}>
-        {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}<span>{zh ? (playing ? '暂停' : '播放') : (playing ? 'Pause' : 'Play')}</span>
-      </button><button type="button" onClick={restart} aria-label={zh ? '重新播放' : 'Restart demo'}><RotateCcw size={15} aria-hidden="true" /><span>{zh ? '重播' : 'Restart'}</span></button></div>
-    </div>
-    <div className="hp-video-frame">
-      <video ref={ref} key={variant} muted loop playsInline preload="metadata" controls
-        onPlay={() => { wantsPlayback.current = true; setPlaying(true); }}
-        onPause={() => {
-          setPlaying(false);
-          if (automaticPause.current) automaticPause.current = false;
-          else wantsPlayback.current = false;
-        }}
-        onError={() => setFailed(true)}
-        poster={`/media/laintas-cli-demo-${variant}.jpg`} aria-label={zh ? 'Laintas CLI 演示' : 'Laintas CLI demo'}>
-        <source src={`/media/laintas-cli-demo-${variant}.webm`} type="video/webm" />
-        <source src={`/media/laintas-cli-demo-${variant}.mp4`} type="video/mp4" />
-      </video>
-    </div>
-    {failed && <p className="demo-error" role="status">{zh ? '演示暂时无法播放。' : 'The demo could not play. '}
-      <a href={`/media/laintas-cli-demo-${variant}.mp4`}>{zh ? '打开视频文件' : 'Open the video file'}</a>
-      <button type="button" onClick={restart}>{zh ? '重新加载' : 'Try again'}</button>
-    </p>}
-  </figure>;
 }
 
 function Title({ parts: [plain, emphasised] }) {

@@ -252,14 +252,12 @@
     const current = img.getAttribute("src") || "";
     if (presentation) {
       const wrap = img.closest(".av, .msg-av, .team-card, .member-card");
-      if (wrap) wrap.dataset.presentation = presentation;
+      if (wrap && wrap.dataset.presentation !== presentation) {
+        wrap.dataset.presentation = presentation;
+      }
     }
     if (current === url) return;
-    img.classList.add("is-swapping");
-    window.setTimeout(() => {
-      img.src = url;
-      img.classList.remove("is-swapping");
-    }, 80);
+    img.src = url;
   }
 
   function refreshThreadAvatars() {
@@ -271,32 +269,52 @@
 
   function renderHeader() {
     const participants = state.agents.slice(0, 4);
-    els.stack.innerHTML = "";
-    participants.forEach((agent) => {
-      const wrap = document.createElement("span");
-      wrap.className = "av";
-      const img = document.createElement("img");
-      img.alt = agentLabel(agent);
-      img.src = avatarUrl(agent, presentationOf(agent));
-      wrap.dataset.presentation = presentationOf(agent);
-      wrap.appendChild(img);
-      els.stack.appendChild(wrap);
+    const existing = Array.from(els.stack.querySelectorAll(":scope > .av"));
+    const sameOrder = existing.length === participants.length
+      && existing.every((wrap, index) => wrap.dataset.agentId === String(participants[index].id || ""));
+    if (!sameOrder) els.stack.innerHTML = "";
+    participants.forEach((agent, index) => {
+      const pres = presentationOf(agent);
+      const url = avatarUrl(agent, pres);
+      const label = agentLabel(agent);
+      let wrap = sameOrder ? existing[index] : null;
+      let img = wrap ? wrap.querySelector("img") : null;
+      if (!wrap) {
+        wrap = document.createElement("span");
+        wrap.className = "av";
+        wrap.dataset.agentId = String(agent.id || "");
+        img = document.createElement("img");
+        img.alt = label;
+        img.src = url;
+        wrap.dataset.presentation = pres;
+        wrap.appendChild(img);
+        els.stack.appendChild(wrap);
+      } else {
+        if (wrap.dataset.presentation !== pres) wrap.dataset.presentation = pres;
+        if (img) {
+          if (img.alt !== label) img.alt = label;
+          if ((img.getAttribute("src") || "") !== url) img.src = url;
+        }
+      }
     });
-    els.sessionTitle.textContent = sessionTitleText();
+    const nextTitle = sessionTitleText();
+    if (els.sessionTitle.textContent !== nextTitle) els.sessionTitle.textContent = nextTitle;
 
     const working = state.agents.filter((agent) => presentationOf(agent) === "working");
+    let nextCue = "Everyone is idle";
     if (working.length) {
       const lead = working[0];
       const place = workplaceOf(lead);
-      els.cue.textContent = place
+      nextCue = place
         ? `${agentLabel(lead)} is working in ${place}`
         : `${agentLabel(lead)} is working`;
     } else {
       const done = state.agents.find((agent) => presentationOf(agent) === "success");
-      els.cue.textContent = done
+      nextCue = done
         ? `${agentLabel(done)} just finished`
         : "Everyone is idle";
     }
+    if (els.cue.textContent !== nextCue) els.cue.textContent = nextCue;
     syncTalkUi();
   }
 
@@ -538,12 +556,17 @@
     }
   }
 
+  function normalizeSnapshotText(text) {
+    const raw = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    if (!raw.trim()) return "";
+    return raw.replace(/^\n+/, "");
+  }
+
   async function fetchSnapshot(name) {
     try {
       const data = await json(`/api/terminals/${encodeURIComponent(name)}/snapshot`);
-      const text = snapshotText(data);
-      const trimmed = (text || "").trim();
-      if (trimmed) state.snapshotByName[name] = trimmed;
+      const normalized = normalizeSnapshotText(snapshotText(data));
+      if (normalized) state.snapshotByName[name] = normalized;
       else if (!state.snapshotByName[name]) state.snapshotByName[name] = "(no recent output)";
     } catch (error) {
       if (!state.snapshotByName[name]) {
@@ -827,12 +850,19 @@
     const name = state.activeTerminal;
     if (!keys || !name) return;
     try {
-      await json("/api/terminals/input", {
+      const result = await json("/api/terminals/input", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, keys }),
       });
-      [80, 220, 500].forEach((ms) => {
+      if (result && typeof result.output === "string") {
+        const normalized = normalizeSnapshotText(result.output);
+        if (normalized) {
+          state.snapshotByName[name] = normalized;
+          paintSnapshots();
+        }
+      }
+      [60, 220, 520].forEach((ms) => {
         window.setTimeout(() => {
           if (state.open === "workspace") refreshSnapshot();
         }, ms);
@@ -1052,10 +1082,11 @@
     // previous stream into the session we just switched to.
   }
 
-  function appendMessage({ role, name, agent, text, time, pending, id, kind, failed }) {
+  function appendMessage({ role, name, agent, text, time, pending, id, kind, failed, animate = true }) {
     clearEmpty();
     const row = document.createElement("div");
     row.className = "msg " + (role === "user" ? "user" : "agent");
+    if (!animate) row.className += " no-anim";
     if (pending) row.className += " pending";
     if (failed || kind === "turn_failed") row.className += " is-failed";
     if (id) row.dataset.id = id;
@@ -1186,7 +1217,24 @@
 
   let transcriptReloadGen = 0;
 
-  function renderTranscriptItems(data) {
+  function transcriptSignature(items) {
+    return (items || [])
+      .filter((item) => item && item.content)
+      .map((item) => `${item.role === "user" ? "u" : "a"}:${stripTrailingDone(item.content).trim()}`);
+  }
+
+  function domTranscriptSignature() {
+    if (!els.thread) return [];
+    return Array.from(els.thread.querySelectorAll(":scope > .msg.user, :scope > .msg.agent"))
+      .map((row) => {
+        const role = row.classList.contains("user") ? "u" : "a";
+        const bubble = row.querySelector(".bubble");
+        const raw = (bubble && (bubble.dataset.raw || bubble.textContent)) || "";
+        return `${role}:${stripTrailingDone(raw).trim()}`;
+      });
+  }
+
+  function renderTranscriptItems(data, { animate = false } = {}) {
     const items = (data && (data.messages || data.items || data.transcript)) || [];
     const speakerId = data && data.agent_id;
     state.currentUserTurn = 0;
@@ -1201,6 +1249,7 @@
         text: item.content,
         kind: item.kind,
         failed: item.kind === "turn_failed",
+        animate,
       });
     });
   }
@@ -1208,13 +1257,13 @@
   async function loadTranscript() {
     try {
       const data = await json("/api/transcript");
-      renderTranscriptItems(data);
+      renderTranscriptItems(data, { animate: false });
     } catch (_) {
       // A missing transcript is fine on first boot.
     }
     ensureEmptyState();
     stampUserTurns();
-    restoreApprovalCards();
+    restoreApprovalCards({ animate: false });
   }
 
   async function switchSession(id) {
@@ -1269,13 +1318,29 @@
       return;
     }
     if (gen !== transcriptReloadGen) return;
-    els.thread.innerHTML = "";
+    const items = (data && (data.messages || data.items || data.transcript)) || [];
+    const incoming = transcriptSignature(items);
+    const current = domTranscriptSignature();
+    const unchanged = incoming.length === current.length
+      && incoming.every((val, idx) => val === current[idx]);
     state.streaming = null;
-    state.currentUserTurn = 0;
-    renderTranscriptItems(data);
-    ensureEmptyState();
-    stampUserTurns();
-    restoreApprovalCards();
+    if (!unchanged) {
+      const scroller = threadScroller();
+      const prevTop = scroller ? scroller.scrollTop : 0;
+      const atBottom = isNearBottom(scroller);
+      els.thread.innerHTML = "";
+      state.currentUserTurn = 0;
+      renderTranscriptItems(data, { animate: false });
+      ensureEmptyState();
+      stampUserTurns();
+      restoreApprovalCards({ animate: false });
+      if (scroller) {
+        scroller.scrollTop = atBottom ? scroller.scrollHeight : prevTop;
+      }
+    } else {
+      stampUserTurns();
+      restoreApprovalCards({ animate: false });
+    }
     state.seq = Math.max(state.seq, seq);
   }
 
@@ -2255,7 +2320,7 @@
     after.after(row);
   }
 
-  function upsertApprovalCard(item, decision) {
+  function upsertApprovalCard(item, decision, { animate = true } = {}) {
     if (!els.thread || !item || !item.targetReqId) return;
     clearEmpty();
     let row = els.thread.querySelector(`.msg.approval[data-approval-id="${item.targetReqId}"]`);
@@ -2263,7 +2328,7 @@
       row = document.createElement("div");
       row.dataset.approvalId = item.targetReqId;
     }
-    row.className = "msg approval" + (decision ? " is-mine" : "");
+    row.className = "msg approval" + (decision ? " is-mine" : "") + (animate ? "" : " no-anim");
     const card = document.createElement("div");
     card.className = "approval-card" + (decision ? ` is-decided is-${decision}` : "");
     const title = document.createElement("h3");
@@ -2344,11 +2409,11 @@
     syncApprovalDock();
   }
 
-  function restoreApprovalCards() {
-    (state.approvals || []).forEach((item) => upsertApprovalCard(item));
+  function restoreApprovalCards({ animate = false } = {}) {
+    (state.approvals || []).forEach((item) => upsertApprovalCard(item, undefined, { animate }));
     const pendingIds = new Set((state.approvals || []).map((item) => item.targetReqId));
     const last = (state.approvalHistory || []).slice().reverse().find((item) => !pendingIds.has(item.targetReqId));
-    if (last) upsertApprovalCard(last, last.decision);
+    if (last) upsertApprovalCard(last, last.decision, { animate });
     syncApprovalDock();
   }
 

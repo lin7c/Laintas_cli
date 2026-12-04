@@ -574,3 +574,194 @@ class TestPhaseIntegration:
         assert strategy == auto_pilot.PIPELINE
         # PIPELINE strategy doesn't trigger decomposition.
         assert auto_pilot.decompose_task(task, strategy) is None
+
+
+class TestDecomposeInterruptAndReasoningFixes:
+    def setup_method(self):
+        auto_pilot.set_decompose_callback(None)
+
+    def teardown_method(self):
+        auto_pilot.set_decompose_callback(None)
+
+    def test_decompose_stops_promptly_on_interrupt_event(self):
+        import threading
+        ev = threading.Event()
+        started = threading.Event()
+
+        def slow_cb(task, strategy, timeout, interrupt_event=None):
+            started.set()
+            # Simulate a slow backend call that waits until interrupted.
+            for _ in range(50):
+                if interrupt_event is not None and interrupt_event.is_set():
+                    return None
+                time.sleep(0.05)
+            return ["step 1", "step 2"]
+
+        auto_pilot.set_decompose_callback(slow_cb)
+        t0 = time.monotonic()
+
+        def trigger_esc():
+            started.wait(1.0)
+            time.sleep(0.05)
+            ev.set()
+
+        threading.Thread(target=trigger_esc, daemon=True).start()
+        result = auto_pilot.decompose_task(
+            "first inspect folder then write README.md",
+            auto_pilot.PIPELINE_HINT, timeout=5.0, interrupt_event=ev)
+        elapsed = time.monotonic() - t0
+        assert result is None
+        assert elapsed < 1.0
+
+    def test_parse_subtask_json_accepts_numbered_prose_list(self):
+        import laintas_cli
+        prose = (
+            "Here is the plan:\n"
+            "1. Inspect the repository layout and key files\n"
+            "2. Draft README.md covering installation and usage\n"
+            "3. Verify all commands and links\n"
+        )
+        parsed = laintas_cli._parse_subtask_json(prose)
+        assert parsed == [
+            "Inspect the repository layout and key files",
+            "Draft README.md covering installation and usage",
+            "Verify all commands and links",
+        ]
+
+    def test_decompose_backend_passes_effort_none_and_wires_interrupt(self):
+        import threading
+        from unittest import mock
+        import laintas_cli
+        captured = {}
+
+        def fake_stream(*args, **kwargs):
+            captured.update(kwargs)
+            return {"reply": '["Inspect folder", "Write README.md"]'}
+
+        ev = threading.Event()
+        with mock.patch.object(laintas_cli, "call_backend_stream", side_effect=fake_stream), \
+                mock.patch.object(laintas_cli, "load_session", return_value={}):
+            res = laintas_cli._decompose_task_via_backend(
+                "inspect folder then write README", auto_pilot.PIPELINE_HINT, 5.0,
+                interrupt_event=ev)
+        assert res == ["Inspect folder", "Write README.md"]
+        assert captured.get("effort_override") == "none"
+        assert captured.get("interrupt_event") is not None
+
+    def test_aux_backend_reply_disables_reasoning(self):
+        from unittest import mock
+        import agent_loop
+        captured = {}
+        deps = mock.Mock()
+
+        def fake_call(**kwargs):
+            captured.update(kwargs)
+            return {"reply": '{"ok": true}'}
+
+        deps.call_backend = fake_call
+        out = agent_loop._aux_backend_reply(
+            deps, {}, system_prompt="sys", messages=[{"role": "user", "content": "hi"}],
+            task_kind="intent", model="google/gemma-4-26b-a4b-it")
+        assert out == '{"ok": true}'
+        assert captured.get("effort_override") == "none"
+
+    def test_stream_flags_reasoning_only_stop_on_canonical_reasoning_content(self):
+        import json
+        from unittest import mock
+        import laintas_cli
+
+        sse_lines = [
+            "data: " + json.dumps({
+                "model": "google/gemma-4-26b-a4b-it",
+                "choices": [{"index": 0, "delta": {"reasoning_content": "Let me analyze the folder first."}}],
+            }),
+            "data: " + json.dumps({
+                "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            }),
+            "data: [DONE]",
+        ]
+        fake_resp = mock.Mock()
+        fake_resp.status_code = 200
+        fake_resp.headers = {}
+        fake_resp.iter_lines.return_value = iter(sse_lines)
+        fake_resp.close = mock.Mock()
+
+        profile = mock.Mock(
+            kind="official", sends_laintas_credentials=True,
+            auth_ref="", api_key="", base_url="http://127.0.0.1:9999",
+            url="http://127.0.0.1:9999",
+        )
+        chunks = []
+        with mock.patch.object(laintas_cli, "get_backend_profile", return_value=profile), \
+                mock.patch.object(laintas_cli, "_post_with_interrupt", return_value=fake_resp), \
+                mock.patch.object(laintas_cli, "get_backend_url", return_value="http://127.0.0.1:9999"), \
+                mock.patch.object(laintas_cli.usage_tracker, "record", return_value=None):
+            result = laintas_cli._call_backend_stream_impl(
+                {}, "inspect folder and write README", "sys", "/tmp",
+                tools_enabled=True, on_chunk=lambda k, v: chunks.append((k, v)),
+                use_direct_route=False,
+            )
+        assert result["_reasoning"] == "Let me analyze the folder first."
+        assert result["_truncated"] is True
+        assert result["_truncation_kind"] == "reasoning"
+        assert ("thinking", "Let me analyze the folder first.") in chunks
+
+    def test_bg_reader_esc_default_hint_does_not_claim_tool_is_running(self):
+        import queue
+        import threading
+        from unittest import mock
+        import laintas_cli
+        import terminal_arbiter
+
+        printed = []
+        ev = threading.Event()
+        stop = threading.Event()
+        keys = iter([
+            terminal_arbiter.Key("escape", "\x1b"),
+            terminal_arbiter.Key("eof", ""),
+        ])
+
+        class FakeReader:
+            interactive = True
+
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read_key(self, timeout=0.05):
+                try:
+                    return next(keys)
+                except StopIteration:
+                    stop.set()
+                    return None
+
+        with mock.patch.object(laintas_cli.terminal_arbiter, "hold", return_value=FakeReader()), \
+                mock.patch.object(laintas_cli.console, "print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            laintas_cli._bg_reader_cbreak_mode(queue.Queue(), ev, stop)
+        assert ev.is_set()
+        assert printed and "tool already running" not in printed[0].lower()
+
+        # Callable hint reports the running tool only when one is actually active.
+        printed.clear()
+        ev2 = threading.Event()
+        stop2 = threading.Event()
+        keys2 = iter([
+            terminal_arbiter.Key("escape", "\x1b"),
+            terminal_arbiter.Key("eof", ""),
+        ])
+
+        class FakeReader2(FakeReader):
+            def read_key(self, timeout=0.05):
+                try:
+                    return next(keys2)
+                except StopIteration:
+                    stop2.set()
+                    return None
+
+        with mock.patch.object(laintas_cli.terminal_arbiter, "hold", return_value=FakeReader2()), \
+                mock.patch.object(laintas_cli.console, "print", side_effect=lambda *a, **k: printed.append(" ".join(map(str, a)))):
+            laintas_cli._bg_reader_cbreak_mode(
+                queue.Queue(), ev2, stop2,
+                interrupt_hint=lambda: "Esc received - stopping after running tool (shell.exec)")
+        assert ev2.is_set()
+        assert "shell.exec" in printed[0]

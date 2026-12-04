@@ -1073,7 +1073,11 @@ def _bi_tool_search(params: dict, ctx: ToolCtx) -> dict:
     prior = set(ctx.state.get("_dynamic_tool_names") or [])
     prior.update(matches)
     ctx.state["_dynamic_tool_names"] = sorted(prior)
-    # Searched-for schemas outrank the rest when the tools budget has to cut.
+    # Searched-for schemas outrank the rest when the tools budget has to cut,
+    # and the top hits stay pinned for the next turn so `tool.search` cannot
+    # loop endlessly on tight context windows.
+    prev_hits = [n for n in (ctx.state.get("_tool_search_hits") or []) if n not in matches]
+    ctx.state["_tool_search_hits"] = list(dict.fromkeys([*matches, *prev_hits]))[:8]
     import agent_loop as _al
     _al.note_tool_recency(ctx.state, matches)
     return {

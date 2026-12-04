@@ -42,6 +42,26 @@ CORE_TOOLS = frozenset({
     "agent.spawn", "agent.wait", "await_spawns",
 })
 
+# Minimal coding surface that stays pinned even when a tight context window
+# forces `fit_tool_names` to narrow the tool catalog. Keeping this small
+# (~2.9K tokens instead of ~6.9K for full CORE_TOOLS) lets 16K-64K models keep
+# core editing/discovery tools AND still admit routed or `tool.search` schemas.
+ESSENTIAL_CORE = frozenset({
+    "fs.read", "fs.ls", "fs.glob", "fs.grep", "fs.diff",
+    "fs.edit", "fs.multi_edit", "fs.write", "shell.exec",
+    "tool.search", "task.complete", "skill.load",
+})
+
+# Tools that only need to stay pinned when their runtime state is active
+# (a loaded skill, an HWO child run, or an active workflow).
+STATE_GATED_TOOLS = frozenset({
+    "skill.unload", "agent_return", "workflow.phase_complete",
+})
+
+# Remaining resident tools: included whenever the tools budget fits, and the
+# first core tier to yield under tight budgets so essential + searched tools win.
+EXTENDED_CORE = CORE_TOOLS - ESSENTIAL_CORE - STATE_GATED_TOOLS
+
 
 _GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("web", "internet", "online", "search", "latest", "current", "news",

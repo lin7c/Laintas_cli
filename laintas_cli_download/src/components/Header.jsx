@@ -12,8 +12,8 @@ import BrandMark from './BrandMark';
 
 const NavigationPreferences = createNavigationPreferences(NavReact);
 const NAV = {
-  zh: [['功能', '/#operations'], ['安全', '/#security'], ['价格', '/#pricing'], ['下载', '/#download'], ['文档', '/docs'], ['插件市场', '/plugins'], ['应用市场', '/apps']],
-  en: [['Features', '/#operations'], ['Security', '/#security'], ['Pricing', '/#pricing'], ['Download', '/#download'], ['Docs', '/docs'], ['Plugins', '/plugins'], ['Apps', '/apps']],
+  zh: [['下载', '/download'], ['演示', '/demo'], ['插件市场', '/plugins'], ['应用市场', '/apps'], ['文档', '/docs']],
+  en: [['Download', '/download'], ['Demo', '/demo'], ['Plugins', '/plugins'], ['Apps', '/apps'], ['Docs', '/docs']],
 };
 
 export default function Header() {
@@ -80,7 +80,7 @@ export default function Header() {
   const loggedIn = Boolean(session);
   return <header className="site-header" ref={headerRef}>
     <div className="header-inner">
-      <Link to="/" className="header-brand" aria-label="Laintas CLI"><BrandMark compact /><span translate="no">laintas_cli</span><small>{version}</small></Link>
+      <Link to="/download" className="header-brand" aria-label="Laintas CLI"><BrandMark compact /><span translate="no">laintas_cli</span><small>{version}</small></Link>
       <nav className="header-nav" aria-label={lang === 'zh' ? '主导航' : 'Main navigation'}>{navLinks}</nav>
       <div className="header-actions">
         <NavigationPreferences language={lang} theme={theme} onLanguageChange={next => { if (next !== lang) toggleLang(); }} onThemeChange={toggleTheme} />

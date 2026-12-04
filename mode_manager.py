@@ -85,6 +85,13 @@ _STUDY_TOOLS = [
     "task.complete",
 ]
 
+# LITE is for ultra-small models paired with a developer who writes and runs
+# their own code: only web search/fetch and lightweight Q&A, with no file
+# editing, shell, or orchestration overhead.
+_LITE_TOOLS = [
+    "web.search", "web.fetch",
+]
+
 # Shared by the execution modes (act, and therefore ACT*, and auto): the moment
 # a task is done is the moment its method is known to work.
 _COMPLETED_TASK_SKILLS = (
@@ -275,6 +282,25 @@ _BUILTINS = {
         "auto_approve": "none",
         "auto_confirm_seconds": 3.0,
         "delete_auto_confirm_seconds": 60.0,
+        "builtin": True,
+    },
+    "lite": {
+        "name": "lite",
+        "description": "Ultra-light companion for hand-coding: web search and concise Q&A only",
+        "instructions": (
+            "You are a lightweight coding companion assisting a developer who "
+            "writes and runs their own code. Answer questions concisely, explain "
+            "concepts or errors, provide small focused code snippets on request, "
+            "and use web_search or web_fetch when up-to-date docs, APIs, or "
+            "external facts are needed. You have no file-edit or shell tools in "
+            "this mode; never pretend to edit files or run commands. Answer in "
+            "the user's language and keep code, paths, commands, and quoted "
+            "source unchanged."
+        ),
+        "allowed_tools": list(_LITE_TOOLS),
+        "denied_tools": None,
+        "auto_approve": "none",
+        "lite": True,
         "builtin": True,
     },
     "step": {
@@ -585,6 +611,12 @@ def is_read_only_mode(mode: Optional[dict] = None) -> bool:
         if allowed is None or _matches_tool(name, allowed):
             return False
     return True
+
+
+def is_lite_mode(mode: Optional[dict] = None) -> bool:
+    """True when the active (or given) mode is the ultra-light companion mode."""
+    m = mode if mode is not None else get_active_mode()
+    return bool((m or {}).get("lite"))
 
 
 def get_auto_approve(mode: Optional[dict] = None) -> str:

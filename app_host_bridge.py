@@ -188,6 +188,101 @@ def _strip_ansi(text: str) -> str:
     return _ANSI.sub("", text)
 
 
+_echo_lock = threading.Lock()
+_shell_echo_lines: dict[str, str] = {}
+
+
+def _pty_echo_disabled(master_fd: int) -> bool:
+    if not isinstance(master_fd, int) or master_fd < 0:
+        return False
+    try:
+        import termios
+        attrs = termios.tcgetattr(master_fd)
+        return not bool(attrs[3] & termios.ECHO)
+    except Exception:
+        return False
+
+
+def _output_needs_prompt(target) -> bool:
+    raw = getattr(target, "full_output", "")
+    if callable(raw):
+        try:
+            raw = raw()
+        except Exception:
+            raw = ""
+    text = str(raw or "")
+    return (not text) or text.endswith("\n") or text.endswith("\r")
+
+
+def _record_local_echo(target, text: str) -> None:
+    if not text:
+        return
+    recorder = getattr(target, "_record_output", None)
+    if not callable(recorder):
+        return
+    out_lock = getattr(target, "output_lock", None)
+    data = text.encode("utf-8", "replace")
+    if out_lock is not None:
+        with out_lock:
+            recorder(data)
+    else:
+        recorder(data)
+
+
+def _apply_local_echo(name: str, target, raw: str, *, literal: bool) -> None:
+    """Mirror typed input for shell PTYs whose termios ECHO flag is cleared.
+
+    InteractiveSession clears ECHO so marker-poll shell commands do not echo
+    markers into stdout. Without local echo here, interactive keystrokes from
+    the web terminal execute silently without showing what the user typed.
+    """
+    with _echo_lock:
+        pending = _shell_echo_lines.get(name, "")
+        if not literal:
+            line = (pending + raw.rstrip("\r\n"))
+            prefix = "$ " if _output_needs_prompt(target) else ""
+            _record_local_echo(target, f"{prefix}{line}\n")
+            _shell_echo_lines.pop(name, None)
+            return
+
+        i = 0
+        length = len(raw)
+        while i < length:
+            ch = raw[i]
+            if ch == "\x1b":
+                # Skip CSI / SS3 escape sequences (arrows, Delete, Home/End).
+                i += 1
+                if i < length and raw[i] in ("[", "O"):
+                    i += 1
+                    while i < length and not (0x40 <= ord(raw[i]) <= 0x7E):
+                        i += 1
+                    if i < length:
+                        i += 1
+                continue
+            if ch in ("\r", "\n"):
+                if ch == "\r" and i + 1 < length and raw[i + 1] == "\n":
+                    i += 1
+                prefix = "$ " if _output_needs_prompt(target) else ""
+                _record_local_echo(target, f"{prefix}{pending}\n")
+                pending = ""
+            elif ch in ("\x7f", "\x08"):
+                pending = pending[:-1]
+            elif ch == "\x03":
+                prefix = "$ " if _output_needs_prompt(target) else ""
+                _record_local_echo(target, f"{prefix}{pending}^C\n")
+                pending = ""
+            elif ch == "\x15":
+                pending = ""
+            elif ch == "\t" or ord(ch) >= 32:
+                pending += ch
+            i += 1
+
+        if pending:
+            _shell_echo_lines[name] = pending
+        else:
+            _shell_echo_lines.pop(name, None)
+
+
 def _terminal_output(name: str) -> tuple[Optional[str], Optional[str]]:
     try:
         import agent_loop as runtime
@@ -205,7 +300,9 @@ def _terminal_output(name: str) -> tuple[Optional[str], Optional[str]]:
     target = getattr(session, "underlying", None) or session
     try:
         if hasattr(target, "read_output"):
-            target.read_output(timeout=0)
+            for _ in range(16):
+                if not target.read_output(timeout=0):
+                    break
     except Exception:
         pass
     raw = getattr(session, "full_output", "") or getattr(target, "full_output", "")
@@ -215,6 +312,11 @@ def _terminal_output(name: str) -> tuple[Optional[str], Optional[str]]:
         except Exception:
             raw = ""
     text = _strip_ansi(str(raw or ""))
+    with _echo_lock:
+        pending = _shell_echo_lines.get(name, "")
+    if pending:
+        prefix = "$ " if (not text or text.endswith("\n") or text.endswith("\r")) else ""
+        text = f"{text}{prefix}{pending}"
     if len(text) > _SNAPSHOT_LIMIT:
         text = text[-_SNAPSHOT_LIMIT:]
     return text, None
@@ -1219,16 +1321,29 @@ def send_host_terminal_input(body: dict) -> tuple[int, dict]:
     # send_keys for tmux or mock sessions.
     lock = getattr(target, "command_lock", None)
     master_fd = getattr(target, "master_fd", -1)
+    needs_echo = (
+        kind == "shell"
+        and isinstance(master_fd, int)
+        and master_fd >= 0
+        and not getattr(target, "_use_tmux", False)
+        and _pty_echo_disabled(master_fd)
+    )
     try:
         with (lock if lock is not None else nullcontext()):
             if isinstance(master_fd, int) and master_fd >= 0:
+                if needs_echo:
+                    _apply_local_echo(name, target, raw, literal=literal)
                 wire = payload.replace("\r\n", "\r").replace("\n", "\r").encode("utf-8")
                 os.write(master_fd, wire)
             else:
                 target.send_keys(payload)
     except Exception as exc:
         return 502, {"error": "could not write to the terminal: %s" % exc}
-    return 200, {"ok": True, "name": name, "kind": kind}
+    snap_text, snap_err = _terminal_output(name)
+    result = {"ok": True, "name": name, "kind": kind}
+    if not snap_err and isinstance(snap_text, str):
+        result["output"] = snap_text
+    return 200, result
 
 
 def _transcript_payload(agent_id: str = "primary") -> dict:

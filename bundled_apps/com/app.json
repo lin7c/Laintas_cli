@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "name": "com",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "minCliVersion": "2.4.0",
   "entrypoint": "server.py",
   "description": "A web workspace over the existing CLI team: agents, sub-terminals, and application sessions.",

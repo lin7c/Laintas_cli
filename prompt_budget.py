@@ -90,20 +90,23 @@ def raw_defaults() -> dict:
     return copy.deepcopy(_RAW)
 
 
-def _build(name: str, path: str, raw: dict, inherited_shrink: str) -> Node:
+def _build(name: str, path: str, raw: dict, inherited_shrink: str,
+           inherited_hidden: bool = False) -> Node:
     shrink = str(raw.get("shrink") or inherited_shrink)
+    hidden = bool(raw.get("hidden")) or inherited_hidden
     node = Node(
         name=name, path=path,
         share=float(raw.get("share") or 0.0),
         min_tokens=int(raw.get("min_tokens") or 0),
         shrink=shrink,
-        hidden=bool(raw.get("hidden")),
+        hidden=hidden,
         rest=bool(raw.get("rest")),
         params=dict(raw.get("params") or {}),
     )
     for child_name, child_raw in (raw.get("children") or {}).items():
         child_path = f"{path}.{child_name}" if path else child_name
-        node.children[child_name] = _build(child_name, child_path, child_raw or {}, shrink)
+        node.children[child_name] = _build(
+            child_name, child_path, child_raw or {}, shrink, hidden)
     return node
 
 
@@ -268,6 +271,18 @@ def triggered(state: Optional[dict], path: str, natural: int, budget: int,
     return bool(marks.get(path))
 
 
+def _clear_triggered_subtree(state: Optional[dict], prefix: str) -> None:
+    """Drop stale child hysteresis marks once their parent is back under budget."""
+    if state is None:
+        return
+    marks = state.get("_budget_triggered")
+    if not isinstance(marks, dict) or not marks:
+        return
+    dot_prefix = f"{prefix}."
+    for key in [k for k in marks if k.startswith(dot_prefix)]:
+        marks.pop(key, None)
+
+
 def distribute(budget: int, naturals: dict, nodes: dict) -> dict:
     """Allot ``budget`` among children that together exceed it.
 
@@ -377,6 +392,10 @@ def _matching_close(text: str, name: str, start: int):
         pos = c + len(closer)
 
 
+_SLOT_OPEN_RE = re.compile(r'<([A-Za-z_][A-Za-z0-9_]*)\s+data-budget-slot="1">')
+_SCAFFOLDING_RE = re.compile(r"^(?:\s|<!--.*?-->|</?user_customization>)*$", re.DOTALL)
+
+
 def strip_markers(text: str, node: Node) -> str:
     """Remove every configured level-3+ marker below ``node``, keep content."""
     parts = []
@@ -388,6 +407,35 @@ def strip_markers(text: str, node: Node) -> str:
     return "".join(parts)
 
 
+def strip_slot_markers(text: str) -> str:
+    """Remove any leftover ``data-budget-slot="1"`` wrapper pairs, keeping inner text.
+
+    Unlike naive string replacement on bare tag names, this only strips markers
+    wrapped by the runtime (never colliding with Level-2 tags like ``<skills>``
+    or literal tag mentions inside user prose/memory).
+    """
+    if not text or 'data-budget-slot="1"' not in text:
+        return text
+    out, pos = [], 0
+    while True:
+        m = _SLOT_OPEN_RE.search(text, pos)
+        if m is None:
+            break
+        name = m.group(1)
+        close = _matching_close(text, name, m.end())
+        if close is None:
+            out.append(text[pos:m.end()])
+            pos = m.end()
+            continue
+        close_start, close_end = close
+        out.append(text[pos:m.start()])
+        out.append(strip_slot_markers(text[m.end():close_start]))
+        pos = close_end
+    if pos < len(text):
+        out.append(text[pos:])
+    return "".join(out)
+
+
 # ── Compression ────────────────────────────────────────────────────────────
 
 def fit_text(text: str, budget: int, shrink: str, count: Callable[[str], int],
@@ -395,15 +443,19 @@ def fit_text(text: str, budget: int, shrink: str, count: Callable[[str], int],
     """Deterministically cut ``text`` to ``budget`` tokens.
 
     Same input, same bytes out: the compressed prompt must stay cacheable.
-    The marker names what was removed and where the whole block can be read.
+    Never inflates output past ``min(budget, count(text))``; when the budget
+    cannot fit real content plus the short marker, returns ``""``.
     """
-    if shrink == "none" or count(text) <= budget:
+    original_tokens = count(text)
+    if shrink == "none" or original_tokens <= budget:
         return text
     if shrink == "drop" or budget <= 0:
         return ""
-    note = (f"\n[… {label or 'block'} compressed to fit its budget; "
-            f"full text: .laintas/budget/ (or /prop budget)]\n")
-    room = max(0, budget - count(note))
+    note = "\n[... compressed to fit its budget]\n"
+    note_tokens = count(note)
+    if budget <= note_tokens or note_tokens >= original_tokens:
+        return ""
+    room = budget - note_tokens
     lines = text.splitlines(keepends=True)
     if shrink == "tail":
         lines = list(reversed(lines))
@@ -430,9 +482,29 @@ def fit_text(text: str, budget: int, shrink: str, count: Callable[[str], int],
         if lo:
             piece = partial[:lo] if shrink != "tail" else partial[:lo][::-1]
             kept = kept + [piece]
+    if not kept or not "".join(kept).strip():
+        return ""
     if shrink == "tail":
-        return note.lstrip("\n") + "".join(reversed(kept))
-    return "".join(kept).rstrip("\n") + note
+        result = note.lstrip("\n") + "".join(reversed(kept))
+    else:
+        result = "".join(kept).rstrip("\n") + note
+    # Guard against BPE merge boundary nudging result 1-2 tokens above budget.
+    if count(result) > budget:
+        body = "".join(reversed(kept)) if shrink == "tail" else "".join(kept).rstrip("\n")
+        lo, hi = 0, len(body)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            cand = (note.lstrip("\n") + body[len(body) - mid:]
+                    if shrink == "tail" else body[:mid] + note)
+            if count(cand) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        if lo <= 0:
+            return ""
+        result = (note.lstrip("\n") + body[len(body) - lo:]
+                  if shrink == "tail" else body[:lo] + note)
+    return result
 
 
 @dataclass
@@ -446,6 +518,10 @@ class Row:
     shrink: str
     original: str = ""
     compressed: str = ""
+
+
+def _is_scaffolding(text: str) -> bool:
+    return bool(_SCAFFOLDING_RE.match(text))
 
 
 def fit(text: str, node: Node, budget: int, count: Callable[[str], int], *,
@@ -462,36 +538,112 @@ def fit(text: str, node: Node, budget: int, count: Callable[[str], int], *,
     """
     segments = split(text, node)
     extra = dict(extra or {})
-    naturals, rendered_children = {}, {}
-    rest_text = "".join(s.text for s in segments if s.node is None)
-    for seg in segments:
-        if seg.node is not None:
-            naturals[seg.node.name] = naturals.get(seg.node.name, 0) + count(seg.inner)
+    naturals: dict[str, int] = {}
+    seg_meta: list[tuple[int, int, int, int]] = []  # (idx, total_cost, tag_cost, inner_cost)
+    rest_scaffold_tokens = 0
+    rest_flex_entries: list[tuple[int, int]] = []   # (idx, tokens)
+
+    for idx, seg in enumerate(segments):
+        if seg.node is None:
+            tok = count(seg.text)
+            if node.shrink == "none" or _is_scaffolding(seg.text):
+                rest_scaffold_tokens += tok
+            else:
+                rest_flex_entries.append((idx, tok))
+            continue
+        inner_tok = count(seg.inner)
+        tag_tok = count(seg.open_tag + seg.close_tag) if depth + 1 <= 2 else 0
+        seg_tok = inner_tok + tag_tok
+        naturals[seg.node.name] = naturals.get(seg.node.name, 0) + seg_tok
+        seg_meta.append((idx, seg_tok, tag_tok, inner_tok))
+
     for name, size in extra.items():
         naturals[name] = naturals.get(name, 0) + int(size)
-    rest_natural = count(rest_text)
-    total = sum(naturals.values()) + rest_natural
-    is_over = enforce and triggered(state, node.path, total, budget, hysteresis)
 
-    child_budget = {}
+    rest_flex_total = sum(tok for _, tok in rest_flex_entries)
+    total = sum(naturals.values()) + rest_scaffold_tokens + rest_flex_total
+    is_over = enforce and triggered(state, node.path, total, budget, hysteresis)
+    if not is_over:
+        _clear_triggered_subtree(state, node.path)
+
+    child_budget: dict[str, int] = {}
+    rest_flex_budget = rest_flex_total
     if is_over:
         pool = dict(naturals)
-        pool["\x00rest"] = rest_natural
+        if rest_scaffold_tokens:
+            pool["\x00scaffold"] = rest_scaffold_tokens
         nodes = dict(node.children)
+        if rest_flex_total > 0:
+            pool["\x00rest"] = rest_flex_total
+            configured_share = sum(
+                c.share for c in node.children.values() if not c.hidden)
+            rest_share = (max(0.15, round(1.0 - configured_share, 6))
+                          if node.children else 1.0)
+            nodes["\x00rest"] = Node(
+                "\x00rest", f"{node.path}._rest",
+                share=rest_share, min_tokens=0, shrink=node.shrink)
         split_to = distribute(budget, pool, nodes)
-        child_budget = {k: v for k, v in split_to.items() if k != "\x00rest"}
+        rest_flex_budget = split_to.get("\x00rest", 0)
+        child_budget = {k: v for k, v in split_to.items()
+                        if k not in ("\x00rest", "\x00scaffold")}
+
     if rows is not None:
         rows.append(Row(node.path, depth, total, budget if enforce else total,
                         0, is_over, node.shrink, original=text))
         mine = rows[-1]
 
+    # Allocate child budgets across duplicate occurrences proportionally.
+    seg_budget_by_idx: dict[int, tuple[int, int]] = {}
+    by_name: dict[str, list[tuple[int, int, int, int]]] = {}
+    for entry in seg_meta:
+        seg = segments[entry[0]]
+        by_name.setdefault(seg.node.name, []).append(entry)
+    for name, entries in by_name.items():
+        name_total = sum(e[1] for e in entries)
+        name_budget = child_budget.get(name, name_total)
+        rem = name_budget
+        for i, (idx, seg_tok, tag_tok, inner_tok) in enumerate(entries):
+            if len(entries) == 1:
+                alloc = name_budget
+            elif i == len(entries) - 1:
+                alloc = max(0, rem)
+            else:
+                alloc = int(name_budget * seg_tok / max(1, name_total))
+                rem -= alloc
+            seg_budget_by_idx[idx] = (alloc, tag_tok)
+
+    # Allocate flexible rest budget across flexible rest segments proportionally.
+    rest_budget_by_idx: dict[int, int] = {}
+    if is_over and rest_flex_entries:
+        rem = rest_flex_budget
+        for i, (idx, tok) in enumerate(rest_flex_entries):
+            if len(rest_flex_entries) == 1:
+                alloc = rest_flex_budget
+            elif i == len(rest_flex_entries) - 1:
+                alloc = max(0, rem)
+            else:
+                alloc = int(rest_flex_budget * tok / max(1, rest_flex_total))
+                rem -= alloc
+            rest_budget_by_idx[idx] = alloc
+
     parts = []
-    for seg in segments:
+    for idx, seg in enumerate(segments):
         if seg.node is None:
-            parts.append(seg.text)
+            if is_over and idx in rest_budget_by_idx:
+                parts.append(fit_text(
+                    seg.text, rest_budget_by_idx[idx], node.shrink, count, node.path))
+            else:
+                parts.append(seg.text)
             continue
         child = seg.node
-        inner_budget = child_budget.get(child.name, count(seg.inner))
+        seg_alloc, tag_tok = seg_budget_by_idx[idx]
+        inner_nat = count(seg.inner)
+        if not is_over or child.shrink == "none":
+            inner_budget = inner_nat
+        else:
+            inner_budget = max(0, seg_alloc - tag_tok)
+            if child.min_tokens > 0:
+                inner_budget = max(min(inner_nat, child.min_tokens), inner_budget)
         body = fit(seg.inner, child, inner_budget, count, depth=depth + 1,
                    state=state, hysteresis=hysteresis, rows=rows,
                    enforce=is_over)
@@ -501,7 +653,7 @@ def fit(text: str, node: Node, budget: int, count: Callable[[str], int], *,
         if is_over and not child.children and count(body) > inner_budget:
             body = fit_text(body, inner_budget, child.shrink, count, child.path)
         if depth + 1 <= 2:
-            if body or child.shrink != "drop":
+            if body.strip() or not is_over or child.shrink == "none":
                 parts.append(seg.open_tag + body + seg.close_tag)
         else:
             parts.append(body)

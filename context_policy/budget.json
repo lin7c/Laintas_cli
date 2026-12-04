@@ -1,12 +1,12 @@
 {
-  "version": 1,
+  "version": 2,
   "calibration": "Shares are sized for a 1M-token model (thread budget ~860K): tool_result 0.02 = ~17K tokens per result, read_page 0.04 = ~34K tokens per page, web_fetch 0.08 = ~69K tokens of page text kept for paging, grep_line 0.0005 = ~430 tokens per matching line. Smaller windows scale down, larger up; nothing is capped.",
-  "description": "Layered context budget. Every node takes `share` of its parent's budget, floored at `min_tokens`; there are no ceilings. A node's children are only constrained once the node itself outgrows its allotment. Level 2 blocks keep their tags in the prompt; level 3 and deeper markers only partition the budget and are removed from what the model receives. Source of truth for laintas_cli/context_policy/budget.json, which is this file with every `hidden` node's children removed. Edit here and re-sync.",
+  "description": "Layered context budget. Every node takes `share` of its parent's budget, floored at `min_tokens`; there are no ceilings. A node's children are only constrained once the node itself outgrows its allotment. Level 2 blocks keep their tags in the prompt; level 3 and deeper markers only partition the budget and are removed from what the model receives. Source of truth for laintas_cli/context_policy/budget.json and Helpwo/src/context/budget.json. Edit here and re-sync.",
   "hysteresis": 0.9,
-  "assumed_window": 64000,
+  "assumed_window": 128000,
   "assumed_summary_window": 32768,
   "chars_per_token": 3.5,
-  "output": {"share": 0.25, "min_tokens": 20000},
+  "output": {"share": 0.25, "min_tokens": 1024},
   "input": {
     "children": {
       "system": {
@@ -26,39 +26,49 @@
             }
           },
           "skills": {
-            "share": 0.04,
+            "share": 0.05,
             "children": {
-              "skills": {"share": 0.5},
-              "skillContext": {"share": 0.5}
+              "skillCatalog": {"share": 0.4},
+              "skillContext": {"share": 0.6}
             }
           },
           "capabilities": {
-            "share": 0.14,
+            "share": 0.12,
             "children": {
-              "tools": {"share": 0.6}
+              "tools": {"share": 0.4}
             }
           },
           "execution": {
-            "share": 0.11,
+            "share": 0.10,
             "children": {
               "workflowPhase": {"share": 0.3},
               "rolePrompt": {"share": 0.3},
               "confidenceGuidance": {"share": 0.1}
             }
           },
-          "orchestration": {"share": 0.05},
+          "orchestration": {"share": 0.03},
           "verification": {"share": 0.03},
           "completion": {"share": 0.04},
           "safety": {"share": 0.02, "shrink": "none"},
+          "mode_guidance": {"share": 0.04},
+          "hosted_application": {"share": 0.02},
+          "prompt_lab_patch": {"share": 0.01},
+          "prompt_opt_patch": {"share": 0.01},
           "durable_user_rules": {"share": 0.03, "shrink": "none"},
           "durable_rule_protocol": {"share": 0.02, "shrink": "none"},
-          "runtime_ownership": {"share": 0.06, "shrink": "none"},
-          "harness_reminders": {"share": 0.02},
-          "intent_alignment": {"share": 0.05},
-          "laintas_product_protocol": {"share": 0.03, "shrink": "none"},
-          "work_orchestration": {"share": 0.16},
-          "terminal_output_style": {"share": 0.02},
-          "hwo_prompt_overlay": {"share": 0.05},
+          "runtime_ownership": {"share": 0.04, "shrink": "none"},
+          "harness_state_notes": {"share": 0.02},
+          "harness_reminders": {"share": 0.01},
+          "intent_alignment": {"share": 0.03},
+          "task_understanding": {"share": 0.03},
+          "task_branch": {"share": 0.02},
+          "task_split": {"share": 0.01},
+          "employee_profile": {"share": 0.03},
+          "assignment": {"share": 0.02},
+          "laintas_product_protocol": {"share": 0.02, "shrink": "none"},
+          "work_orchestration": {"share": 0.06},
+          "terminal_output_style": {"share": 0.01},
+          "hwo_prompt_overlay": {"share": 0.02},
           "gateway": {
             "share": 0.0,
             "hidden": true,
@@ -71,26 +81,33 @@
           }
         }
       },
-      "tools": {"share": 0.10, "shrink": "narrow"},
+      "tools": {"share": 0.20, "shrink": "narrow"},
       "live": {
         "share": 0.05,
         "shrink": "truncate",
         "children": {
-          "task": {"share": 0.15, "shrink": "none"},
+          "task": {"share": 0.12, "shrink": "none"},
           "objective": {"share": 0.05, "shrink": "none"},
-          "progress": {"share": 0.05},
-          "warnings": {"share": 0.05},
-          "session_memory": {"share": 0.25},
-          "relevant_skills": {"share": 0.10},
-          "sub_terminals": {"share": 0.05},
-          "delegated_work": {"share": 0.10},
-          "files_seen": {"share": 0.03},
+          "approved_work_plan": {"share": 0.05},
+          "plan_mode": {"share": 0.03},
+          "progress": {"share": 0.03},
+          "warnings": {"share": 0.04, "shrink": "tail"},
+          "delegated_work": {"share": 0.06},
+          "files_seen": {"share": 0.02, "shrink": "tail"},
           "active_tasks": {"share": 0.05},
-          "environment_now": {"share": 0.03},
-          "now": {"share": 0.01, "shrink": "none"},
-          "workflow_phase": {"share": 0.03},
-          "behavior_diagnostics": {"share": 0.03},
-          "role_identity": {"share": 0.02}
+          "retask": {"share": 0.04},
+          "recent_terminal_output": {"share": 0.08, "shrink": "tail"},
+          "conversation": {"share": 0.08, "shrink": "tail"},
+          "session_memory": {"share": 0.10, "shrink": "tail"},
+          "sub_terminals": {"share": 0.04, "shrink": "tail"},
+          "user_terminal": {"share": 0.02, "shrink": "tail"},
+          "user_correction": {"share": 0.03},
+          "inbox": {"share": 0.05, "shrink": "tail"},
+          "sub_agent_results": {"share": 0.04, "shrink": "tail"},
+          "relevant_memory": {"share": 0.03},
+          "relevant_skills": {"share": 0.02},
+          "environment_now": {"share": 0.01},
+          "now": {"share": 0.01, "shrink": "none"}
         }
       },
       "thread": {

@@ -703,3 +703,72 @@ class HostBridgeHireTests(unittest.TestCase):
                     os.environ.pop("LAINTAS_HOME", None)
                 else:
                     os.environ["LAINTAS_HOME"] = prev_home
+
+    def test_local_echo_for_noecho_shell_pty_shows_typing_backspace_and_enter(self):
+        import pty as _pty
+        import termios as _termios
+
+        master_fd, slave_fd = _pty.openpty()
+        try:
+            attrs = _termios.tcgetattr(slave_fd)
+            attrs[3] &= ~_termios.ECHO
+            _termios.tcsetattr(slave_fd, _termios.TCSANOW, attrs)
+
+            chunks = []
+
+            class FakeNoEchoShell:
+                def __init__(self, fd):
+                    self.master_fd = fd
+                    self.command_lock = threading.RLock()
+                    self.output_lock = threading.RLock()
+
+                def is_alive(self):
+                    return True
+
+                def send_keys(self, data):
+                    os.write(self.master_fd, data.encode("utf-8"))
+
+                def read_output(self, timeout=0):
+                    return ""
+
+                def _record_output(self, data: bytes):
+                    chunks.append(data.decode("utf-8", "replace"))
+
+                @property
+                def full_output(self):
+                    return "".join(chunks)
+
+            sess = FakeNoEchoShell(master_fd)
+            term = SimpleNamespace(name="sh-echo", kind="shell", session=sess)
+            with mock.patch("agent_loop.get_terminal", return_value=term):
+                status, res = app_host_bridge.send_host_terminal_input({"name": "sh-echo", "keys": "lsx"})
+                self.assertEqual(status, 200)
+                self.assertEqual(res.get("output"), "$ lsx")
+
+                status, res = app_host_bridge.send_host_terminal_input({"name": "sh-echo", "keys": "\x7f"})
+                self.assertEqual(status, 200)
+                self.assertEqual(res.get("output"), "$ ls")
+
+                status, res = app_host_bridge.send_host_terminal_input({"name": "sh-echo", "keys": "\n"})
+                self.assertEqual(status, 200)
+                self.assertEqual(res.get("output"), "$ ls\n")
+                self.assertEqual(sess.full_output, "$ ls\n")
+        finally:
+            os.close(master_fd)
+            os.close(slave_fd)
+
+    def test_com_polish_no_flicker_dark_session_create_and_terminal_cursor(self):
+        static_dir = Path(__file__).resolve().parent.parent / "bundled_apps" / "com" / "static"
+        css = (static_dir / "app.css").read_text(encoding="utf-8")
+        js = (static_dir / "app.js").read_text(encoding="utf-8")
+
+        self.assertIn(".msg.no-anim", css)
+        self.assertIn('html[data-theme="dark"] .session-new-row button[type="submit"]', css)
+        self.assertIn('html[data-theme="dark"] .session-new input', css)
+        self.assertIn('html[data-theme="dark"] #session-edit-save', css)
+        self.assertIn(".term-frame-live:focus .term-output::after", css)
+
+        self.assertIn("transcriptSignature", js)
+        self.assertIn("domTranscriptSignature", js)
+        self.assertIn("normalizeSnapshotText", js)
+        self.assertNotIn('img.classList.add("is-swapping")', js)

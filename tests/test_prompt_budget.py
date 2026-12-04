@@ -159,9 +159,8 @@ def test_a_prompt_that_fits_is_sent_as_is_minus_the_markers(input_budget):
     input_budget(1_000_000)
     state = {}
     out = loop.fit_system_prompt(SYSTEM, state)
-    assert "<persistentMemory>" not in out and "<durableRules>" not in out
-    assert out == SYSTEM.replace("<persistentMemory>", "").replace("</persistentMemory>", "") \
-        .replace("<durableRules>", "").replace("</durableRules>", "")
+    assert "<persistentMemory" not in out and "<durableRules" not in out
+    assert out == pb.strip_slot_markers(SYSTEM)
     assert loop.wire_prompt_budget(state) == {}
 
 
@@ -216,7 +215,8 @@ def test_tool_narrowing_keeps_recently_used_tools_over_name_order(input_budget):
     cost = loop._tool_schema_tokens
     room = cost("fs.read") + cost("shell.exec") + max(
         cost("browser.open"), cost("browser.click"), cost("hwo"))
-    input_budget(room * 10 + 5)              # tools share 10%: core + one more
+    tools_share = loop.budget_trees()["tools"].share
+    input_budget(int(room / tools_share) + 5)   # core + one more
     by_name = loop.fit_tool_names(names, {})
     assert "hwo" not in by_name and len(by_name) > 2   # name order cuts it first
     state = {}
@@ -384,15 +384,15 @@ def test_unknown_or_incomplete_lines_are_refused(text):
 
 
 def test_export_then_import_round_trips(tmp_path, quiet_prefs):
-    laintas_cli._cmd_config(["/config", "budget", "tools", "share", "0.2"])
+    laintas_cli._cmd_config(["/config", "budget", "tools", "share", "0.25"])
     loop.set_runtime_config("search_engine", "cn-bing duckduckgo")
     path = tmp_path / "all.config"
     laintas_cli._cmd_config(["/config", "export", str(path)])
     text = path.read_text()
-    assert "budget tools share 0.2" in text and "search_engine 'cn-bing duckduckgo'" in text
+    assert "budget tools share 0.25" in text and "search_engine 'cn-bing duckduckgo'" in text
     loop.reset_runtime_config()
     laintas_cli._cmd_config(["/config", "import", str(path)])
-    assert loop.get_runtime_config("budget.tools.share") == 0.2
+    assert loop.get_runtime_config("budget.tools.share") == 0.25
     assert loop.get_runtime_config("search_engine") == "cn-bing duckduckgo"
 
 
@@ -469,3 +469,166 @@ def test_the_page_carries_scalars_without_breaking():
                                  loop.describe_runtime_config(), newest_index=1)
     assert {"assumed_window", "assumed_summary_window", "chars_per_token"} <= set(data["scalars"])
     assert "thread.grep_line" in data["nodes"]
+
+
+# ── Regression tests for budget fixes, tiers, and ultra-small lite mode ──────
+
+def test_skills_level2_tag_is_preserved_and_literal_tags_survive(input_budget):
+    input_budget(1_000_000)
+    prompt = (
+        "<platform_safety_policy>\nsafe\n</platform_safety_policy>\n"
+        "<user_customization>\n"
+        "<skills>\n"
+        + loop._budget_slot_marker("skillCatalog", "catalog text")
+        + "\nMention literal <tools> and <skills> in prose.\n"
+        + loop._budget_slot_marker("skillContext", "")
+        + "\n</skills>\n"
+        "</user_customization>"
+    )
+    out = loop.fit_system_prompt(prompt, {})
+    assert "<skills>" in out and "</skills>" in out
+    assert "data-budget-slot" not in out
+    assert "<skillCatalog" not in out
+    assert "Mention literal <tools> and <skills> in prose." in out
+
+
+def test_parent_with_children_compresses_unwrapped_prose_and_keeps_rules(input_budget):
+    input_budget(2_000)  # system share 15% -> 300 tokens
+    prompt = (
+        "<platform_safety_policy>\nsafe\n</platform_safety_policy>\n"
+        "<user_customization>\n"
+        "<context>\n"
+        + loop._budget_slot_marker("durableRules", "- [r1] never skip tests")
+        + "\n</context>\n"
+        "<execution>\n"
+        + ("Rule line that should be compressed under tight budget.\n" * 80)
+        + loop._budget_slot_marker("workflowPhase", "")
+        + "\n</execution>\n"
+        "</user_customization>"
+    )
+    out = loop.fit_system_prompt(prompt, {})
+    assert "- [r1] never skip tests" in out
+    assert loop._count_prompt_tokens(out) < loop._count_prompt_tokens(prompt) // 2
+
+
+def test_fit_text_never_inflates_small_blocks_or_tiny_budgets():
+    short = "Keep responses concise and factual."
+    orig = loop._count_prompt_tokens(short)
+    for b in (0, 1, 3, 5, 8, orig - 1):
+        res = pb.fit_text(short, b, "truncate", loop._count_prompt_tokens, "system.role")
+        assert loop._count_prompt_tokens(res) <= min(b, orig)
+
+
+def test_hysteresis_clears_child_marks_when_parent_releases():
+    node = tree(big={"share": 0.8}, small={"share": 0.2})
+    state = {}
+    pb.fit(block("big", 300) + block("small", 20), node, 150, count, depth=1, state=state)
+    assert state["_budget_triggered"].get("system.big") is True
+    pb.fit(block("big", 50) + block("small", 20), node, 1000, count, depth=1, state=state)
+    assert "system.big" not in state["_budget_triggered"]
+
+
+def test_duplicate_tags_split_budget_proportionally():
+    node = tree(big={"share": 1.0})
+    text = block("big", 200) + block("big", 200)
+    out = pb.fit(text, node, 120, count, depth=1, state={})
+    assert count(out) <= 130
+
+
+def test_live_state_tail_blocks_keep_newest_lines_and_budget_inbox(input_budget):
+    input_budget(4_000)  # live share 5% -> 200 tokens
+    old_lines = "\n".join(f"OLD_ENTRY_{i} " + "x" * 40 for i in range(40))
+    new_line = "NEWEST_CRITICAL_EVENT_999"
+    text = (
+        "<task>\nkeep this task\n</task>\n"
+        f"<inbox>\n{old_lines}\n{new_line}\n</inbox>\n"
+        f"<session_memory>\n{old_lines}\n{new_line}\n</session_memory>\n"
+        "<now>\n2026-12-04\n</now>\n"
+    )
+    out = loop.fit_live_state(text, {})
+    assert "keep this task" in out and "2026-12-04" in out
+    assert new_line in out
+    assert "OLD_ENTRY_0" not in out
+
+
+def test_tiered_tools_and_tool_search_pinning_on_tight_window(input_budget):
+    import context_router
+    import tools as tools_mod
+    all_names = {t.name for t in tools_mod.get_registry().list()}
+    core = set(context_router.CORE_TOOLS) & all_names
+    names = core | {"browser.open", "browser.screenshot"}
+    # 20K reserved -> tools share 20% = 4,000 tokens: below full CORE_TOOLS (6.9K),
+    # above ESSENTIAL_CORE (2.9K) + searched browser tools.
+    input_budget(20_000)
+    state = {"_tool_search_hits": ["browser.screenshot", "browser.open"],
+             "_tool_recency": ["browser.screenshot", "browser.open"]}
+    kept = loop.fit_tool_names(names, state)
+    assert (set(context_router.ESSENTIAL_CORE) & names) <= kept
+    assert {"browser.screenshot", "browser.open"} <= kept
+    assert kept < names  # extended core trimmed to make room
+
+
+def test_prompt_tier_reacts_to_user_budget_overrides(input_budget):
+    state = {}
+    input_budget(50_000)  # 15% = 7,500 -> full
+    assert loop.resolve_prompt_tier(state) == "full"
+    # User lowers budget.system.share -> immediately switches tier
+    loop.set_runtime_config("budget.system.share", 0.04)  # 2,000 -> compact
+    assert loop.resolve_prompt_tier(state) == "compact"
+    loop.set_runtime_config("budget.system.share", 0.01)  # 500 -> minimal
+    assert loop.resolve_prompt_tier(state) == "minimal"
+    # User sets budget.system.shrink none -> forces full
+    loop.set_runtime_config("budget.system.shrink", "none")
+    assert loop.resolve_prompt_tier(state) == "full"
+
+
+def test_lite_companion_mode_fits_4k_window_and_respects_budget_overrides(quiet_prefs, monkeypatch):
+    import mode_manager
+    lite = mode_manager._BUILTINS["lite"]
+    assert lite["allowed_tools"] == ["web.search", "web.fetch"]
+    assert mode_manager.is_read_only_mode(lite)
+    assert mode_manager.is_lite_mode(lite)
+
+    # Simulate a 4,096-token ultra-small model
+    monkeypatch.setattr(loop, "_provider_context_window", 4096)
+    monkeypatch.setattr(loop, "_load_remembered_provider_window", lambda: None)
+    state = {"_lite_mode": True, "cwd": "/tmp"}
+    assert loop.resolve_prompt_tier(state) == "lite"
+
+    sys_prompt = loop.fit_system_prompt(
+        loop.build_lite_system_prompt(lite["instructions"]), state)
+    assert state["_gateway_ceded"] is True
+    assert loop.wire_prompt_budget(state) == {"gateway": 0}
+    assert loop._count_prompt_tokens(sys_prompt) < 350
+
+    kept_tools = loop.fit_tool_names({"web.search", "web.fetch"}, state)
+    assert "web.search" in kept_tools
+
+    live = loop.fit_live_state(loop._build_lite_live_state(state), state)
+    assert loop._count_prompt_tokens(live) < 80
+
+    ovh = loop.measure_request_overhead(sys_prompt, kept_tools, gateway_tokens=0)
+    state["_request_overhead_tokens"] = ovh
+    state["_transient_prompt_tokens"] = loop._count_prompt_tokens(live)
+    cb = loop.compaction_budget(state)
+    assert cb["usable"] > 1500  # plenty of room for Q&A + search on a 4K model
+
+    # User explicitly sets tools shrink=drop -> respected even in lite mode
+    loop.set_runtime_config("budget.tools.shrink", "drop")
+    loop.set_runtime_config("budget.tools.share", 0.01)
+    assert loop.fit_tool_names({"web.search", "web.fetch"}, {"_lite_mode": True}) == set()
+
+
+def test_measure_request_overhead_includes_unceded_gateway_tokens():
+    base = loop.measure_request_overhead("hello world", {"fs.read"})
+    with_gw = loop.measure_request_overhead("hello world", {"fs.read"}, gateway_tokens=1500)
+    assert with_gw == base + 1500
+
+
+def test_thread_share_soft_clamps_default_floor_but_honors_user_override(quiet_prefs):
+    # Default web_fetch min_tokens=5000 would exceed a 4,000-token usable thread
+    clamped = loop.thread_share("web_fetch", 4000)
+    assert clamped < 4000
+    # Explicit user override is respected
+    loop.set_runtime_config("budget.thread.web_fetch.min", 3500)
+    assert loop.thread_share("web_fetch", 4000) == 3500

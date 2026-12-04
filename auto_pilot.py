@@ -97,30 +97,41 @@ def set_decompose_callback(fn: Optional[callable]) -> None:
     _decompose_cb = fn
 
 
-def decompose_task(task: str, strategy: str, timeout: float = 20.0) -> Optional[list[str]]:
+def decompose_task(task: str, strategy: str, timeout: float = 20.0,
+                   interrupt_event: Optional[threading.Event] = None) -> Optional[list[str]]:
     """Decompose a task into subtasks using LLM with timeout fallback.
 
     Returns a list of 2+ subtask strings, or None if decomposition is not
-    applicable / fails.  Falls back to heuristic decomposition when the LLM
-    callback is unavailable or times out.
+    applicable / fails / was interrupted. Falls back to heuristic
+    decomposition when the LLM callback is unavailable or times out (never
+    when the user explicitly interrupted via ``interrupt_event``).
     """
     global _last_decompose_source
     if strategy not in (PARALLEL_HINT, PIPELINE_HINT):
+        _last_decompose_source = None
+        return None
+    if interrupt_event is not None and interrupt_event.is_set():
         _last_decompose_source = None
         return None
 
     # Try LLM decomposition first.
     if _decompose_cb is not None:
         try:
-            result = _run_with_timeout(_decompose_cb, task, strategy, timeout,
-                                       timeout=timeout)
+            result = _run_with_timeout(
+                _invoke_decompose_cb, _decompose_cb, task, strategy, timeout,
+                interrupt_event, timeout=timeout, interrupt_event=interrupt_event)
+            if interrupt_event is not None and interrupt_event.is_set():
+                _last_decompose_source = None
+                return None
             if result and isinstance(result, list) and len(result) >= 2:
                 cleaned = [str(s).strip() for s in result if str(s).strip()]
                 if len(cleaned) >= 2:
                     _last_decompose_source = "llm"
                     return cleaned
         except Exception:
-            pass
+            if interrupt_event is not None and interrupt_event.is_set():
+                _last_decompose_source = None
+                return None
 
     # Heuristic fallback.
     heuristic_result = _heuristic_decompose(task, strategy)
@@ -131,11 +142,24 @@ def decompose_task(task: str, strategy: str, timeout: float = 20.0) -> Optional[
     return heuristic_result
 
 
-def _run_with_timeout(fn, *args, timeout: float = 20.0):
-    """Run ``fn(*args)`` in a thread with a hard timeout.
+def _invoke_decompose_cb(cb, task: str, strategy: str, timeout: float,
+                         interrupt_event: Optional[threading.Event]):
+    """Invoke ``cb`` passing ``interrupt_event`` when the callback accepts it."""
+    if interrupt_event is not None:
+        try:
+            return cb(task, strategy, timeout, interrupt_event=interrupt_event)
+        except TypeError:
+            pass
+    return cb(task, strategy, timeout)
+
+
+def _run_with_timeout(fn, *args, timeout: float = 20.0,
+                      interrupt_event: Optional[threading.Event] = None):
+    """Run ``fn(*args)`` in a thread with a hard timeout and Esc responsiveness.
 
     Returns the function's return value, or raises ``TimeoutError`` if the
-    thread doesn't complete within ``timeout`` seconds.
+    thread doesn't complete within ``timeout`` seconds (or ``InterruptedError``
+    if ``interrupt_event`` is set while waiting).
     """
     result_holder: dict = {}
 
@@ -147,7 +171,18 @@ def _run_with_timeout(fn, *args, timeout: float = 20.0):
 
     t = threading.Thread(target=_worker, daemon=True, name="auto-pilot-decompose")
     t.start()
-    t.join(timeout=timeout)
+    if interrupt_event is None:
+        t.join(timeout=timeout)
+    else:
+        import time as _time
+        deadline = _time.monotonic() + max(0.0, float(timeout))
+        while t.is_alive():
+            if interrupt_event.is_set():
+                raise InterruptedError("decompose_task interrupted")
+            rem = deadline - _time.monotonic()
+            if rem <= 0:
+                break
+            t.join(timeout=min(0.1, rem))
     if t.is_alive():
         raise TimeoutError(f"decompose_task timed out after {timeout}s")
     if "error" in result_holder:

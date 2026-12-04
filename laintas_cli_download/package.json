@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "node /root/laintas_cli/laintas_cli_download/scripts/refresh-community-snapshot.cjs && vite build && node /root/tools/prerender.cjs dist / /docs /plugins /apps",
+    "build": "node /root/laintas_cli/laintas_cli_download/scripts/refresh-community-snapshot.cjs && vite build && node /root/tools/prerender.cjs dist / /docs /plugins /apps /demo /download",
     "preview": "vite preview"
   },
   "dependencies": {
