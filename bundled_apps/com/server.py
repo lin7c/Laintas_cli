@@ -829,6 +829,74 @@ MIME = {
 }
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+_control_token: str = ""
+_active_server: ThreadingHTTPServer | None = None
+
+
+def control_file() -> Path:
+    home = Path(os.environ.get("LAINTAS_HOME") or (Path.home() / ".laintas"))
+    directory = home / "app-state" / "com"
+    directory.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    return directory / "server-control.json"
+
+
+def _save_control(token: str, host: str, port: int) -> None:
+    path = control_file()
+    tmp = path.with_suffix(".json.tmp")
+    payload = json.dumps({
+        "pid": os.getpid(),
+        "token": token,
+        "host": host,
+        "port": int(port),
+        "updated_at": time.time(),
+    }, indent=2) + "\n"
+    tmp.write_text(payload, encoding="utf-8")
+    try:
+        os.chmod(tmp, 0o600)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _clear_control(token: str) -> None:
+    path = control_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if isinstance(data, dict) and data.get("token") == token:
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _request_existing_shutdown(host: str, port: int) -> bool:
+    path = control_file()
+    if not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    token = str(data.get("token") or "")
+    if not token or data.get("host") != host or int(data.get("port") or 0) != int(port):
+        return False
+    status, _body = _http_request(
+        f"http://{host}:{port}", token, "POST", "/api/control/shutdown", {}, timeout=2.0)
+    return status == 200
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "com/1.1"
 
@@ -875,6 +943,7 @@ class Handler(BaseHTTPRequestHandler):
                 "host_bridge": bool(host["url"] and host["token"]),
                 "session": current_session_id(),
                 "url": f"http://{HOST}:{PORT}",
+                "capabilities": ["talk_to", "terminal_input"],
             })
         if path == "/api/bootstrap":
             return self._json(200, self._bootstrap())
@@ -1000,6 +1069,16 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 status, payload = close_user_session(user)
             return self._json(status, payload)
+        if path == "/api/control/shutdown":
+            header = self.headers.get("Authorization") or ""
+            expected = f"token {_control_token}"
+            if not _control_token or not secrets.compare_digest(header, expected):
+                return self._json(403, {"error": "unauthorized"})
+            self._json(200, {"ok": True})
+            srv = _active_server
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+            return
         self._json(404, {"error": "not found"})
 
     def _bootstrap(self) -> dict:
@@ -1123,16 +1202,38 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main() -> int:
+    global _control_token, _active_server
     if not STATIC.is_dir():
         print(f"com: static files missing at {STATIC}", file=sys.stderr)
         return 1
     app = app_bridge_config()
     host = host_bridge_config()
+    server = None
+    last_exc: OSError | None = None
     try:
-        server = ThreadingHTTPServer((HOST, PORT), Handler)
+        server = ReusableThreadingHTTPServer((HOST, PORT), Handler)
     except OSError as exc:
-        print(f"com: could not bind {HOST}:{PORT}: {exc}", file=sys.stderr)
+        last_exc = exc
+        if _request_existing_shutdown(HOST, PORT):
+            deadline = time.time() + 2.5
+            while time.time() < deadline:
+                time.sleep(0.1)
+                try:
+                    server = ReusableThreadingHTTPServer((HOST, PORT), Handler)
+                    last_exc = None
+                    break
+                except OSError as retry_exc:
+                    last_exc = retry_exc
+    if server is None:
+        print(f"com: could not bind {HOST}:{PORT}: {last_exc}", file=sys.stderr)
         return 1
+    token = secrets.token_urlsafe(24)
+    _control_token = token
+    _active_server = server
+    try:
+        _save_control(token, HOST, PORT)
+    except OSError:
+        pass
     print(f"com listening on http://{HOST}:{PORT}", flush=True)
     if host["url"]:
         print(f"com host bridge {host['url']} agent {host['agent_id']}", flush=True)
@@ -1146,6 +1247,9 @@ def main() -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        _active_server = None
+        _control_token = ""
+        _clear_control(token)
         server.server_close()
     return 0
 

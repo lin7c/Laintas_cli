@@ -49,14 +49,14 @@ def test_both_entry_points_share_output_and_preserve_bytes(download):
     assert "\x1b" not in output.getvalue()
 
 
-def test_enterprise_download_keeps_authenticated_session():
+def test_authenticated_download_keeps_session():
     session = mock.Mock()
     response = Response()
     session.get.return_value = response
     con, _ = captured_console()
-    assert release.download("https://example.invalid/enterprise", session=session,
+    assert release.download("https://example.invalid/release", session=session,
                             timeout=47, console=con) == b"abcdef"
-    session.get.assert_called_once_with("https://example.invalid/enterprise", timeout=47, stream=True)
+    session.get.assert_called_once_with("https://example.invalid/release", timeout=47, stream=True)
 
 
 @pytest.mark.parametrize("width", [12, 24, 40, 60, 80, 120])

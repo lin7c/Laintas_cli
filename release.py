@@ -1,12 +1,6 @@
 """Shared release download, verification and installation primitives.
 
-Used by the personal CLI updater (``/v update``), the Enterprise CLI
-installer (``/v enterprise cli``), and the gateway bundle installer
-(``/v enterprise gateway``).
-
-This module is PRIVATE — it ships inside the laintas-cli source tree and
-is never published separately. Enterprise distribution paths through this
-module are authenticated; the raw source is not exposed to end users.
+Used by the CLI self-updater (``/v update``) and signed package helpers.
 """
 from __future__ import annotations
 
@@ -91,7 +85,7 @@ def verify_ed25519(data: bytes, signature_b64: str, public_key_der: bytes,
             load_der_public_key
     except ImportError as exc:
         raise RuntimeError(
-            "cryptography is required for enterprise release verification"
+            "cryptography is required for release verification"
         ) from exc
     try:
         signature = base64.b64decode(signature_b64, validate=True)

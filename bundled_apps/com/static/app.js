@@ -348,7 +348,11 @@
       renderTeam();
       if (state.open) positionPanel(state.open);
     } catch (error) {
-      appendSystem(error.message || "Could not change who you are talking to.");
+      if (error && error.status === 404 && String(error.message || "").toLowerCase() === "not found") {
+        appendSystem("This com server is out of date and does not support Talk to yet. Restart com from laintas-cli v2.4.0+.");
+      } else {
+        appendSystem(error.message || "Could not change who you are talking to.");
+      }
     }
   }
 
@@ -585,45 +589,66 @@
     if (els.termStage) els.termStage.hidden = !expanded;
 
     if (!expanded && els.termGrid) {
-      els.termGrid.innerHTML = "";
       if (!terminals.length) {
-        const empty = document.createElement("p");
-        empty.className = "term-empty";
-        empty.textContent = "No terminals are visible in this session.";
-        els.termGrid.appendChild(empty);
+        if (!els.termGrid.querySelector(".term-empty") || els.termGrid.children.length !== 1) {
+          els.termGrid.innerHTML = "";
+          const empty = document.createElement("p");
+          empty.className = "term-empty";
+          empty.textContent = "No terminals are visible in this session.";
+          els.termGrid.appendChild(empty);
+        }
       } else {
-        terminals.forEach((term) => {
+        const existingCards = Array.from(els.termGrid.querySelectorAll(":scope > .term-preview"));
+        const sameOrder = existingCards.length === terminals.length
+          && existingCards.every((card, index) => card.dataset.term === terminals[index].name);
+        if (!sameOrder) els.termGrid.innerHTML = "";
+        terminals.forEach((term, index) => {
           const owner = workplaceOwner(term);
           const status = owner ? presentationOf(owner) : "idle";
-          const card = document.createElement("button");
-          card.type = "button";
-          card.className = "term-preview";
-          card.dataset.term = term.name;
-          card.setAttribute("aria-label", `Open ${term.name}`);
-          card.innerHTML = `
-            <div class="term-preview-head">
-              <span class="term-preview-name"></span>
-              <span class="badge ${status}"></span>
-            </div>
-            <div class="term-preview-screen"><pre></pre></div>
-            <div class="term-preview-foot">
-              <span></span>
-              <span></span>
-            </div>`;
-          card.querySelector(".term-preview-name").textContent = `${term.name} · ${kindLabel(term)}`;
-          card.querySelector(".badge").textContent = LABELS[status] || status;
+          let card = sameOrder ? existingCards[index] : null;
+          if (!card) {
+            card = document.createElement("button");
+            card.type = "button";
+            card.className = "term-preview";
+            card.dataset.term = term.name;
+            card.setAttribute("aria-label", `Open ${term.name}`);
+            card.innerHTML = `
+              <div class="term-preview-head">
+                <span class="term-preview-name"></span>
+                <span class="badge"></span>
+              </div>
+              <div class="term-preview-screen"><pre></pre></div>
+              <div class="term-preview-foot">
+                <span></span>
+                <span></span>
+              </div>`;
+            card.addEventListener("click", (event) => {
+              event.stopPropagation();
+              expandTerminal(card.dataset.term, card);
+            });
+            els.termGrid.appendChild(card);
+          }
+          const nameEl = card.querySelector(".term-preview-name");
+          const nameText = `${term.name} · ${kindLabel(term)}`;
+          if (nameEl && nameEl.textContent !== nameText) nameEl.textContent = nameText;
+          const badgeEl = card.querySelector(".badge");
+          const badgeClass = `badge ${status}`;
+          const badgeText = LABELS[status] || status;
+          if (badgeEl) {
+            if (badgeEl.className !== badgeClass) badgeEl.className = badgeClass;
+            if (badgeEl.textContent !== badgeText) badgeEl.textContent = badgeText;
+          }
           const cached = state.snapshotByName[term.name];
-          card.querySelector("pre").textContent = previewLines(cached || "Waiting for live output…");
+          const previewText = previewLines(cached || "Waiting for live output…");
+          const preEl = card.querySelector("pre");
+          if (preEl && preEl.textContent !== previewText) preEl.textContent = previewText;
           const foot = card.querySelectorAll(".term-preview-foot span");
-          foot[0].textContent = term.ssh_target
+          const footLeft = term.ssh_target
             ? `${kindTitle(term)} · ${term.ssh_target}`
             : kindTitle(term);
-          foot[1].textContent = term.alive === false ? "Not live" : "Live";
-          card.addEventListener("click", (event) => {
-            event.stopPropagation();
-            expandTerminal(term.name, card);
-          });
-          els.termGrid.appendChild(card);
+          const footRight = term.alive === false ? "Not live" : "Live";
+          if (foot[0] && foot[0].textContent !== footLeft) foot[0].textContent = footLeft;
+          if (foot[1] && foot[1].textContent !== footRight) foot[1].textContent = footRight;
         });
       }
     }
@@ -813,7 +838,11 @@
         }, ms);
       });
     } catch (error) {
-      appendSystem(error.message || "Could not type into that terminal.");
+      if (error && error.status === 404 && String(error.message || "").toLowerCase() === "not found") {
+        appendSystem("Terminal input is unavailable on this com server or host CLI. Restart com and update laintas-cli to v2.4.0+.");
+      } else {
+        appendSystem(error.message || "Could not type into that terminal.");
+      }
     }
   }
 
@@ -1018,6 +1047,7 @@
   function clearThread() {
     els.thread.innerHTML = "";
     state.streaming = null;
+    state.currentUserTurn = 0;
     // Keep the host-bridge event cursor. Resetting it to 0 replays every
     // previous stream into the session we just switched to.
   }
@@ -1154,24 +1184,31 @@
     updateMemberSummary();
   }
 
+  let transcriptReloadGen = 0;
+
+  function renderTranscriptItems(data) {
+    const items = (data && (data.messages || data.items || data.transcript)) || [];
+    const speakerId = data && data.agent_id;
+    state.currentUserTurn = 0;
+    items.forEach((item) => {
+      if (!item || !item.content) return;
+      const role = item.role === "user" ? "user" : "agent";
+      const agent = role === "agent" ? speakingAgent(item.agent_id || speakerId) : null;
+      appendMessage({
+        role,
+        name: role === "agent" ? agentLabel(agent || { name: "primary" }) : "You",
+        agent,
+        text: item.content,
+        kind: item.kind,
+        failed: item.kind === "turn_failed",
+      });
+    });
+  }
+
   async function loadTranscript() {
     try {
       const data = await json("/api/transcript");
-      const items = (data && (data.messages || data.items || data.transcript)) || [];
-      const speakerId = data && data.agent_id;
-      items.forEach((item) => {
-        if (!item || !item.content) return;
-        const role = item.role === "user" ? "user" : "agent";
-        const agent = role === "agent" ? speakingAgent(item.agent_id || speakerId) : null;
-        appendMessage({
-          role,
-          name: role === "agent" ? agentLabel(agent || { name: "primary" }) : "You",
-          agent,
-          text: item.content,
-          kind: item.kind,
-          failed: item.kind === "turn_failed",
-        });
-      });
+      renderTranscriptItems(data);
     } catch (_) {
       // A missing transcript is fine on first boot.
     }
@@ -1223,12 +1260,23 @@
   }
 
   async function reloadTranscriptSoft() {
+    const gen = ++transcriptReloadGen;
     const seq = state.seq;
+    let data = null;
+    try {
+      data = await json("/api/transcript");
+    } catch (_) {
+      return;
+    }
+    if (gen !== transcriptReloadGen) return;
     els.thread.innerHTML = "";
     state.streaming = null;
-    await loadTranscript();
-    state.seq = seq;
+    state.currentUserTurn = 0;
+    renderTranscriptItems(data);
+    ensureEmptyState();
+    stampUserTurns();
     restoreApprovalCards();
+    state.seq = Math.max(state.seq, seq);
   }
 
   function handleEvents(events) {
@@ -2159,22 +2207,38 @@
     root.appendChild(approvalActionButtons(item));
   }
 
+  function userRowText(row) {
+    const bubble = row && row.querySelector(".bubble");
+    return String((bubble && (bubble.dataset.raw || bubble.textContent)) || "").trim();
+  }
+
+  function latestUserRow() {
+    if (!els.thread) return null;
+    const users = els.thread.querySelectorAll(".msg.user");
+    return users.length ? users[users.length - 1] : null;
+  }
+
   function stampUserTurns() {
     let n = 0;
     els.thread.querySelectorAll(".msg.user").forEach((row) => {
       n += 1;
       row.dataset.turn = String(n);
     });
-    if (n) state.currentUserTurn = n;
+    state.currentUserTurn = n;
   }
 
   function placeApprovalRow(row, item, force) {
     if (!els.thread || !row) return;
     if (!force && row.parentNode === els.thread) return;
+    const users = Array.from(els.thread.querySelectorAll(".msg.user"));
     const turn = item && item.turn;
+    const anchorText = String((item && item.anchorText) || "").trim();
     let anchor = turn ? els.thread.querySelector(`.msg.user[data-turn="${turn}"]`) : null;
-    if (!anchor) {
-      const users = els.thread.querySelectorAll(".msg.user");
+    if (anchorText && (!anchor || userRowText(anchor) !== anchorText)) {
+      const matched = users.slice().reverse().find((node) => userRowText(node) === anchorText);
+      if (matched) anchor = matched;
+    }
+    if (!anchor && users.length) {
       anchor = users[users.length - 1];
     }
     if (!anchor) {
@@ -2243,7 +2307,12 @@
   function showApproval(item) {
     if (!item || !item.targetReqId) return;
     const existing = state.approvals.find((row) => row.targetReqId === item.targetReqId);
-    if (!item.turn) item.turn = (existing && existing.turn) || state.currentUserTurn;
+    const latest = latestUserRow();
+    const liveTurn = latest ? Number(latest.dataset.turn || 0) : state.currentUserTurn;
+    if (!item.turn) item.turn = (existing && existing.turn) || liveTurn || state.currentUserTurn;
+    if (!item.anchorText) {
+      item.anchorText = (existing && existing.anchorText) || (latest ? userRowText(latest) : "");
+    }
     const bodyChanged = !(existing
       && existing.command === item.command
       && (existing.preview || "") === (item.preview || "")

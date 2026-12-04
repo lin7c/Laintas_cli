@@ -113,13 +113,6 @@ class HandlerEdgeCaseTests(unittest.TestCase):
                 laintas_cli._cmd_told(parts)
             self.assertIn("Usage: /told", out.text)
 
-    def test_enterprise_takes_one_target(self):
-        with _Capture() as out, \
-                mock.patch("enterprise_installer.install_extension") as install:
-            laintas_cli._handle_enterprise(["on", "off"])
-        install.assert_not_called()
-        self.assertIn("Usage: /v enterprise", out.text)
-
     def test_extensions_create_checks_its_flag(self):
         with _Capture() as out, \
                 mock.patch("extension_manager.ExtensionManager") as manager:
@@ -146,7 +139,7 @@ class ArgumentCompletionTests(unittest.TestCase):
 
     def test_static_second_level_values(self):
         self.assertEqual(self._complete("/usage buy "), ["calls", "storage"])
-        self.assertEqual(self._complete("/v enterprise "), ["on", "off", "gateway"])
+        self.assertEqual(self._complete("/v update "), ["--force"])
         self.assertEqual(self._complete("/policy disabled "), ["--yes"])
         self.assertIn("--plain", self._complete("/agents "))
         self.assertEqual(self._complete("/prop "), ["sys", "budget"])

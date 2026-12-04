@@ -222,7 +222,7 @@ def assert_account_write(path) -> None:
     private = {p.parts[0] for p in _ACCOUNT_RELATIVE_PATHS.values()}
     private.update({"run", "identities", "cookies.json", "messages.json", "models", "processes",
                     "usage", "branches.json", "checkpoints.json", "model_windows.json",
-                    "markdown_theme.json", "search_engines.json", "extensions", "enterprise"})
+                    "markdown_theme.json", "search_engines.json", "extensions"})
     destination = Path(os.path.abspath(Path(path).expanduser()))
     managed = False
     # Inspect both the lexical location and its real target: a symlink in a
@@ -312,8 +312,7 @@ def extensions_dir() -> Path:
 def global_extensions_dir() -> Path:
     """Machine-wide extensions, loaded from every working directory.
 
-    Project-local extensions belong to one tree; an extension that governs the
-    account — the Enterprise organisation package is the reason this exists —
+    Project-local extensions belong to one tree; account-level extensions
     must not stop applying because the user cd'd somewhere else.
     """
     return LAINTAS_HOME / "extensions"

@@ -629,6 +629,10 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
             return self._handle_local_roster()
         if path == "/api/local-transcript":
             return self._handle_local_transcript()
+        if path == "/api/local-terminal-snapshot":
+            qs = parse_qs(parsed.query)
+            name = (qs.get("name") or [""])[0]
+            return self._handle_local_terminal_snapshot(name)
         if path.startswith("/api/local-proxy/"):
             return self._handle_local_proxy(parsed, "GET")
         if path == "/api/agents":
@@ -726,6 +730,8 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
             return self._handle_local_exec_abort(self._read_body())
         if path == "/api/local-pty/close":
             return self._handle_local_pty_close(self._read_body())
+        if path == "/api/local-terminal-input":
+            return self._handle_local_terminal_input(self._read_body())
 
         self._json(404, {"error": "not found"})
 
@@ -1278,6 +1284,26 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
             primary = None
         history = getattr(primary, "chat_history", None) if primary is not None else None
         self._json(200, {"messages": _flatten_transcript(history)})
+
+    def _handle_local_terminal_snapshot(self, name: str) -> None:
+        if not name:
+            return self._json(400, {"error": "name is required"})
+        try:
+            import app_host_bridge
+            text, error = app_host_bridge._terminal_output(name)
+        except Exception as exc:
+            return self._json(503, {"error": f"runtime unavailable: {exc}"})
+        if error:
+            return self._json(404 if "unknown" in error else 502, {"error": error})
+        self._json(200, {"name": name, "output": text, "data": text})
+
+    def _handle_local_terminal_input(self, body: dict) -> None:
+        try:
+            import app_host_bridge
+            status, payload = app_host_bridge.send_host_terminal_input(body or {})
+        except Exception as exc:
+            return self._json(503, {"error": f"runtime unavailable: {exc}"})
+        self._json(status, payload)
 
     def _handle_local_runtime(self) -> None:
         """What this bridge can do — the frontend's topology negotiation.
@@ -1855,14 +1881,25 @@ def _local_root() -> Optional[Path]:
 
 
 
+_NON_CHAT_USER_INPUT_KINDS = frozenset({"shell", "interactive", "slash", "system"})
+
+
 def _flatten_transcript(history, limit: int = 80) -> list:
-    """Reduce a chat history to displayable user/assistant text turns."""
+    """Reduce a chat history to displayable user/assistant text turns.
+
+    Direct CLI shell commands (input_kind == 'shell' executed by term0),
+    interactive PTY forwards, slash commands, and internal system resume
+    notices are terminal activity rather than user-to-agent chat messages,
+    so they are excluded from the web transcript.
+    """
     messages = []
     for item in history or []:
         if not isinstance(item, dict):
             continue
         role = item.get("role")
         if role not in {"user", "assistant"}:
+            continue
+        if role == "user" and item.get("input_kind") in _NON_CHAT_USER_INPUT_KINDS:
             continue
         content = item.get("content")
         text = ""

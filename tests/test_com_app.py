@@ -591,3 +591,115 @@ class HostBridgeHireTests(unittest.TestCase):
             self.assertIn(token, html)
         for token in ('"SSH·CLI"', '"Remote SSH CLI"', "payload.ssh_target", "payload.ssh_remote_cli"):
             self.assertIn(token, js)
+
+    def test_flatten_transcript_excludes_term0_shell_and_non_chat_inputs(self):
+        history = [
+            {"role": "user", "content": "ls -la", "input_kind": "shell"},
+            {"role": "shell", "content": "README.md", "returncode": 0},
+            {"role": "user", "content": "fix the bug", "input_kind": "prompt"},
+            {"role": "assistant", "content": "Done."},
+            {"role": "user", "content": "y", "input_kind": "interactive"},
+            {"role": "user", "content": "/mode", "input_kind": "slash"},
+            {"role": "user", "content": "[System: breakpoint-resume]", "input_kind": "system"},
+            {"role": "user", "content": "legacy turn without input_kind"},
+        ]
+        flattened = helpwo_server._flatten_transcript(history)
+        self.assertEqual(
+            [(item["role"], item["content"]) for item in flattened],
+            [
+                ("user", "fix the bug"),
+                ("assistant", "Done."),
+                ("user", "legacy turn without input_kind"),
+            ],
+        )
+
+    def test_com_ui_fixes_copy_bridge_hover_jitter_dark_bubble_and_approval_anchor(self):
+        static_dir = Path(__file__).resolve().parent.parent / "bundled_apps" / "com" / "static"
+        css = (static_dir / "app.css").read_text(encoding="utf-8")
+        js = (static_dir / "app.js").read_text(encoding="utf-8")
+        pkg = json.loads((static_dir.parent / "app.json").read_text(encoding="utf-8"))
+
+        # Dark mode user bubble uses dark ink on light bubble background.
+        self.assertIn("--user-bubble-ink: #1c1917;", css)
+        self.assertIn("color: var(--user-bubble-ink);", css)
+        # Copy button uses continuous hover bridge instead of a dead 8px gap.
+        self.assertNotIn("right: calc(100% + 8px);", css)
+        self.assertNotIn("left: calc(100% + 8px);", css)
+        self.assertIn("right: 100%;", css)
+        self.assertIn("padding: 2px 8px 6px 0;", css)
+        # Preview terminal hover no longer shifts vertically.
+        self.assertNotIn("transform: translateY(-1px);", css)
+        # Preview terminal cards update in place and approvals anchor by text.
+        self.assertIn("existingCards", js)
+        self.assertIn("anchorText", js)
+        self.assertIn("transcriptReloadGen", js)
+        # Package declares minimum CLI version with host terminal input support.
+        self.assertEqual(pkg.get("minCliVersion"), "2.4.0")
+
+    def test_helpwo_server_routes_terminal_snapshot_and_input(self):
+        src = (Path(__file__).resolve().parent.parent / "helpwo_server.py").read_text(encoding="utf-8")
+        self.assertIn('if path == "/api/local-terminal-snapshot":', src)
+        self.assertIn('if path == "/api/local-terminal-input":', src)
+
+    def test_com_http_talk_to_terminal_input_and_health_capabilities(self):
+        com = _load_com_server()
+        sent = []
+        shell = _term("term0", stationed="primary")
+        shell.session.send_keys = sent.append
+        with tempfile.TemporaryDirectory() as home_dir:
+            prev_home = os.environ.get("LAINTAS_HOME")
+            os.environ["LAINTAS_HOME"] = home_dir
+            host = app_host_bridge.start(token="tok-http", port=0)
+            os.environ["LAINTAS_HOST_BRIDGE_URL"] = host["url"]
+            os.environ["LAINTAS_HOST_BRIDGE_TOKEN"] = "tok-http"
+            os.environ["LAINTAS_HOST_BRIDGE_AGENT_ID"] = "primary"
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            httpd = com.ReusableThreadingHTTPServer(("127.0.0.1", port), com.Handler)
+            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                health = json.load(urlopen(base + "/api/health", timeout=2))
+                self.assertIn("talk_to", health.get("capabilities") or [])
+                self.assertIn("terminal_input", health.get("capabilities") or [])
+
+                req_talk = Request(
+                    base + "/api/talk-to",
+                    data=json.dumps({"agent_id": "scout"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                talk_resp = json.load(urlopen(req_talk, timeout=2))
+                self.assertTrue(talk_resp["ok"])
+                self.assertEqual(talk_resp["chat_agent_id"], "scout")
+
+                with mock.patch("agent_loop.get_terminal", return_value=shell):
+                    req_keys = Request(
+                        base + "/api/terminals/input",
+                        data=json.dumps({"name": "term0", "keys": "a"}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    keys_resp = json.load(urlopen(req_keys, timeout=2))
+                self.assertTrue(keys_resp["ok"])
+                self.assertEqual(sent, ["a"])
+
+                req_shutdown = Request(
+                    base + "/api/control/shutdown",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as ctx:
+                    urlopen(req_shutdown, timeout=2)
+                self.assertEqual(ctx.exception.code, 403)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
+                app_host_bridge.stop()
+                if prev_home is None:
+                    os.environ.pop("LAINTAS_HOME", None)
+                else:
+                    os.environ["LAINTAS_HOME"] = prev_home

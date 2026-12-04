@@ -195,7 +195,7 @@ _config_org_version: int = -1
 
 # ── Organisation policy contributors ─────────────────────────────────────
 #
-# Something outside this module — today the Enterprise organisation extension —
+# Something outside this module — such as an installed policy extension —
 # may tighten the local policy. It registers here rather than assigning to a
 # module global, for two reasons learned the hard way:
 #

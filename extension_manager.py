@@ -1,8 +1,7 @@
 """Generic extension lifecycle: install, uninstall, pack, scaffold.
 
-Enterprise (signed, official) and community (hash-approved) extensions share
-this infrastructure.  The difference is the trust tier, not the mechanics of
-putting files on disk and loading them.
+Official and community extensions share this infrastructure. The difference is
+the trust tier, not the mechanics of putting files on disk and loading them.
 
 Three installation sources are supported:
 
@@ -114,7 +113,7 @@ KNOWN_CAPABILITIES: frozenset = frozenset({
 def validate_manifest(value: dict, directory_name: str = "") -> list[str]:
     """Return a list of validation errors (empty list = valid).
 
-    Supports both schemaVersion 1 (legacy, e.g. enterprise) and 2.
+    Supports both schemaVersion 1 (legacy) and 2.
     """
     errors: list[str] = []
     if not isinstance(value, dict):

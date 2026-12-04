@@ -1,8 +1,7 @@
 """Machine-wide extensions and extension-declared tool namespaces.
 
-Both exist for the Enterprise organisation layer: it is installed once per
-machine rather than per project, and its tools have to reach the model under a
-name a model can read.
+Machine-wide extensions are installed once per account/machine rather than per
+project, and their tools reach the model under a clean declared namespace.
 """
 import json
 import tempfile

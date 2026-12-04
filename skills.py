@@ -175,9 +175,9 @@ def ensure_skills_dir() -> Path:
 # ── Managed (externally synchronised) skills ────────────────────────────
 #
 # A skill directory carrying this marker was placed here by something other than
-# the user — today, an Enterprise organisation pushing shared skills to its
-# members. The marker is what makes re-syncing safe: it is the only evidence
-# that overwriting the directory destroys nothing the user wrote.
+# the user (for example, gateway-synced shared skills). The marker is what makes
+# re-syncing safe: it is the only evidence that overwriting the directory
+# destroys nothing the user wrote.
 
 MANAGED_MARKER = ".laintas-asset.json"
 GATEWAY_SKILL_OWNER = "gateway"

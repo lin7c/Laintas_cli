@@ -1,7 +1,8 @@
 {
   "schemaVersion": 1,
   "name": "com",
-  "version": "0.2.0",
+  "version": "0.2.1",
+  "minCliVersion": "2.4.0",
   "entrypoint": "server.py",
   "description": "A web workspace over the existing CLI team: agents, sub-terminals, and application sessions.",
   "command": "\"$LAINTAS_PYTHON\" \"$LAINTAS_APP_ROOT/server.py\"",

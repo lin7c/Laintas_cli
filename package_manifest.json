@@ -40,8 +40,6 @@
     "policy",
     "peer_coordination",
     "command_parse",
-    "enterprise",
-    "enterprise_installer",
     "memory_system",
     "hooks",
     "plan_mode",

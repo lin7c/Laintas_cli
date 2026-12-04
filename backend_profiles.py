@@ -125,21 +125,6 @@ def resolve(default_url: str, selected: Optional[str] = None) -> BackendProfile:
     return BackendProfile("default", _kind_for_url(url), url)
 
 
-def _policy_headers() -> dict:
-    """The organisation policy fingerprint, when one has been applied.
-
-    Set by the Enterprise edition after it verifies and applies a signed policy.
-    Sent on every request so the server can check that the client it is serving
-    is holding the policy it published — the client is what blocks a command,
-    but the client is also what a member can edit, so its word needs something
-    behind it.
-
-    Absent on a personal install, where there is no organisation to attest to.
-    """
-    digest = os.environ.get("LAINTAS_POLICY_DIGEST", "").strip().lower()
-    return {"X-Laintas-Policy": digest} if re.fullmatch(r"[a-f0-9]{64}", digest) else {}
-
-
 def _client_headers() -> dict:
     """Name the Windows build to the gateway.
 
@@ -153,7 +138,7 @@ def _client_headers() -> dict:
 
 def request_auth(profile: BackendProfile, session: Optional[dict]) -> tuple[dict, dict]:
     """Return (headers, cookies) appropriate for this backend trust domain."""
-    headers = {"Content-Type": "application/json", **_policy_headers()}
+    headers = {"Content-Type": "application/json"}
     if profile.sends_laintas_credentials:
         headers.update(_client_headers())
     # Report the CLI version on every gateway request so the gateway can

@@ -4068,12 +4068,11 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("/back", "Detach from a sub-terminal", "Account & Session"),
     CommandSpec(
         "/version", "Show version or update", "Account & Session",
-        "/version [check|update [--force]|enterprise [on|off|gateway]]", aliases=("/v", "/update"),
-        subcommands=("check", "update", "enterprise"),
+        "/version [check|update [--force]]", aliases=("/v", "/update"),
+        subcommands=("check", "update"),
         completion_descriptions=(
             ("check", "Check whether a newer version is available"),
             ("update", "Download, install, and restart on the latest version"),
-            ("enterprise", "Turn your organisation layer on or off in this CLI"),
         )),
     CommandSpec(
         "/extensions", "Install, manage, and publish community extensions",
@@ -4383,9 +4382,8 @@ def _slash_command_names() -> list[str]:
 
 
 #: Completion has to see commands that did not exist at import time — an
-#: extension registers its own during startup, and `/v enterprise` can add an
-#: organisation layer mid-session. Recomputed at most once a second so a
-#: keystroke never re-walks the registry.
+#: extension can register its own during startup or mid-session. Recomputed at
+#: most once a second so a keystroke never re-walks the registry.
 _completion_names_cache: tuple[float, list[str]] = (0.0, [])
 
 
@@ -4821,11 +4819,6 @@ _ARG_COMPLETIONS: dict[str, tuple] = {
     ),
     "/version": (
         (("update",), _FORCE_FLAG),
-        (("enterprise",), _static_candidates(
-            ("on", "Install or update the organisation layer"),
-            ("off", "Remove it and go back to a personal CLI"),
-            ("gateway", "Download the self-hosted gateway bundle"))),
-        (("enterprise", ("on",)), _FORCE_FLAG),
     ),
     "/extensions": (
         ((("remove", "trust", "untrust", "info", "pack", "publish"),),
@@ -14526,13 +14519,9 @@ def handle_version_command(parts: list) -> None:
     # away local edits needs a word that can only be typed on purpose.
     overwrite_checkout = any(p == "--overwrite-local" for p in parts[2:])
 
-    if sub == "enterprise":
-        _handle_enterprise(parts[2:])
-        return
-
     if sub not in ("", "update", "check"):
         console.print("[yellow]Usage: /v  |  /v check  |  /v update \\[--force] "
-                      "\\[--overwrite-local]  |  /v enterprise [on|off|gateway][/yellow]")
+                      "\\[--overwrite-local][/yellow]")
         return
 
     console.print(f"[bold]laintas-cli[/bold] [cyan]v{updater.LOCAL_VERSION}[/cyan] "
@@ -14639,58 +14628,6 @@ class SlashArgRule:
     usage: str
     flag_start: Optional[int] = None
     allowed_flags: frozenset[str] = frozenset()
-
-
-def _handle_enterprise(parts: list) -> None:
-    """Handle ``/v enterprise [on|off|gateway]`` — the organisation layer.
-
-    Enterprise is not a separate program. Turning it on installs a signed
-    package that this process loads straight away, after which `/org`, the
-    organisation's shared skills and its rules are simply part of the CLI the
-    member was already using.
-    """
-    import enterprise_installer
-
-    force = any(str(p).lower() in ("--force", "-f") for p in parts)
-    words = [str(p) for p in parts if not str(p).startswith("-")]
-    target = words[0].lower() if words else "on"
-    if target in ("cli", "install", "update"):
-        target = "on"          # the names the frozen-binary era used
-    if target not in ("on", "off", "gateway") or len(words) > 1:
-        console.print(
-            "[yellow]Usage: /v enterprise [on|off|gateway] \\[--force][/yellow]\n"
-            "  [dim]on      — Install or update the organisation layer (default)[/dim]\n"
-            "  [dim]off     — Remove it and go back to a personal CLI[/dim]\n"
-            "  [dim]gateway — Download the self-hosted gateway bundle[/dim]\n"
-            "  [dim]--force — Allow replacing the installed version with an older one[/dim]"
-        )
-        return
-
-    if target == "off":
-        removed = enterprise_installer.uninstall_extension(
-            runtime=extension_runtime.get_runtime())
-        console.print(
-            "[green]Organisation layer removed — /org and organisation rules "
-            "are gone.[/green]" if removed else
-            "[dim]No organisation layer was installed.[/dim]")
-        return
-
-    log = console.print
-
-    try:
-        if target == "on":
-            enterprise_installer.install_extension(
-                log=log, runtime=extension_runtime.get_runtime(), force=force)
-        else:
-            enterprise_installer.install_gateway(log=log)
-            console.print(
-                "\n[bold]Gateway bundle downloaded.[/bold]\n"
-                "  [dim]Run the following inside the extracted directory:[/dim]\n"
-                "    [bold]./install.sh[/bold]"
-            )
-    except Exception as exc:
-        console.print(
-            f"[red]Enterprise installation failed: {escape(str(exc))}[/red]")
 
 
 def _arg_rule(max_args: int, usage: str, *, flag_start: Optional[int] = None,
@@ -31886,23 +31823,6 @@ def main():
             _extension_runtime):
         if not _ext_ok and args.depth == 0:
             console.print(f"[yellow]Extension {_ext_name}: {_ext_message}[/yellow]")
-
-    # The organisation layer, when this machine has one. Installed means enabled
-    # — there is no second switch to get out of sync with what is on disk.
-    # A failure here is reported and survived: a member who cannot load their
-    # organisation's package still gets their CLI, and the server still decides
-    # what they are allowed to do without a verified policy digest.
-    try:
-        import enterprise_installer as _enterprise_installer
-        if _enterprise_installer.is_installed():
-            _org_ok, _org_message = _extension_runtime.load(
-                _enterprise_installer.EXTENSION_NAME)
-            if not _org_ok and args.depth == 0:
-                console.print(
-                    f"[yellow]Organisation layer: {_org_message}[/yellow]")
-    except Exception as _org_exc:
-        if args.depth == 0:
-            console.print(f"[yellow]Organisation layer: {_org_exc}[/yellow]")
 
     # Installed means enabled for user-installed extensions as well: the
     # `/extensions install` confirmation is the opt-in, so a later session
