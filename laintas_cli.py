@@ -27338,7 +27338,7 @@ def _workflow_result(kind: str, result: dict) -> None:
     heading.append(f"{kind} {status}", style="bold white")
     console.print(heading)
     # Prefer the structured pretty render when the compile path attached one
-    # (docs/hwo-hwg-diagnostics-design.md P0); runs and legacy results keep msg.
+    # (structured diagnostics P0); runs and legacy results keep msg.
     message = str(result.get("pretty") or result.get("msg") or "").strip()
     if message:
         console.print(Text(message, style="white"))

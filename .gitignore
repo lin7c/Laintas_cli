@@ -45,3 +45,9 @@ laintas_cli_download/public/windows-cli/
 # local backups and build scratch (do not commit)
 backups/
 laintas_cli_download/build-scratch/
+
+# Internal working documents — kept locally, never published
+CLAUDE.md
+PROJECT.md
+docs/cli-static-text-inventory.json
+docs/cli-static-text-inventory.md

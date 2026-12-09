@@ -4,7 +4,7 @@ Product layer only — this module never changes the vendored adapters'
 behaviour: hwo_adapter/ and hwg_adapter/ stay byte-identical, so the
 agent_gateway parity goldens and the TS mirrors are untouched. It consumes
 the same public parse/validate results the runners already use, maps each
-error onto a stable code (docs/hwo-hwg-diagnostics-design.md §5), enriches
+error onto a stable code, enriches
 it with source locations and "did you mean" notes, and renders it as:
 
   - plain  : "file:line:col: error: message [CODE]"

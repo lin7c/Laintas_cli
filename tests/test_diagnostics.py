@@ -1,4 +1,4 @@
-"""P0 structured compile diagnostics (docs/hwo-hwg-diagnostics-design.md).
+"""P0 structured compile diagnostics.
 
 Locks three things the compat layer depends on:
   1. legacy `msg` strings are byte-identical on both failure paths;
