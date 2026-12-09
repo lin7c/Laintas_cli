@@ -485,13 +485,11 @@ node's inspector; Esc returns to the checklist or graph. Narrow terminals show
 one pane at a time, preserving selection and reading position through resize.
 Ordinary command tables become labelled records when their columns would crowd,
 so account, configuration, task, tool, and extension fields remain readable.
-See [the terminal design guide](DESIGN.md) for the shared interface rules.
 
 Context compaction starts silently in the background at 70% of the usable
 message budget. At 90%, the agent waits for that result or uses foreground
 compaction. `/compact` still forces compaction; `/compact status` shows the
-thresholds and worker state. See [background compaction](docs/background-compaction.md)
-for configuration, cancellation, and how new messages are preserved.
+thresholds and worker state.
 
 `/resume [N|all|latest]` switches to an existing session without creating a
 branch. `--resume` and `--continue` do the same. Selecting a historical row

@@ -487,7 +487,7 @@ def live_cwd(fallback: str = "") -> str:
 
 
 # --- .gitignore exceptions for shared project state -------------------------
-# `.laintas/` is ignored wholesale (see the README and CLAUDE.md), but a few
+# `.laintas/` is ignored wholesale (see the README), but a few
 # things inside it are *shared artefacts* rather than local state: the API
 # contract two agents agree on, and the handoff envelopes one worker leaves for
 # the next. Those have to reach the other person through the repository, so

@@ -1,7 +1,7 @@
 """Shared primitives for the HWO and HWG workflow runners.
 
 Extracted from hwo_runner.py / hwg_runner.py to avoid duplicated logic
-between the two runners (see docs/code-reuse-analysis.md).
+between the two runners.
 """
 from __future__ import annotations
 

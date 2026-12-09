@@ -177,7 +177,6 @@
   ],
   "extra_files": [
     "LICENSE",
-    "PROJECT.md",
     "SECURITY_CUSTOMIZATION.md",
     "requirements.txt",
     "setup.py"
