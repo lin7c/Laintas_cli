@@ -115,14 +115,18 @@ class LocalTransport:
         # (no shared terminal-endpoints filesystem across hosts).
         self._direct_peers = {}  # ref -> {"ref", "port", "secret", "user_id"}
 
-    def register_peer(self, ref: str, *, port: int, secret: str, user_id: str = "") -> None:
+    def register_peer(self, ref: str, *, port: int, secret: str, user_id: str = "",
+                      local_secret: str = "") -> None:
         ref = valid_ref(ref)
         if not isinstance(port, int) or not (1 <= port <= 65535):
             raise LinkError("Invalid peer port")
         if not isinstance(secret, str) or not re.fullmatch(r"[0-9a-f]{64}", secret):
             raise LinkError("Invalid peer secret")
+        if local_secret and not re.fullmatch(r"[0-9a-f]{64}", local_secret):
+            raise LinkError("Invalid tunnel secret")
         with self._record_cache_lock:
             self._direct_peers[ref] = {
+                "local_secret": local_secret or self.secret,
                 "ref": ref,
                 "port": port,
                 "secret": secret,
@@ -190,7 +194,7 @@ class LocalTransport:
             try:
                 row = self.record("local:" + path.stem)
                 if row["ref"] != self.ref and (all_accounts or row.get("user_id") == self.user_id):
-                    result.append({k: v for k, v in row.items() if k not in {"secret", "port"}})
+                    result.append({k: v for k, v in row.items() if k not in {"secret", "local_secret", "port"}})
             except LinkError:
                 # Reap long-stale endpoint files left by crashed CLIs.
                 try:
@@ -224,7 +228,10 @@ class LocalTransport:
             row = self.record(target)
             envelope = {"source": self.ref, "op": op, "payload": payload, "at": time.time()}
             raw = _json(envelope)
-            signature = hmac.new(self.secret.encode(), raw, hashlib.sha256).hexdigest()
+            with self._record_cache_lock:
+                peer = self._direct_peers.get(target)
+                signing_key = peer["local_secret"] if peer else self.secret
+            signature = hmac.new(signing_key.encode(), raw, hashlib.sha256).hexdigest()
             conn = http.client.HTTPConnection("127.0.0.1", row["port"], timeout=timeout)
             try:
                 conn.request("POST", "/term", raw, {"Authorization": "Bearer " + row["secret"],
@@ -250,8 +257,12 @@ class LocalTransport:
 
             def do_POST(self):
                 try:
-                    if self.path != "/term" or not hmac.compare_digest(
-                            self.headers.get("Authorization", ""), "Bearer " + transport.secret):
+                    auth = self.headers.get("Authorization", "")
+                    with transport._record_cache_lock:
+                        keys = [transport.secret] + [
+                            peer["local_secret"] for peer in transport._direct_peers.values()]
+                    if self.path != "/term" or not any(
+                            hmac.compare_digest(auth, "Bearer " + key) for key in keys):
                         raise LinkError("Unauthorized terminal request")
                     size = int(self.headers.get("Content-Length", "0"))
                     if not 0 < size <= MAX_BYTES:
@@ -259,7 +270,13 @@ class LocalTransport:
                     self.connection.settimeout(8)
                     raw = self.rfile.read(size)
                     envelope = json.loads(raw)
-                    row = transport.record(envelope.get("source"))
+                    source = envelope.get("source")
+                    row = transport.record(source)
+                    with transport._record_cache_lock:
+                        peer = transport._direct_peers.get(source)
+                        expected = peer["local_secret"] if peer else transport.secret
+                    if not hmac.compare_digest(auth, "Bearer " + expected):
+                        raise LinkError("Unauthorized terminal request")
                     signature = hmac.new(row["secret"].encode(), raw, hashlib.sha256).hexdigest()
                     if not hmac.compare_digest(signature, self.headers.get("X-Term-Signature", "")):
                         raise LinkError("Invalid terminal source")

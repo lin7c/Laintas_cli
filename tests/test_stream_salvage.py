@@ -157,5 +157,88 @@ class StreamSalvageTests(unittest.TestCase):
         self.assertIn("closed the stream", result["_truncation_detail"])
 
 
+class StreamPreviewRenderingTests(unittest.TestCase):
+    def test_stream_preview_filters_blank_lines_handles_tabs_and_keeps_off_hint(self):
+        import agent_loop
+        import laintas_cli
+        from io import StringIO
+        from rich.console import Console
+
+        # Verify /stream command arg validation
+        out = StringIO()
+        with mock.patch.object(laintas_cli, "console", Console(file=out, force_terminal=False)), \
+                mock.patch.object(laintas_cli.terminal_preferences, "set_ui_preference"):
+            laintas_cli.handle_meta_command("/stream one extra", mock.Mock(), {})
+            self.assertIn("Usage: /stream", out.getvalue())
+
+        captured_renderables = []
+
+        def fake_call_stream_live(console, wrapper, call_fn):
+            res = call_fn()
+            captured_renderables.append(wrapper.__rich__())
+            return res
+
+        def make_deps(backend_fn):
+            from rich.markdown import Markdown
+            return agent_loop.LoopDeps(
+                read_file=lambda _p: None,
+                append_file=lambda _p, _c: None,
+                write_file=lambda _p, _c: None,
+                strip_ansi=lambda s: s,
+                generate_prompt=lambda: "sys",
+                call_backend=backend_fn,
+                SubTerminalSession=mock.Mock,
+                display_command_output=lambda *a, **k: None,
+                display_sub_terminal_preview=lambda *a, **k: None,
+                display_file_diff=lambda *a, **k: None,
+                console=Console(file=StringIO(), width=60, force_terminal=False),
+                Markdown=Markdown,
+            )
+
+        orig_preview = agent_loop.get_runtime_config("stream_preview")
+        try:
+            # 1) mode='one': trailing blank lines must NOT blank out the single preview row;
+            #    tabs must be expanded/cropped with no_wrap=True.
+            agent_loop.set_runtime_config("stream_preview", "one")
+            captured_renderables.clear()
+
+            def fake_backend_one(*args, on_chunk=None, **kwargs):
+                if on_chunk:
+                    on_chunk("reply", "alpha\tbeta\n\n   \n")
+                return {"reply": "alpha\tbeta\n\n   \n", "done": True}
+
+            deps = make_deps(fake_backend_one)
+            with mock.patch.object(agent_loop, "_call_stream_live", side_effect=fake_call_stream_live), \
+                    mock.patch.object(agent_loop.append_input, "current", return_value=None):
+                agent_loop.run_agent_loop(
+                    deps, "hi", {}, {}, [], events_cb=lambda _ev: None,
+                )
+            self.assertTrue(captured_renderables)
+            preview_text = captured_renderables[0].renderables[1]
+            self.assertIn("alpha", preview_text.plain)
+            self.assertNotIn("\t", preview_text.plain)
+            self.assertTrue(preview_text.no_wrap)
+
+            # 2) mode='off': slow-thinking hint is still rendered when present.
+            agent_loop.set_runtime_config("stream_preview", "off")
+            captured_renderables.clear()
+
+            def fake_backend_off(*args, on_chunk=None, **kwargs):
+                return {"reply": "", "done": True}
+
+            deps = make_deps(fake_backend_off)
+            with mock.patch.object(agent_loop, "_call_stream_live", side_effect=fake_call_stream_live), \
+                    mock.patch.object(agent_loop, "_slow_thinking_hint", return_value="Still thinking on high gear…"), \
+                    mock.patch.object(agent_loop.append_input, "current", return_value=None):
+                agent_loop.run_agent_loop(
+                    deps, "hi", {}, {}, [], events_cb=lambda _ev: None,
+                )
+            self.assertTrue(captured_renderables)
+            self.assertEqual(len(captured_renderables[0].renderables), 2)
+            self.assertIn("Still thinking", captured_renderables[0].renderables[1].plain)
+        finally:
+            agent_loop.set_runtime_config("stream_preview", orig_preview)
+
+
 if __name__ == "__main__":
     unittest.main()

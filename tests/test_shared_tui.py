@@ -64,6 +64,16 @@ class SharedTuiStateTests(unittest.TestCase):
         state.filter_text = ""
         self.assertEqual([r.label for r in state.rows()], ["helpwo-workspaces/", "readme.txt"])
 
+    def test_queued_delete_keeps_rows_until_refresh(self):
+        state = SharedBrowserState(_sample_entries())
+        entry = state.request_delete()
+        state.deletion_result(entry.path, None)
+        self.assertIsNone(state.pending_delete)
+        self.assertIn("queued", state.status_message)
+        self.assertEqual(state.selected_entry().path, entry.path)
+        state.deletion_result(entry.path, 3)
+        self.assertNotEqual(state.selected_entry().path, entry.path)
+
     def test_known_folder_descriptions(self):
         state = SharedBrowserState(_sample_entries())
         ws = state.selected_entry()

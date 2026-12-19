@@ -67,6 +67,8 @@
     "terminal_persistence",
     "migrate",
     "shared_storage",
+    "edge_mcp",
+    "storage_mcp_bridge",
     "shared_tui",
     "hwo_runner",
     "hwo_ui",
@@ -81,6 +83,7 @@
     "browser_session",
     "child_registry",
     "snapshot",
+    "retry_files",
     "json_store",
     "mode_manager",
     "event_log",
@@ -115,6 +118,7 @@
     "skill_router",
     "terminal_arbiter",
     "terminal_theme",
+    "theme_tui",
     "terminal_layout",
     "term_attach",
     "tokenizer",
@@ -140,6 +144,7 @@
     "retask_view",
     "acp_agent",
     "private_files",
+    "resource_tuis",
     "runtime_host"
   ],
   "packages": [
@@ -149,6 +154,7 @@
     "format_adapter",
     "hwg_adapter",
     "hwo_adapter",
+    "workflow_host",
     "patch_adapter"
   ],
   "package_data": {

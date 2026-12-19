@@ -458,6 +458,83 @@ class MailboxBrowserTests(unittest.TestCase):
         again = self._action("mark-all").handler(None)
         self.assertIn("Nothing was unread", again.message)
 
+    def test_mark_all_read_yields_a_to_the_note_input(self):
+        # The browser framework reserves "a" for focusing the input strip
+        # and binds it after the actions; an action on "a" would never
+        # fire once the strip exists, so mark-all sits on "A".
+        self.assertEqual(self._action("mark-all").key, "A")
+
+    def test_the_reader_carries_a_note_input(self):
+        self.assertIsNotNone(self.browser.assistant_handler)
+        self.assertEqual(self.browser.assistant_label, "Note")
+
+    def test_composing_without_sign_in_reports_instead_of_sending(self):
+        import threading
+        with mock.patch.object(laintas_cli.official_messages, "auth_args",
+                               return_value=None):
+            result = self.browser.assistant_handler(
+                None, None, "hello", threading.Event())
+        self.assertEqual(result.message, "Sign in to send a message.")
+        self.assertEqual(result.message_style, "class:error")
+        self.assertFalse(result.refresh)
+
+    def test_composing_posts_the_note_and_refreshes(self):
+        import threading
+        captured = {}
+
+        class Resp:
+            status_code = 200
+
+        def fake_post(url, **kwargs):
+            captured["url"] = url
+            captured["json"] = kwargs.get("json")
+            return Resp()
+
+        with mock.patch.object(
+                laintas_cli.official_messages, "auth_args",
+                return_value={"cookies": {"better-auth.session_token": "t"}}), \
+                mock.patch.object(laintas_cli.official_messages, "sync",
+                                  return_value=0), \
+                mock.patch("requests.post", side_effect=fake_post):
+            result = self.browser.assistant_handler(
+                None, None, "Deploy done :: v2.5 is live", threading.Event())
+        self.assertEqual(result.message, "Sent to your Laintas inbox.")
+        self.assertEqual(result.message_style, "class:success")
+        self.assertTrue(result.refresh)
+        self.assertTrue(captured["url"].endswith("/api/messages/send"))
+        self.assertEqual(captured["json"]["title"], "Deploy done")
+        self.assertEqual(captured["json"]["body"], "v2.5 is live")
+        self.assertEqual(captured["json"]["from"], "laintas-cli")
+
+    def test_composing_falls_back_to_the_remembered_session(self):
+        # The reader is built without the live session; the session the
+        # startup sync remembered has to be enough to send with.
+        import threading
+        captured = {}
+
+        class Resp:
+            status_code = 200
+
+        def fake_post(url, **kwargs):
+            captured["json"] = kwargs.get("json")
+            return Resp()
+
+        def auth(session):
+            return {"cookies": {"t": "1"}} if session else None
+
+        with mock.patch.object(laintas_cli.official_messages, "auth_args",
+                               side_effect=auth), \
+                mock.patch.object(laintas_cli.official_messages,
+                                  "remembered_session",
+                                  return_value={"userId": "u1"}), \
+                mock.patch.object(laintas_cli.official_messages, "sync",
+                                  return_value=0), \
+                mock.patch("requests.post", side_effect=fake_post):
+            result = self.browser.assistant_handler(
+                None, None, "From the reader", threading.Event())
+        self.assertEqual(result.message_style, "class:success")
+        self.assertEqual(captured["json"]["title"], "From the reader")
+
     def test_clear_all_asks_twice_before_throwing_everything_away(self):
         first = self._action("clear").handler(None)
         self.assertEqual(first.message_style, "class:warning")
@@ -582,7 +659,48 @@ class MessagesCommandTests(unittest.TestCase):
     def test_an_unknown_subcommand_prints_the_whole_usage(self):
         out = self._run("/messages bogus")
         # Rich eats a bare bracket as a style tag; the usage must survive it.
-        self.assertIn("[list|read <n>|seen|dismiss <n>|clear]", out)
+        self.assertIn("[list|read <n>|seen|dismiss <n>|clear|send <text>]", out)
+
+    def test_send_without_sign_in_says_so(self):
+        self.assertIn("Sign in to send a message",
+                      self._run("/messages send hello"))
+
+    def test_send_posts_the_note_to_the_account_inbox(self):
+        captured = {}
+
+        class Resp:
+            status_code = 200
+
+        def fake_post(url, **kwargs):
+            captured["url"] = url
+            captured["json"] = kwargs.get("json")
+            return Resp()
+
+        with mock.patch.object(
+                laintas_cli.official_messages, "auth_args",
+                return_value={"cookies": {"better-auth.session_token": "t"}}), \
+                mock.patch.object(laintas_cli.official_messages, "sync",
+                                  return_value=0), \
+                mock.patch("requests.post", side_effect=fake_post):
+            out = self._run("/messages send Deploy done :: v2.5 is live")
+        self.assertIn("Sent to your Laintas inbox", out)
+        self.assertTrue(captured["url"].endswith("/api/messages/send"))
+        self.assertEqual(captured["json"]["title"], "Deploy done")
+        self.assertEqual(captured["json"]["body"], "v2.5 is live")
+        self.assertEqual(captured["json"]["from"], "laintas-cli")
+
+    def test_send_preserves_apostrophes_spaces_and_newlines(self):
+        with mock.patch.object(laintas_cli, "_send_self_message") as send:
+            self._run("/msg send It's ready :: Keep  both spaces\n"
+                      "and these \"quotes\" and C:\\logs.")
+        send.assert_called_once_with(
+            {}, title="It's ready", body='Keep  both spaces\nand these "quotes" and C:\\logs.')
+
+    def test_send_multiline_note_uses_the_first_line_as_the_title(self):
+        with mock.patch.object(laintas_cli, "_send_self_message") as send:
+            self._run("/messages send First line\nSecond line")
+        send.assert_called_once_with(
+            {}, title="First line", body="First line\nSecond line")
 
     def test_too_many_arguments_are_rejected_per_subcommand(self):
         self.assertIn("Usage: /messages list",
@@ -825,3 +943,61 @@ class ReadReceiptTests(unittest.TestCase):
         self._restart()
         startup_mail.mark_all_read()
         self.assertEqual(self.store.stat().st_mode & 0o777, 0o600)
+
+
+class StartupNoticeDedupeTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.store = pathlib.Path(self._tmp.name) / "messages_read.json"
+        self._saved = startup_mail.items()
+        startup_mail.disable_persistence()
+        startup_mail.clear()
+        startup_mail.enable_persistence(self.store)
+        self.addCleanup(self._restore)
+
+    def _restore(self):
+        startup_mail.disable_persistence()
+        startup_mail.clear()
+        for item in self._saved:
+            startup_mail.post(item.key, item.title, item.body,
+                              item.action, item.level, digest=item.digest)
+
+    def test_startup_mcp_and_terminals_do_not_print_and_only_notify_on_change(self):
+        results = [
+            ("(none)", False, "ignored"),
+            ("media", True, "connected (2 tools)"),
+            ("storage", True, "connected (9 tools)"),
+        ]
+        with mock.patch.object(laintas_cli.console, "print") as out:
+            laintas_cli._post_startup_mcp_notice(results)
+            laintas_cli._post_startup_restored_terminals_notice(["notes"])
+        out.assert_not_called()
+
+        self.assertEqual(startup_mail.unread_count(), 2)
+        mcp_item = startup_mail.get("startup:mcp")
+        term_item = startup_mail.get("startup:terminals")
+        self.assertEqual(mcp_item.title, "MCP connected: media, storage")
+        self.assertIn("media: connected (2 tools)", mcp_item.body)
+        self.assertEqual(term_item.title, "Restored 1 sub-terminal: notes")
+
+        # Mark read and simulate restart with identical state -> stays quiet.
+        startup_mail.mark_all_read()
+        startup_mail.clear()
+        startup_mail.enable_persistence(self.store)
+        laintas_cli._post_startup_mcp_notice(results)
+        laintas_cli._post_startup_restored_terminals_notice(["notes"])
+        self.assertEqual(startup_mail.unread_count(), 0)
+
+        # State changes -> notifies again.
+        changed_mcp = [
+            ("media", False, "timeout"),
+            ("storage", True, "connected (9 tools)"),
+        ]
+        startup_mail.clear()
+        startup_mail.enable_persistence(self.store)
+        laintas_cli._post_startup_mcp_notice(changed_mcp)
+        laintas_cli._post_startup_restored_terminals_notice(["notes", "build"])
+        self.assertEqual(startup_mail.unread_count(), 2)
+        self.assertEqual(startup_mail.get("startup:mcp").level, "warn")
+        self.assertIn("2 sub-terminals", startup_mail.get("startup:terminals").title)

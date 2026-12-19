@@ -1,4 +1,4 @@
-"""Applications hosted in their own sub-terminal: /helpwo and /app.
+"""Applications hosted in their own sub-terminal: /app.
 
 The properties pinned here are the ones the design depends on:
   * a persistent application keeps every id the browser and the agent key

@@ -643,8 +643,8 @@ class AgentTerminationTests(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertTrue(result["changed"])
         self.assertTrue(result["summary_created"])
-        self.assertEqual(len(calls), 2)  # Gemma draft + priority-model review
-        self.assertEqual(calls[0]["model_override"], "google/gemma-4-26b-a4b-it")
+        self.assertEqual(len(calls), 2)  # priority draft + priority-model review
+        self.assertEqual(calls[0]["model_override"], "priority")
         self.assertIsNone(calls[0]["provider_override"])
         self.assertEqual(calls[1]["model_override"], "priority")
         self.assertIsNone(calls[1]["provider_override"])

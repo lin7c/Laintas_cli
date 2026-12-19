@@ -8,7 +8,7 @@ export default function RouteNavigation() {
   const previous = useRef({ pathname, hash });
   const currentKey = useRef(key);
   const positions = useRef(new Map());
-  const { lang } = useLanguage();
+  const { t } = useLanguage();
   useEffect(() => {
     const remember = () => positions.current.set(currentKey.current, window.scrollY);
     window.addEventListener('scroll', remember, { passive: true });
@@ -45,5 +45,5 @@ export default function RouteNavigation() {
     const timeout = window.setTimeout(() => observer.disconnect(), 8000);
     return () => { observer.disconnect(); window.clearTimeout(timeout); };
   }, [pathname, hash, key, navigationType]);
-  return <a className="skip-link" href="#main-content">{lang === 'zh' ? '跳到主要内容' : 'Skip to content'}</a>;
+  return <a className="skip-link" href="#main-content">{t.ui.skip}</a>;
 }

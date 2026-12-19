@@ -20,13 +20,13 @@ const RegisterPage = lazy(() => import('./pages/RegisterPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 
 function AppContent() {
-  const { lang } = useLanguage();
+  const { lang, t } = useLanguage();
   return (
     <BrowserRouter>
       <RouteMetadata />
       <RouteNavigation />
       <Header />
-      <Suspense fallback={<div className="route-loading" role="status"><span className="loading-dot" aria-hidden="true" />{lang === 'zh' ? '正在打开页面…' : 'Opening page…'}</div>}><Routes>
+      <Suspense fallback={<div className="route-loading" role="status"><span className="loading-dot" aria-hidden="true" />{t.ui.opening}</div>}><Routes>
         <Route path="/" element={<Navigate to="/download" replace />} />
         {/* /plugins, not /extensions: the registry and the extension packages
             themselves are served from the static /extensions/ directory, so

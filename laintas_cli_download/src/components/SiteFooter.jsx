@@ -14,6 +14,14 @@ const COPY = {
         footer: 'Local runtime. Observable work. Controlled execution.' },
   en: { docs: 'Read the docs', source: 'View source', pricing: 'View Laintas pricing',
         footer: 'Local runtime. Observable work. Controlled execution.' },
+es: { docs: 'Leer la documentación', source: 'Ver el código', pricing: 'Ver los precios de Laintas',
+        footer: 'Local runtime. Observable work. Controlled execution.' },
+  ja: { docs: 'ドキュメントを読む', source: 'ソースを見る', pricing: 'Laintasの価格を見る',
+        footer: 'Local runtime. Observable work. Controlled execution.' },
+  fr: { docs: 'Lire la documentation', source: 'Voir les sources', pricing: 'Voir les tarifs Laintas',
+        footer: 'Local runtime. Observable work. Controlled execution.' },
+  de: { docs: 'Dokumentation lesen', source: 'Quellcode ansehen', pricing: 'Laintas-Preise ansehen',
+        footer: 'Local runtime. Observable work. Controlled execution.' },
 };
 
 export default function SiteFooter({ compact = false }) {

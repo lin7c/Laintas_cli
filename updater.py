@@ -716,8 +716,9 @@ def apply_frozen_update(manifest: dict, channel_dir: str, log) -> Optional[str]:
 
 # ── Helpwow dist ──────────────────────────────────────────────────────────
 #
-# The browser UI /helpwo serves is a build artifact of a separate project, so
-# it needs a way to reach a user who does not have that project checked out.
+# The browser UI the local bridge serves is a build artifact of a separate
+# project, so it needs a way to reach a user who does not have that project
+# checked out.
 # It rides the exact mechanism /v already uses — same /releases/<channel>/ URL
 # layout, same manifest shape, same sha256-per-file verification, same
 # download-once-and-verify-before-writing order — rather than inventing a

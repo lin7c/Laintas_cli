@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Check, Copy, RefreshCw, Search, X } from 'lucide-react';
-import { useLanguage } from '@/contexts/LanguageContext';
+import { useLanguage, LOCALES } from '@/contexts/LanguageContext';
 import { useClipboard } from '../hooks/useClipboard';
 import './PluginMarket.css';
 
@@ -39,6 +39,74 @@ const COPY = {
     clear: 'Clear search',
     retry: 'Retry update',
     reload: 'Try again',
+  },
+es: {
+    summaries: { com: 'Un espacio de trabajo web sobre el equipo CLI existente: agentes, subterminales y sesiones de aplicaciones.' },
+    title: 'Mercado de aplicaciones', all: 'Todo', official: 'Oficial', community: 'Comunidad',
+    search: 'Buscar aplicaciones, autores o funciones', refresh: 'Actualizar', loading: 'Cargando…',
+    errorOfficial: 'Directorio oficial no disponible.', errorCommunity: 'Directorio de la comunidad no disponible.',
+    empty: 'No hay aplicaciones disponibles.', noResults: 'No hay aplicaciones coincidentes.', emptyCommunity: 'Aún no hay aplicaciones de la comunidad.',
+    cached: 'En caché', cachedTitle: 'El directorio de la comunidad no pudo actualizarse. Se muestran las entradas en caché.',
+    copy: 'Copiar comando de instalación', copied: 'Copiado', copyFailed: 'Copia no disponible. Selecciona el comando manualmente.',
+    docs: 'Documentación para desarrolladores', installation: 'Instalación',
+    installNote: 'Ejecuta el comando de instalación en laintas-cli. La instalación no concede confianza; revisa la aplicación con /app trust <name> antes de /app start. Las aplicaciones incluidas con la CLI siguen siendo de confianza automática.',
+    intro: 'Encuentra una aplicación alojada. Copia el comando. Instálala en tu CLI.',
+    sourceLegend: 'Origen de la aplicación',
+    resultCount: (n) => `${n} aplicaciones coincidentes`,
+    clear: 'Borrar búsqueda',
+    retry: 'Reintentar actualización',
+    reload: 'Intentar de nuevo',
+  },
+  ja: {
+    summaries: { com: '既存のCLIチームの上にあるWebワークスペース：エージェント、サブターミナル、アプリケーションセッション。' },
+    title: 'アプリマーケット', all: 'すべて', official: '公式', community: 'コミュニティ',
+    search: 'アプリ、作者、機能を検索', refresh: '更新', loading: '読み込み中…',
+    errorOfficial: '公式ディレクトリは利用できません。', errorCommunity: 'コミュニティディレクトリは利用できません。',
+    empty: '利用できるアプリはありません。', noResults: '一致するアプリはありません。', emptyCommunity: 'コミュニティアプリはまだありません。',
+    cached: 'キャッシュ', cachedTitle: 'コミュニティディレクトリを更新できませんでした。キャッシュされたエントリを表示しています。',
+    copy: 'インストールコマンドをコピー', copied: 'コピーしました', copyFailed: 'コピーできません。コマンドを手動で選択してください。',
+    docs: '開発者ドキュメント', installation: 'インストール',
+    installNote: 'laintas-cliでインストールコマンドを実行してください。インストールで信頼は付与されません。/app start の前に /app trust <name> でアプリを確認してください。CLIに同梱されたアプリは自動信頼のままです。',
+    intro: 'ホスト型アプリケーションを見つけ、コマンドをコピーして、CLIにインストールします。',
+    sourceLegend: 'アプリの出所',
+    resultCount: (n) => `${n}件のアプリが一致`,
+    clear: '検索をクリア',
+    retry: '更新を再試行',
+    reload: '再試行',
+  },
+  fr: {
+    summaries: { com: 'Un espace de travail web par-dessus l’équipe CLI existante : agents, sous-terminaux et sessions d’applications.' },
+    title: 'Marché d’applications', all: 'Tout', official: 'Officiel', community: 'Communauté',
+    search: 'Rechercher des applications, auteurs ou fonctions', refresh: 'Actualiser', loading: 'Chargement…',
+    errorOfficial: 'Répertoire officiel indisponible.', errorCommunity: 'Répertoire communautaire indisponible.',
+    empty: 'Aucune application disponible.', noResults: 'Aucune application correspondante.', emptyCommunity: 'Aucune application communautaire pour le moment.',
+    cached: 'En cache', cachedTitle: 'Le répertoire communautaire n’a pas pu s’actualiser. Affichage des entrées en cache.',
+    copy: 'Copier la commande d’installation', copied: 'Copié', copyFailed: 'Copie indisponible. Sélectionnez la commande manuellement.',
+    docs: 'Documentation développeur', installation: 'Installation',
+    installNote: 'Exécutez la commande d’installation dans laintas-cli. L’installation n’accorde pas la confiance ; examinez l’application avec /app trust <name> avant /app start. Les applications livrées avec la CLI restent automatiquement de confiance.',
+    intro: 'Trouvez une application hébergée. Copiez la commande. Installez-la dans votre CLI.',
+    sourceLegend: 'Source de l’application',
+    resultCount: (n) => `${n} applications correspondantes`,
+    clear: 'Effacer la recherche',
+    retry: 'Réessayer la mise à jour',
+    reload: 'Réessayer',
+  },
+  de: {
+    summaries: { com: 'Ein Web-Arbeitsbereich über dem bestehenden CLI-Team: Agents, Sub-Terminals und Anwendungssitzungen.' },
+    title: 'App-Markt', all: 'Alle', official: 'Offiziell', community: 'Community',
+    search: 'Apps, Autoren oder Fähigkeiten suchen', refresh: 'Aktualisieren', loading: 'Wird geladen…',
+    errorOfficial: 'Offizielles Verzeichnis nicht verfügbar.', errorCommunity: 'Community-Verzeichnis nicht verfügbar.',
+    empty: 'Keine Apps verfügbar.', noResults: 'Keine passenden Apps.', emptyCommunity: 'Noch keine Community-Apps.',
+    cached: 'Zwischengespeichert', cachedTitle: 'Das Community-Verzeichnis konnte nicht aktualisiert werden. Zwischengespeicherte Einträge werden angezeigt.',
+    copy: 'Installationsbefehl kopieren', copied: 'Kopiert', copyFailed: 'Kopieren nicht möglich. Wählen Sie den Befehl manuell aus.',
+    docs: 'Entwicklerdokumentation', installation: 'Installation',
+    installNote: 'Führen Sie den Installationsbefehl in laintas-cli aus. Die Installation gewährt kein Vertrauen; prüfen Sie die App mit /app trust <name> vor /app start. Mit der CLI ausgelieferte Apps bleiben automatisch vertrauenswürdig.',
+    intro: 'Finden Sie eine gehostete Anwendung. Kopieren Sie den Befehl. Installieren Sie sie in Ihrer CLI.',
+    sourceLegend: 'App-Quelle',
+    resultCount: (n) => `${n} passende Apps`,
+    clear: 'Suche löschen',
+    retry: 'Aktualisierung erneut versuchen',
+    reload: 'Erneut versuchen',
   },
 };
 
@@ -132,7 +200,7 @@ export default function AppsSection({ standalone = false }) {
   const loading = officialState === 'loading' || communityState === 'loading';
   const Heading = standalone ? 'h1' : 'h2';
 
-  return <section id="apps-market" className={`cli-plugin-market plugin-market${standalone ? ' is-standalone' : ''}`} lang={lang === 'zh' ? 'zh-CN' : 'en'}>
+  return <section id="apps-market" className={`cli-plugin-market plugin-market${standalone ? ' is-standalone' : ''}`} lang={LOCALES[lang] || 'en-US'}>
     <div className="plugin-market-heading"><Heading>{c.title}</Heading><Link className="plugin-market-docs" to="/docs#apps">{c.docs}</Link></div>
     <p className="plugin-market-intro">{c.intro}</p>
     <div className="plugin-market-search"><Search size={18} aria-hidden="true" /><input type="search" name="apps-search" autoComplete="off" maxLength={200} aria-label={c.search} placeholder={`${c.search}…`} value={query} onChange={event => setFilter('q', event.target.value)} /><button className={`plugin-market-refresh${loading ? ' is-loading' : ''}`} disabled={loading} onClick={() => setRevision(value => value + 1)} aria-label={c.refresh} title={c.refresh}><RefreshCw size={16} aria-hidden="true" /></button></div>

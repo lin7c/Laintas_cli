@@ -113,6 +113,8 @@ class SyncTests(unittest.TestCase):
     def setUp(self):
         startup_mail.clear()
         self.addCleanup(startup_mail.clear)
+        saved_remote = dict(official_messages._remote)
+        self.addCleanup(lambda: official_messages._remote.update(saved_remote))
         self._dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._dir.cleanup)
         patcher = mock.patch.object(
@@ -166,6 +168,8 @@ class DeleteTests(unittest.TestCase):
     def setUp(self):
         startup_mail.clear()
         self.addCleanup(startup_mail.clear)
+        saved_remote = dict(official_messages._remote)
+        self.addCleanup(lambda: official_messages._remote.update(saved_remote))
         self._dir = tempfile.TemporaryDirectory()
         self.addCleanup(self._dir.cleanup)
         for name, file in (("CACHE_FILE", "messages.json"),

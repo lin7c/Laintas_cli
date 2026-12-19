@@ -690,6 +690,25 @@ class Recorder:
             numbers[field] = int(match.group(1)) if match else 0
         return numbers
 
+    def _diff_between(self, base, commit):
+        """Shortstat for one commit against its parent, derived from Git.
+
+        Same contract as diff_stats but addressed by refs, so the index can
+        attach line counts to chain rows whose proofs predate diff capture.
+        Returns None when Git cannot answer (shallow clone, missing parent).
+        """
+        try:
+            args = ("diff", "--shortstat", base, commit) if base else (
+                "show", "--shortstat", "--format=", commit)
+            text = git(self.root, *args).decode("utf-8", "replace")
+        except Exception:
+            return None
+        numbers = {}
+        for field, word in (("files", "file"), ("insertions", "insertion"), ("deletions", "deletion")):
+            match = re.search(r"(\d+) " + word, text)
+            numbers[field] = int(match.group(1)) if match else 0
+        return numbers
+
     def _ledger(self, db):
         db.execute("CREATE TABLE IF NOT EXISTS iterations(seq INTEGER PRIMARY KEY, commit_id TEXT UNIQUE"
                    " NOT NULL, hash TEXT NOT NULL, body TEXT NOT NULL)")
@@ -812,7 +831,11 @@ class Recorder:
         history = []
         for body in chain:
             contribution, cumulative = body["contribution"], body["cumulative"]
+            diff = self._diff_between(body.get("parent"), body["commit"])
             history.append({**self.commit_meta_row(body["commit"]),
+                            "insertions": diff["insertions"] if diff else None,
+                            "deletions": diff["deletions"] if diff else None,
+                            "diff_files": diff["files"] if diff else None,
                             "seq": body["seq"], "continues": body["continues"],
                             "score": contribution.get("score"), "total": cumulative["score_total"],
                             "span_ms": contribution.get("span_ms"),
@@ -883,10 +906,10 @@ class Recorder:
         return path
 
     def html_index(self, ref="HEAD", destination=None):
-        from ai_pow_report import render_index
-        data = self.index_data(ref)
-        data["links"] = {"commit": "reports/"}
-        html = render_index(data).encode("utf-8")
+        from ai_pow_portfolio import collect_single_repo_snapshot
+        from ai_pow_report import render_portfolio
+        snapshot = collect_single_repo_snapshot(self.root)
+        html = render_portfolio(snapshot).encode("utf-8")
         if len(html) > 8 * 1024 * 1024:
             raise ValueError("HTML index exceeds 8 MiB")
         if destination:
@@ -1058,6 +1081,104 @@ class Recorder:
 
 
 SCORING_TYPES = {"human.message", "file.observed", "task.change", "coverage.gap"}
+
+
+def git_progress(root):
+    """Whole-history progress aggregates for one repository, derived from Git.
+
+    Companion to Recorder.diff_stats: nothing here comes from a proof, so a
+    repository with no AI-PoW record still has a progress row. Rows are
+    oldest first and carry the running net line count.
+    """
+    empty = {"commits": 0, "first": None, "last": None, "insertions": 0, "deletions": 0,
+             "net": 0, "churn": 0, "active_days": 0, "weeks": {}, "top_files": [], "rows": []}
+    try:
+        log = git(root, "log", "--first-parent", "--numstat",
+                  "--format=%x00%H%x1f%s%x1f%cI").decode("utf-8", "replace")
+    except Exception:
+        return empty
+    rows, files, weeks, days = [], {}, {}, set()
+    for block in log.split("\x00")[1:]:
+        head, _, rest = block.partition("\n")
+        parts = (head.split("\x1f") + ["", "", ""])[:3]
+        ins = dele = count = 0
+        for line in rest.splitlines():
+            fields = line.split("\t")
+            if len(fields) == 3 and fields[0].isdigit() and fields[1].isdigit():
+                path = fields[2].split(" => ")[-1].strip("{}")
+                ins += int(fields[0]); dele += int(fields[1]); count += 1
+                files[path] = files.get(path, 0) + int(fields[0]) + int(fields[1])
+        try:
+            moment = datetime.fromisoformat(parts[2])
+            iso = moment.isocalendar()
+            week = "%d-W%02d" % (iso[0], iso[1])
+            day = parts[2][:10]
+        except Exception:
+            week, day = None, parts[2][:10]
+        if week:
+            slot = weeks.setdefault(week, {"insertions": 0, "deletions": 0, "commits": 0})
+            slot["insertions"] += ins; slot["deletions"] += dele; slot["commits"] += 1
+        if day:
+            days.add(day)
+        rows.append({"commit": parts[0], "title": parts[1][:120], "date": parts[2],
+                     "insertions": ins, "deletions": dele, "files": count})
+    rows.reverse()
+    net = 0
+    for row in rows:
+        net += row["insertions"] - row["deletions"]
+        row["cum_net"] = net
+    total_ins = sum(r["insertions"] for r in rows)
+    total_del = sum(r["deletions"] for r in rows)
+    return {"commits": len(rows), "first": rows[0]["date"] if rows else None,
+            "last": rows[-1]["date"] if rows else None,
+            "insertions": total_ins, "deletions": total_del, "net": net,
+            "churn": total_ins + total_del, "active_days": len(days), "weeks": weeks,
+            "top_files": [{"path": p, "churn": c} for p, c in
+                          sorted(files.items(), key=lambda kv: -kv[1])[:5]],
+            "rows": rows}
+
+
+def dashboard_data(roots):
+    """Aggregate several repositories into one dashboard payload.
+
+    Each project keeps its own AI-PoW layer when a record exists (the single
+    project's numbers enter the shared comparison unchanged); projects
+    without a record contribute their Git progress only and are marked
+    recorded=False so the page can show the gap instead of a zero.
+    """
+    projects = []
+    for item in roots:
+        root = Path(item)
+        entry = {"name": root.name, "path": str(root), "recorded": False,
+                 "chain_verified": None, "git": git_progress(root),
+                 "lifetime": None, "iteration": None, "history": [], "span": None}
+        try:
+            recorder = Recorder(root)
+        except Exception:
+            recorder = None
+        if recorder is not None and recorder.database.is_file():
+            try:
+                index = recorder.index_data()
+                entry.update(recorded=True, chain_verified=index["chain_verified"],
+                             lifetime=index["lifetime"], iteration=index["iteration"],
+                             history=index["history"], span=index["span"])
+            except Exception:
+                pass  # A broken record reads as unrecorded, never as zeros.
+        projects.append(entry)
+    return {"kind": "dashboard", "projects": projects}
+
+
+def dashboard_html(roots, destination):
+    from ai_pow_portfolio import collect_portfolio_snapshot
+    from ai_pow_report import render_portfolio
+    snapshot = collect_portfolio_snapshot(adhoc_repos=[str(r) for r in roots])
+    html = render_portfolio(snapshot).encode("utf-8")
+    if len(html) > 8 * 1024 * 1024:
+        raise ValueError("HTML dashboard exceeds 8 MiB")
+    with open(destination, "xb") as out:
+        os.chmod(destination, 0o600)
+        out.write(html)
+    return Path(destination)
 
 
 def score_inputs(root, proof, events):
@@ -1487,6 +1608,10 @@ def main(argv=None):
     index.add_argument("--rebuild", action="store_true", help="Recompute the iteration chain from sealed proofs")
     index.add_argument("--html", action="store_true", help="Generate the repository summary page")
     index.add_argument("--output", help="Export HTML to a new file; existing files are preserved")
+    dash = sub.add_parser("dashboard")
+    dash.add_argument("paths", nargs="+", help="Repositories to aggregate into one dashboard")
+    dash.add_argument("--html", action="store_true", help="Generate the self-contained multi-project dashboard")
+    dash.add_argument("--output", help="Export HTML to a new file; existing files are preserved")
     task = sub.add_parser("task")
     task.add_argument("task_id")
     task.add_argument("--status", choices=("active", "completed", "dropped"), required=True)
@@ -1504,11 +1629,117 @@ def main(argv=None):
     for name in ("run", "claude"):
         p = sub.add_parser(name)
         p.add_argument("args", nargs=argparse.REMAINDER)
+
+    proj_cmd = sub.add_parser("project", help="Manage multi-repository project groups")
+    proj_sub = proj_cmd.add_subparsers(dest="project_action", required=True)
+    p_add = proj_sub.add_parser("add", help="Add a Git repository to a project group")
+    p_add.add_argument("project", help="Project group name (e.g. Laintas)")
+    p_add.add_argument("repo", help="Path to local Git repository")
+    p_add.add_argument("--name", help="Public display alias for this repository")
+    p_add.add_argument("--config", help="Portfolio config file path")
+    p_rm = proj_sub.add_parser("remove", help="Remove a repository from a project group")
+    p_rm.add_argument("project", help="Project group name")
+    p_rm.add_argument("target", help="Repository alias or path")
+    p_rm.add_argument("--config", help="Portfolio config file path")
+    p_ls = proj_sub.add_parser("list", help="List configured project groups")
+    p_ls.add_argument("--config", help="Portfolio config file path")
+
+    port_cmd = sub.add_parser("portfolio", help="Export sanitized multi-project metrics or offline HTML")
+    port_cmd.add_argument("project", nargs="?", help="Optional project group name")
+    port_cmd.add_argument("--config", help="Portfolio config file path")
+    port_cmd.add_argument("--repo", action="append", default=[], help="Ad-hoc repo path (or alias=/path)")
+    port_cmd.add_argument("--dir", action="append", default=[], help="Auto-discover all Git repos inside a directory")
+    port_cmd.add_argument("--name", help="Display name when using --repo or --dir")
+    port_cmd.add_argument("--html", action="store_true", help="Render standalone offline HTML")
+    port_cmd.add_argument("--scan-agents", action="store_true", help="Also scan local Claude Code and Codex session token logs")
+    port_cmd.add_argument("--output", help="Output file path for HTML or JSON")
+    port_cmd.add_argument("--force", action="store_true", help="Overwrite existing output file")
+
+    srv_cmd = sub.add_parser("serve", help="Run read-only live monitor HTTP server (zero source exposure)")
+    srv_cmd.add_argument("project", nargs="?", help="Optional project group name to restrict to")
+    srv_cmd.add_argument("--config", help="Portfolio config file path")
+    srv_cmd.add_argument("--repo", action="append", default=[], help="Ad-hoc repo path (or alias=/path)")
+    srv_cmd.add_argument("--dir", action="append", default=[], help="Auto-discover all Git repos inside a directory")
+    srv_cmd.add_argument("--name", help="Display name when using --repo or --dir")
+    srv_cmd.add_argument("--scan-agents", action="store_true", help="Also scan local Claude Code and Codex session token logs")
+    srv_cmd.add_argument("--host", default="127.0.0.1", help="Bind address (default 127.0.0.1)")
+    srv_cmd.add_argument("--port", type=int, default=8765, help="Listen port (default 8765)")
+    srv_cmd.add_argument("--refresh", type=int, default=60, help="Background refresh interval in seconds")
+    srv_cmd.add_argument("--auth-token", default=os.environ.get("AIPOW_TOKEN"),
+                         help="Optional Bearer/Basic auth token (or AIPOW_TOKEN env)")
+
     args = parser.parse_args(argv)
     recorder = None
     try:
-        recorder = Recorder(args.cwd)
         action = args.action
+        if action == "project":
+            from ai_pow_portfolio import project_add_repo, project_list, project_remove_repo
+            if args.project_action == "add":
+                result = project_add_repo(args.project, args.repo, alias=args.name, path=args.config)
+            elif args.project_action == "remove":
+                result = project_remove_repo(args.project, args.target, path=args.config)
+            else:
+                result = project_list(path=args.config)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if action == "portfolio":
+            from ai_pow_portfolio import collect_portfolio_snapshot
+            from ai_pow_report import render_portfolio
+            snap = collect_portfolio_snapshot(
+                config_path=args.config, project=args.project,
+                adhoc_repos=args.repo or None, adhoc_name=args.name,
+                scan_agents=args.scan_agents, adhoc_dirs=args.dir or None,
+            )
+            if args.html or (args.output and args.output.endswith(".html")):
+                html = render_portfolio(snap)
+                if args.output:
+                    out_path = Path(args.output)
+                    if out_path.exists() and not args.force:
+                        raise FileExistsError(f"Output file already exists (pass --force to overwrite): {out_path}")
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = out_path.with_suffix(out_path.suffix + ".tmp." + str(os.getpid()))
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                    with os.fdopen(fd, "w", encoding="utf-8") as out:
+                        out.write(html)
+                    os.replace(tmp, out_path)
+                    print(json.dumps({"html": str(out_path.resolve()), "projects": len(snap["projects"])}, ensure_ascii=False, indent=2))
+                else:
+                    sys.stdout.write(html)
+                return 0
+            if args.output:
+                out_path = Path(args.output)
+                if out_path.exists() and not args.force:
+                    raise FileExistsError(f"Output file already exists (pass --force to overwrite): {out_path}")
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(json.dumps(snap, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                print(json.dumps({"json": str(out_path.resolve()), "projects": len(snap["projects"])}, ensure_ascii=False, indent=2))
+                return 0
+            print(json.dumps(snap, ensure_ascii=False, indent=2))
+            return 0
+        if action == "serve":
+            from ai_pow_portfolio import collect_portfolio_snapshot, make_monitor_server
+            def _loader():
+                return collect_portfolio_snapshot(
+                    config_path=args.config, project=args.project,
+                    adhoc_repos=args.repo or None, adhoc_name=args.name,
+                    scan_agents=args.scan_agents, adhoc_dirs=args.dir or None,
+                )
+            httpd = make_monitor_server(
+                _loader, host=args.host, port=args.port,
+                refresh_seconds=args.refresh, auth_token=args.auth_token,
+            )
+            print(f"AI-PoW monitor listening on http://{args.host}:{args.port} "
+                  f"(refresh={max(5, args.refresh)}s, auth={'on' if args.auth_token else 'off'})",
+                  file=sys.stderr, flush=True)
+            try:
+                httpd.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                httpd.aipow_cache.stop()
+                httpd.server_close()
+            return 0
+        recorder = Recorder(args.cwd)
         if action == "init":
             result = recorder.init(args.max_mib)
             if not args.no_hook:
@@ -1542,6 +1773,9 @@ def main(argv=None):
                       if args.html or args.output else {**rebuilt, **recorder.index_data(args.commit)})
         elif action == "report":
             result = {"report": str(recorder.html_report(args.commit, args.output))} if args.html or args.output else recorder.proof(args.commit)
+        elif action == "dashboard":
+            result = ({"dashboard": str(dashboard_html(args.paths, args.output or "ai-pow-dashboard.html"))}
+                      if args.html or args.output else dashboard_data(args.paths))
         elif action == "verify":
             result = verify_bundle(recorder.root, args.bundle) if args.bundle else recorder.verify(args.commit)
         elif action == "export":

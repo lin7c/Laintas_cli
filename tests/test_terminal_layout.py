@@ -252,6 +252,8 @@ class ChecklistLayoutTests(unittest.TestCase):
 
 class ShortPickerTests(unittest.TestCase):
     def test_short_terminal_retains_supply_labels_when_preview_is_hidden(self):
+        rendered_menu = threading.Event()
+
         class Capture(DummyOutput):
             def __init__(self):
                 self.data = []
@@ -259,14 +261,19 @@ class ShortPickerTests(unittest.TestCase):
                 self.data.append(text)
             def write_raw(self, text):
                 self.data.append(text)
+            def flush(self):
+                if self.data:
+                    rendered_menu.set()
         output = Capture()
         stop = threading.Event()
         items = [("same-model", "Supply A"), ("same-model", "Supply B")]
         with create_pipe_input() as pipe:
             def feed():
-                if not stop.wait(.35):
+                # The 250 ms typeahead guard starts inside select_dialog,
+                # potentially long after this thread was scheduled.
+                if rendered_menu.wait(5) and not stop.wait(.35):
                     pipe.send_text("\x1b[B\r")
-                if not stop.wait(1):
+                if not stop.wait(5):
                     pipe.send_text("\x03")
             thread = threading.Thread(target=feed)
             thread.start()
@@ -276,6 +283,7 @@ class ShortPickerTests(unittest.TestCase):
                     result = cli.select_dialog(items, title="Models", search=True)
             finally:
                 stop.set()
+                rendered_menu.set()
                 thread.join(2)
         self.assertEqual(result, items[1])
         rendered = "".join(output.data)

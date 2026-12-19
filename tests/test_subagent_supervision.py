@@ -351,7 +351,7 @@ class ProviderWindowMemoryTests(unittest.TestCase):
     """The real context window must survive a restart.
 
     It only arrives with the first response of a process, so until then the CLI
-    budgets against the 64000 default. On a million-token model that made the
+    budgets against the 128000 default. On a million-token model that made the
     first turn after every restart / /reload / --continue compact a resumed
     thread it had no reason to touch — an LLM summarization call and lost
     verbatim history, bought by not remembering a number.
@@ -392,17 +392,17 @@ class ProviderWindowMemoryTests(unittest.TestCase):
         agent_loop._note_provider_context_window(1_000_000, 128_000)
         self._cold_start()
         agent_loop._model_capabilities_seen.clear()      # only the file remains
-        # The real window, not the 64000 the process would otherwise start from.
+        # The real window, not the 128000 the process would otherwise start from.
         self.assertEqual(
-            {"window": 1_000_000, "maxOutput": 128_000},
+            {"window": 1_000_000, "maxOutput": 128_000, "injectable": 0},
             agent_loop.model_capability("test-model"))
         self.assertEqual(1_000_000, agent_loop._effective_context_window())
 
     def test_nothing_remembered_falls_back_to_the_default(self):
         self._cold_start()
-        self.assertEqual(64_000, agent_loop._effective_context_window())
+        self.assertEqual(128_000, agent_loop._effective_context_window())
 
     def test_a_corrupt_cache_never_breaks_the_budget(self):
         agent_loop._provider_window_file().write_text("{not json", encoding="utf-8")
         self._cold_start()
-        self.assertEqual(64_000, agent_loop._effective_context_window())
+        self.assertEqual(128_000, agent_loop._effective_context_window())

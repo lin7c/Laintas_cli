@@ -87,7 +87,7 @@ _GROUPS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
     (("storage", "upload", "download", "cloud", "cloud folder", "shared folder",
       "share this file", "send me the file", "helpwo workspace", "quota",
       "disk space", "allowance"),
-     ("storage.", "file_push")),
+     ("storage.", "mcp.storage.", "file_push")),
     (("plan", "roadmap", "milestone", "objective", "resume", "where were we",
       "progress"),
      ("plan.", "workflow.", "work.status")),

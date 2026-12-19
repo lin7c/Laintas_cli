@@ -363,66 +363,51 @@ from prompt_toolkit.mouse_events import MouseEvent, MouseEventType
 from prompt_toolkit.application.current import get_app
 
 # ── Central UI theme ──────────────────────────────────────────────────
-# Minimal palette: one accent, muted secondaries, semantic status colors.
-# Use these names instead of inline literals so the whole UI restyles here.
-# terminal_theme only recolors the fixed lines commands print (``[dim]``,
-# ``[yellow]``); everything named here keeps its own value.
+# All UI colors live in terminal_theme's role palettes; this theme is
+# derived from them, never restated here. Text colors only: the terminal
+# keeps its own background, and body text keeps its default foreground
+# unless the user pinned the body role in the /theme TUI.
 import terminal_theme
 
-LAINTAS_THEME = Theme({
-    "accent":   "#3fb950",          # primary action / active state
-    "accent.dim": "#2ea043",
-    "success":  "#4ade80",
-    "error":    "bold #f85149",
-    "warning":  "#e3b341",
-    "foreground": "#e6edf3",
-    "muted":    "#8b949e",
-    "subtle":   "#6e7681",
-    "surface":  "on #161b22",
-    "selected": "bold #f0f6fc on #21262d",
-    "agent":    "#a78bfa",          # agent / orchestration (soft violet, kept distinct)
-    "path":     "#c9d1d9",
-    "glyph":    "#3fb950",
-    "rule":     "#30363d",
-    # Rich's default Markdown inline-code style is cyan on black. Keep all
-    # ordinary/model text on the terminal's default background instead.
-    "markdown.code": "white",
-    "markdown.code_block": "white",
-})
+LAINTAS_THEME = Theme(terminal_theme.rich_styles("dark"))
 
 
-class _PlainWhiteSyntaxTheme(SyntaxTheme):
-    """Code blocks use plain white text and inherit the terminal background."""
+class _ThemeSyntax(SyntaxTheme):
+    """Uncolored code tokens, optionally on the theme's code plate."""
+
+    def __init__(self, plated: bool):
+        self._plated = plated
 
     def get_style_for_token(self, token_type) -> RichStyle:
-        return RichStyle(color="white")
+        # A painted plate needs its paired text color; without one the code
+        # keeps the terminal's own foreground.
+        mode = terminal_theme.active()
+        if self._plated and mode != "mono":
+            return RichStyle(color=terminal_theme.color("plate_fg", mode))
+        return RichStyle()
 
     def get_background_style(self) -> RichStyle:
+        mode = terminal_theme.active()
+        if self._plated and mode != "mono":
+            return RichStyle(bgcolor=terminal_theme.color("plate_bg", mode))
         return RichStyle()
 
 
-class _PlatedWhiteSyntaxTheme(_PlainWhiteSyntaxTheme):
-    """Same white tokens, but the whole block sits on a dark plate."""
-
-    def get_background_style(self) -> RichStyle:
-        return RichStyle(bgcolor="#161b22")
-
-
-_PLAIN_WHITE_SYNTAX = _PlainWhiteSyntaxTheme()
-_PLATED_WHITE_SYNTAX = _PlatedWhiteSyntaxTheme()
+_PLAIN_SYNTAX = _ThemeSyntax(plated=False)
+_PLATED_SYNTAX = _ThemeSyntax(plated=True)
 
 
 class LaintasMarkdown(RichMarkdown):
     """Markdown renderer with no baked-in black/blue code treatment.
 
-    Fenced code blocks render on a dark plate (#161b22, same as the
-    ``surface`` semantic color); inline code stays on the terminal background.
+    Fenced code blocks render on the theme's code plate with its paired
+    text color; prose and inline code stay on the terminal's own colors.
     """
 
     def __init__(self, markup: str, **kwargs):
-        kwargs.setdefault("code_theme", _PLATED_WHITE_SYNTAX)
-        kwargs.setdefault("inline_code_theme", _PLAIN_WHITE_SYNTAX)
-        kwargs.setdefault("style", "white")
+        kwargs.setdefault("code_theme", _PLATED_SYNTAX)
+        kwargs.setdefault("inline_code_theme", _PLAIN_SYNTAX)
+        kwargs.setdefault("style", "foreground")
         super().__init__(markup, **kwargs)
 
     def __rich_console__(self, console, options):
@@ -475,19 +460,24 @@ console.file = repl_mirror.TeeFile(_mirror_target_agent_id)
 # (h1 -> markdown.h1, bold -> markdown.strong, italic -> markdown.em,
 # quote -> markdown.block_quote; headings h1..h6 are looked up by
 # rich.markdown.Heading). An empty string means "no style override" (keep the
-# Rich/terminal default). The `default` palette preserves the pre-existing
-# plain-white behavior.
+# Rich/terminal default). The `default` palette follows the terminal's
+# foreground for prose and inline code.
 _MARKDOWN_THEMES: dict[str, dict[str, str]] = {
     "default": {
         "h1": "", "h2": "", "h3": "", "h4": "", "h5": "", "h6": "",
-        "code": "white", "code_block": "white", "link": "",
+        "code": "", "code_block": "", "link": "",
         "bold": "", "italic": "", "quote": "",
     },
+    # Heading colors come from the role palette (accent_bright / error_strong
+    # of the dark column), so this preset follows /theme like everything else.
     "green-red": {
-        "h1": "bold #4ade80", "h2": "bold #22c55e",      # green titles
-        "h3": "bold #f85149", "h4": "bold #f85149",       # red sub-titles
-        "h5": "#f85149", "h6": "#f85149",
-        "code": "white", "code_block": "white", "link": "",
+        "h1": "bold " + terminal_theme.PALETTES["dark"]["accent_bright"],
+        "h2": "bold " + terminal_theme.PALETTES["dark"]["accent_bright"],
+        "h3": "bold " + terminal_theme.PALETTES["dark"]["error_strong"],
+        "h4": "bold " + terminal_theme.PALETTES["dark"]["error_strong"],
+        "h5": terminal_theme.PALETTES["dark"]["error_strong"],
+        "h6": terminal_theme.PALETTES["dark"]["error_strong"],
+        "code": "", "code_block": "", "link": "",
         "bold": "", "italic": "", "quote": "",
     },
 }
@@ -514,25 +504,6 @@ for _preset_name, _preset in _MARKDOWN_THEMES.items():
             f"markdown theme {_preset_name!r} is missing keys: "
             f"{sorted(_MARKDOWN_REQUIRED_KEYS - set(_preset))}")
 
-# Semantic palette variants applied on top of the shared Console.
-_THEME_VARIANTS = {
-    "dark": LAINTAS_THEME,
-    "light": Theme({
-        "accent": "#176f2c", "accent.dim": "#238636", "success": "#116329",
-        "error": "bold #cf222e", "warning": "#9a6700", "foreground": "#24292f",
-        "muted": "#57606a", "subtle": "#6e7781", "surface": "on #f6f8fa",
-        "selected": "bold #24292f on #d0d7de", "agent": "#8250df",
-        "path": "#24292f", "glyph": "#176f2c", "rule": "#d0d7de",
-        "markdown.code": "#24292f", "markdown.code_block": "#24292f",
-    }),
-    "mono": Theme({
-        "accent": "bold", "accent.dim": "dim", "success": "bold",
-        "error": "bold reverse", "warning": "bold", "foreground": "",
-        "muted": "dim", "subtle": "dim", "surface": "", "selected": "reverse",
-        "agent": "bold", "path": "", "glyph": "bold", "rule": "dim",
-        "markdown.code": "", "markdown.code_block": "",
-    }),
-}
 def _load_markdown_palette(name: str) -> dict[str, str]:
     """Resolve a markdown_theme value to a complete {key: style} palette.
 
@@ -601,12 +572,11 @@ def _apply_ui_theme(name: str, *, refresh: bool = False) -> str:
     """
     global _console_theme_pushed
     resolved = terminal_theme.resolve(name, refresh=refresh)
-    # Merge the semantic palette with the active Markdown palette so one
-    # push_theme call covers both; markdown_theme="default" contributes no
-    # heading overrides and preserves the historical plain-white rendering.
+    # Build the current semantic and Markdown styles together so edits made
+    # in the theme editor apply in this session.
     palette = _load_markdown_palette(get_runtime_config("markdown_theme"))
     merged = Theme({
-        **_THEME_VARIANTS[resolved].styles,
+        **terminal_theme.rich_styles(resolved),
         **_markdown_theme_styles(palette),
     })
     if _console_theme_pushed:
@@ -1757,11 +1727,10 @@ except Exception:
 from agent_loop import (
     DebugEntry, TerminalInfo, AgentInfo, EmployeeProfile, AgentToolPolicy,
     add_debug_log, clear_debug_logs, get_recent_tool_failures,
-    next_debug_loop, get_debug_logs,
-    run_agent_loop, LoopDeps, compaction_status_text,
+    next_debug_loop, get_debug_logs, get_diag_logs,
+    run_agent_loop, LoopDeps, compaction_status_text, TRANSITION_INTERRUPTED,
     captured_system_prompt, lab_prompt_fallback,
     AUX_TASK_KINDS, aux_calls_enabled, aux_model_override, resolve_agent_model,
-    media_generation_enabled, media_model_override,
     register_terminal, unregister_terminal,
     get_terminal, get_all_terminals, close_all_terminals,
     rename_terminal,
@@ -2099,7 +2068,7 @@ def _marker_poll_exec_unlocked(session, command: str, timeout: int = None,
         if end_match:
             returncode = int(end_match.group(1))
             starts = list(_re.finditer(
-                rf'{_re.escape(start_marker)}(?=[\r\n]|$)', new_content))
+                rf'(?<!echo ){_re.escape(start_marker)}(?=[\r\n]|$)', new_content))
             if starts:
                 # Take the FIRST start marker before end, not the last -
                 # command output begins right after the first marker; taking
@@ -3182,14 +3151,12 @@ class InteractiveSession:
         # Python allocations or environment work after fork.
         master_fd, slave_fd = pty.openpty()
         try:
-            # Disable ECHO on the slave so programmatic input written through
-            # master_fd is not echoed back into the output stream.
-            try:
-                slave_attr = termios.tcgetattr(slave_fd)
-                slave_attr[3] &= ~termios.ECHO  # lflag
-                termios.tcsetattr(slave_fd, termios.TCSANOW, slave_attr)
-            except termios.error:
-                pass
+            # Keep the slave PTY's default ECHO enabled so interactive shells
+            # (GNU Readline / ZLE), SSH pty-req forwarding, /t takeover, and
+            # web terminal input all echo typed characters normally. Programs
+            # that read secrets (sudo, ssh password prompts, read -s, stty
+            # -echo) disable ECHO themselves; marker-poll and term_attach
+            # already filter echoed command lines.
             try:
                 s = termios.tcgetwinsize(sys.stdout.fileno())
                 termios.tcsetwinsize(slave_fd, s)
@@ -3942,15 +3909,16 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("/fg", "Return to the command detached from term0 with Ctrl+]", "Basics"),
     CommandSpec(
         "/messages", "Read notifications and startup notices", "Basics",
-        "/messages [list|read <n>|seen|dismiss <n>|clear]",
+        "/messages [list|read <n>|seen|dismiss <n>|clear|send <text>]",
         aliases=("/msg",),
-        subcommands=("list", "read", "seen", "dismiss", "clear"),
+        subcommands=("list", "read", "seen", "dismiss", "clear", "send"),
         completion_descriptions=(
             ("list", "Print every message without marking any read"),
             ("read", "Print one message in full and mark it read"),
             ("seen", "Mark every message read"),
             ("dismiss", "Remove one message"),
             ("clear", "Remove every message"),
+            ("send", "Post a note to your own Laintas inbox"),
         ),
         help_text=(
             "Startup advisories - usage tips, the training-data opt-in, an "
@@ -4228,6 +4196,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
         "/shared", "Share files with Helpwow through Laintas storage",
         "Agents & Terminals",
         "/shared [list [path]|push <local> [remote]|pull <remote> [local]|rm <path>|mkdir <path>|mv <from> <to>|cp <from> <to>|usage]",
+        aliases=("/share",),
         subcommands=("list", "push", "pull", "rm", "mkdir", "mv", "cp", "usage"),
         completion_descriptions=(
             ("list", "List what is in shared storage"),
@@ -4252,8 +4221,12 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("/spawn", "Spawn a sub-agent", "Agents & Terminals", "/spawn [name:] <task>"),
     CommandSpec("/tell", "Send a message to an agent", "Agents & Terminals", "/tell <agent-id> <message|json>"),
     CommandSpec("/abort", "Abort an agent", "Agents & Terminals", "/abort <agent-id>"),
-    CommandSpec("/hwo", "Open or run an orchestration workflow", "Planning & Tasks", "/hwo [file|run <file>|compile <file>|status|view <file>]", subcommands=("run", "compile", "status", "view")),
-    CommandSpec("/hwg", "Compile, run, visualize, or resume a graph workflow", "Planning & Tasks", "/hwg {<file.hwg>|run|compile|resume|status|gantt|cancel} ...", subcommands=("run", "compile", "resume", "status", "gantt", "cancel")),
+    CommandSpec("/hwo", "Edit, run, build or host a local HWO service", "Planning & Tasks",
+                "/hwo {file|run|compile|status|view|build|start|list|stop} ...",
+                subcommands=("run", "compile", "status", "view", "build", "start", "list", "stop")),
+    CommandSpec("/hwg", "Edit, run, build or host a local HWG service", "Planning & Tasks",
+                "/hwg {file|run|compile|resume|status|gantt|cancel|build|start|list|stop} ...",
+                subcommands=("run", "compile", "resume", "status", "gantt", "cancel", "build", "start", "list", "stop")),
     CommandSpec("/retask", "Open the checklist of work the AI handed to you (Alt+R)", "Planning & Tasks", "/retask [<file.retask>|list|done <id> [note]]", subcommands=("list", "done"), completion_descriptions=(
         ("list", "List the .retask checklists in this workspace"),
         ("done", "Say a task is finished so the AI checks it"),
@@ -4289,12 +4262,10 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     )),
     CommandSpec("/work", "Inspect or resume unified WorkGraph state", "Planning & Tasks", "/work [status|list|resume|history]", subcommands=("status", "list", "resume", "history")),
     CommandSpec("/workflow", "Run a multi-phase workflow", "Planning & Tasks", "/workflow {start|status|advance|approve|end|list}", subcommands=("start", "status", "advance", "approve", "end", "list")),
-    CommandSpec("/model", "Select the chat model: backend models or your own provider key", "Config & Tools", "/model [terminal|@agent] [id|reset] | aux [off|on|status|id|reset] | image [off|on|status|id|reset] | video [off|on|status|id|reset] | routing [everyday|complex <id|off>|candidates <id,…|all>|reset] | route [<route> [model] [window]|list] | add [provider] [key|$VAR] [model] [name] | remove <route>",
-        subcommands=("aux", "image", "video", "routing", "reset", "clear", "default", "route", "add", "remove"),
+    CommandSpec("/model", "Select the chat model: backend models or your own provider key", "Config & Tools", "/model [terminal|@agent] [id|reset] | aux [off|on|status|id|reset] | routing [everyday|complex <id|off>|candidates <id,…|all>|reset] | route [<route> [model] [window]|list] | add [provider] [key|$VAR] [model] [name] | remove <route>",
+        subcommands=("aux", "routing", "reset", "clear", "default", "route", "add", "remove"),
         completion_descriptions=(
             ("aux", "Enable, disable or select the model for auxiliary AI calls"),
-            ("image", "Enable, disable or select the default image generation model"),
-            ("video", "Enable, disable or select the default video generation model"),
             ("routing", "Auto model: which models it may pick, and one for everyday or complex tasks"),
             ("reset", "Clear this terminal's model override (use gateway auto-routing)"),
             ("clear", "Clear this terminal's model override (use gateway auto-routing)"),
@@ -4328,7 +4299,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("/tools", "List registered tools", "Config & Tools"),
     CommandSpec("/tool", "Invoke a tool directly", "Config & Tools", "/tool <name> [json-params]"),
     CommandSpec("/skill", "Manage skills", "Config & Tools", "/skill [manager|list|trust|revoke|load|unload|reload|new|dir]", subcommands=("manager", "list", "trust", "revoke", "load", "unload", "reload", "new", "dir")),
-    CommandSpec("/mcp", "Manage MCP servers", "Config & Tools", "/mcp {list|trust|revoke|connect|disconnect|reload|tools|init|config|remove|disable|enable}", subcommands=("list", "trust", "revoke", "connect", "disconnect", "reload", "tools", "init", "config", "remove", "disable", "enable")),
+    CommandSpec("/mcp", "Open MCP manager TUI or manage MCP servers", "Config & Tools", "/mcp [manager|list|trust|revoke|connect|disconnect|reload|tools|init|config|remove|disable|enable]", subcommands=("manager", "list", "trust", "revoke", "connect", "disconnect", "reload", "tools", "init", "config", "remove", "disable", "enable")),
     CommandSpec("/bash", "Run a command through term0", "Config & Tools", "/bash <command>|list|add <command>|remove <command>", subcommands=("list", "add", "remove")),
     CommandSpec("/memory", "Manage memory (interactive view/delete); split into global/local", "Config & Tools", "/memory [global|local|persistent|project|show <id|name>|status|compact [dry]]", subcommands=("global", "local", "persistent", "project", "show", "status", "compact")),
     CommandSpec(
@@ -4346,10 +4317,10 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             "sections. `/` performs exact local search. The separate AI input can "
             "translate, locate, explain, or propose a Prompt Lab draft; proposals "
             "never change the active prompt without later review and activation.")),
-    CommandSpec("/debug", "Browse or export debug entries", "Config & Tools", "/debug [clear|N|N <file> [--raw]]", subcommands=("clear",)),
+    CommandSpec("/debug", "Browse or export debug entries", "Config & Tools", "/debug [clear|<entry#>|<count> <file> [--raw]]", subcommands=("clear",)),
     CommandSpec("/why", "Explain a recent tool failure", "Config & Tools", "/why [N|tool|terminal|agent]"),
     CommandSpec("/stream", "Set bounded streaming preview", "Config & Tools", "/stream [off|one|detail]", subcommands=("off", "one", "detail")),
-    CommandSpec("/theme", "Set text colors for your terminal background", "Config & Tools", "/theme [auto|dark|light|mono]", subcommands=("auto", "dark", "light", "mono")),
+    CommandSpec("/theme", "Open the theme editor, or set text colors for your terminal background", "Config & Tools", "/theme [auto|dark|light|mono]", subcommands=("auto", "dark", "light", "mono")),
     CommandSpec("/detail", "Record and browse conversation execution details", "Config & Tools", "/detail [on|off|trace [N]]", subcommands=("on", "off", "trace")),
     CommandSpec("/undo", "Restore a git checkpoint", "History", "/undo [sha]"),
     CommandSpec("/snapshot", "Create a git checkpoint", "History", "/snapshot [label]"),
@@ -4361,6 +4332,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
                     ("--force", "Compact even below the usual threshold"),
                 )),
     CommandSpec("/continue", "Continue the current live session", "History"),
+    CommandSpec("/retry", "Revert verified file edits and re-run the last turn", "History", "/retry [--drop] [new prompt]"),
     CommandSpec("/told", "Replay prompts or a selected Agent's conversation", "History",
                 "/told [agent-id [reply [N]|all]|N|all|reply [N]|log [N]]",
                 subcommands=("all", "reply", "log")),
@@ -4683,8 +4655,6 @@ _ARG_COMPLETIONS: dict[str, tuple] = {
         # terminals, the `aux` axis and `reset`.
         ((), _terminal_candidates(include_primary=True, stationed_only=True)),
         ((), _static_candidates(("aux", "Pick the compaction/critic/memory model"),
-                                ("image", "Pick the default image generation model, or switch it off"),
-                                ("video", "Pick the default video generation model, or switch it off"),
                                 ("route", "Who serves the chat: the backend or your key"),
                                 ("add", "Add your own provider key"),
                                 ("remove", "Delete a provider route and its key"))),
@@ -4704,16 +4674,6 @@ _ARG_COMPLETIONS: dict[str, tuple] = {
             ("on", "Resume auxiliary AI calls with the saved model"),
             ("status", "Show auxiliary AI state and saved model"),
             ("reset", "Enable auxiliary AI using the terminal's own model"))),
-        (("image",), _static_candidates(
-            ("off", "Stop image generation; keep the selected model for later"),
-            ("on", "Resume image generation with the saved model"),
-            ("status", "Show image generation state and saved model"),
-            ("reset", "Enable image generation with the gateway default model"))),
-        (("video",), _static_candidates(
-            ("off", "Stop video generation; keep the selected model for later"),
-            ("on", "Resume video generation with the saved model"),
-            ("status", "Show video generation state and saved model"),
-            ("reset", "Enable video generation with the gateway default model"))),
         (("routing",), _static_candidates(
             ("everyday", "Model for everyday tasks"),
             ("complex", "Model for complex tasks: design, debugging, refactoring"),
@@ -4862,11 +4822,13 @@ _ARG_COMPLETIONS: dict[str, tuple] = {
             for p in prompt_lab.list_profiles()])),
     ),
     "/hwo": (
+        ((("build", "start"),), _path_candidates((".hwo", ".bundle.json", "workflow.json"))),
         ((), _path_candidates((".hwo",))),
         ((("run", "compile", "view"),), _path_candidates((".hwo",))),
         (("status",), _cached_provider("runs:hwo", _run_loader("hwo"))),
     ),
     "/hwg": (
+        ((("build", "start"),), _path_candidates((".hwg", ".bundle.json", "workflow.json"))),
         ((), _path_candidates((".hwg",))),
         ((("run", "compile"),), _path_candidates((".hwg",))),
         ((("resume", "status", "gantt", "cancel"),), _cached_provider("runs:hwg", _run_loader("hwg"))),
@@ -5586,16 +5548,23 @@ class MetaCompleter(Completer):
 def _build_prompt_style() -> Style:
     """Build prompt_toolkit Style for the prompt, completion menu, and status bar."""
     mode = _ui_theme_mode()
-    palettes = {
-        "dark": ("#c9d1d9", "#2ea043", "#4ade80", "#e3b341", "#8b949e", "#6e7681", "#a78bfa", "#161b22", "#21262d"),
-        "light": ("#24292f", "#176f2c", "#116329", "#9a6700", "#57606a", "#6e7781", "#8250df", "#f6f8fa", "#d0d7de"),
-        "mono": ("", "", "", "", "", "", "", "", "reverse"),
-    }
-    path, accent, success, warning, muted, subtle, agent, menu, selected = palettes.get(mode, palettes["dark"])
-    # The logo's red has no other job in the chrome, so it is not part of the
-    # shared palette tuple. Mono deliberately gets nothing: that theme is
-    # colourless by contract and bold alone still reads.
-    logo_red = {"dark": "#f85149", "light": "#cf222e", "mono": ""}.get(mode, "#f85149")
+    # Every chrome color is read from terminal_theme's role palette (user
+    # overrides included); nothing is restated here. Mono deliberately gets
+    # nothing: that theme is colourless by contract and bold alone reads.
+    if mode == "mono":
+        path = accent = success = warning = muted = subtle = agent = menu = ""
+        selected = "reverse"
+        logo_red = ""
+    else:
+        p = terminal_theme.palette(mode)
+        path, muted, subtle, agent = p["menu_fg"], p["menu_meta"], p["chrome_subtle"], p["agent_ui"]
+        accent = p["accent_dim"] if mode == "dark" else p["accent"]
+        success = p["accent_bright"]
+        warning = p["warning"] if mode == "dark" else p["warning_deep"]
+        menu, selected = p["plate_bg"], p["selected_bg"]
+        # The logo's red has no other job in the chrome; it borrows the
+        # error_strong role so it still follows the palette's mode column.
+        logo_red = p["error_strong"]
     menu_bg = f"bg:{menu}" if menu.startswith("#") else menu
     selected_bg = f"bg:{selected}" if selected.startswith("#") else selected
     return Style.from_dict({
@@ -5615,7 +5584,7 @@ def _build_prompt_style() -> Style:
         "completion-menu.meta.completion": f"{menu_bg} {muted}",
         "completion-menu.meta.completion.current": f"{selected_bg} {muted}",
         # Bottom status bar also inherits the terminal background.
-        "bottom-toolbar": "#ffffff",
+        "bottom-toolbar": path,
         "stbar-sep": subtle,
         "stbar-model": f"{accent} bold",
         "stbar-mode-act": f"{success} bold",
@@ -7639,9 +7608,6 @@ def _pt_prompt_once(cwd: str) -> str:
     message = []
     if prompt_notice:
         message += [("class:prompt-notice", "  " + prompt_notice), ("", "\n")]
-    app_line = _running_app_status_line()
-    if app_line:
-        message += [("class:prompt-notice", "  " + app_line), ("", "\n")]
     message += [
         ("class:stbar-sep", "  "),
         ("class:prompt-path", disp),
@@ -8477,56 +8443,6 @@ def fetch_available_models(
         _attach_model_tiers(models, data)
         return models, endpoint
 
-    raise RuntimeError(last_error or "No model endpoint responded")
-
-
-def fetch_media_models(
-    session: dict,
-    cancel_event: Optional[threading.Event] = None,
-) -> list[dict]:
-    """Fetch the gateway's media model catalogue (image and video rows).
-
-    The chat fetch above deliberately ignores the ``mediaModels`` field of
-    /api/models: media models are not chat models and must never enter the
-    chat picker. They are advertised separately precisely so a client can
-    offer them on their own axes (/model image, /model video). Returns the
-    raw rows ({id, kind, description, defaultSize, default, device?,
-    local?}); the gateway has already dropped switched-off or unservable
-    models, and orders the rest by grade, then price.
-    """
-    backend_profile = get_backend_profile()
-    headers, cookies = backend_profiles.request_auth(backend_profile, session)
-    endpoints = (
-        "/api/models",
-        "/api/chat/models",
-        "/api/ai/models",
-        "/api/model",
-    )
-    last_error = ""
-    for endpoint in endpoints:
-        if cancel_event is not None and cancel_event.is_set():
-            raise BlockingOperationCancelled("Model fetch cancelled")
-        try:
-            resp = requests.get(
-                f"{backend_profile.base_url}{endpoint}",
-                headers=headers, cookies=cookies,
-                timeout=20, allow_redirects=False)
-        except requests.RequestException as e:
-            last_error = str(e)
-            continue
-        if resp.status_code != 200:
-            last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
-            continue
-        try:
-            data = resp.json()
-        except ValueError:
-            last_error = f"Non-JSON response from {endpoint}: {resp.text[:200]}"
-            continue
-        rows = data.get("mediaModels") if isinstance(data, dict) else None
-        if isinstance(rows, list):
-            return [row for row in rows
-                    if isinstance(row, dict) and row.get("id") and row.get("kind")]
-        last_error = f"Unexpected response shape from {endpoint}"
     raise RuntimeError(last_error or "No model endpoint responded")
 
 
@@ -11862,10 +11778,10 @@ class TerminalSession:
     def _run(self):
         if self._closed.is_set():
             return
-        import pty, ssl
+        import pty, ssl, struct
         from websockets.sync.client import connect
 
-        # requests (used for /helpwo's HTTP registration) bundles its own
+        # requests (used for the agent registry's HTTP registration) bundles
         # certifi CA store, so it works even when the OS trust store is
         # missing/broken — a common state on minimal Linux installs. The
         # websockets library has no such fallback: left to its default
@@ -12086,29 +12002,29 @@ class AgentRegistry:
         )
         # ── Sub-terminal identity (two-end handshake with Helpwow) ────────
         # depth 0 = primary CLI (auto-registers = "online"). depth ≥ 1 = a
-        # nested CLI inside a sub-terminal: it registers ONLY when the user
-        # runs /helpwo --remote there (or Helpwow asked for it via term-new), carrying
+        # nested CLI inside a sub-terminal: it registers ONLY when Helpwow
+        # asked for it via term-new, carrying
         # terminal_meta so Helpwow can show the CLI-side name/definition.
         self.depth: int = 0
         self.parent_remote_id: Optional[str] = None
         self.terminal_meta: Optional[dict] = None
         # A nested CLI that exists to BE a runtime environment (the Helpwow
-        # app sub-terminal behind /helpwo --remote) rather than a terminal
+        # app sub-terminal) rather than a terminal
         # exposed to the local companion application as a runtime.
         # workspace, no terminal identity, no parent — because Helpwow files
         # anything carrying `terminal` under the terminal dock and keeps it
         # out of the runtime-environment picker.
         self.as_environment: bool = False
         # Absolute host path the user chose to SHARE as Helpwow's remote
-        # workspace via /helpwo. None = link only, share nothing
+        # workspace with Helpwow. None = link only, share nothing
         # (Helpwow keeps its virtual workspace). Only meaningful at depth 0.
         self.workspace_path: Optional[str] = None
         # Raw PTY relay sessions are tracked separately from nested CLI
         # terminals so disconnect/unregister can revoke them all.
         self._remote_terminal_lock = threading.RLock()
         self._remote_terminals: dict[str, "TerminalSession"] = {}
-        # REPL state callbacks, stashed by main() so /helpwo can start the
-        # message poll outside main's scope.
+        # REPL state callbacks, stashed by main() so the remote link can
+        # start the message poll outside main's scope.
         self._state_cb = None
         self._chat_cb = None
         self._heartbeat_thread: Optional[threading.Thread] = None
@@ -13294,7 +13210,7 @@ class AgentRegistry:
         heartbeat/poll and unregister. The local terminal keeps running."""
         console.print(Panel(
             "[yellow]Helpwow disconnected this terminal.[/yellow]\n"
-            "[dim]The CLI keeps running locally. Run /helpwo to connect again.[/dim]",
+            "[dim]The CLI keeps running locally. Link it again from Helpwow to reconnect.[/dim]",
             title="Disconnected", border_style="yellow",
         ))
         # Suppress same-id resurrection: this was an explicit user action.
@@ -13613,10 +13529,36 @@ class AgentRegistry:
 
 # ── Debug Display ───────────────────────────────────────────────────────
 
+def _diag_debug_entries() -> list:
+    """Present _diag() diagnostic events as browsable debug entries.
+
+    Diagnostics live in a separate ring buffer in agent_loop; converting
+    them here keeps /debug's numbering (which indexes get_debug_logs())
+    untouched while making the events visible at all.
+    """
+    entries = []
+    try:
+        diags = get_diag_logs()
+    except Exception:
+        return entries
+    for d in reversed(diags):
+        ctx = d.get("ctx") or {}
+        try:
+            detail = json.dumps(ctx, ensure_ascii=False, default=str)[:2000]
+        except Exception:
+            detail = str(ctx)[:2000]
+        entries.append(DebugEntry(
+            timestamp=str(d.get("ts", "")), loop=0,
+            reply=f"diag: {d.get('msg', '')}",
+            exec_command=f"diag: {d.get('msg', '')}",
+            exec_stdout=detail, command="(diagnostic)"))
+    return entries
+
+
 def show_debug_browser_interactive() -> None:
     """Browse debug entries without leaving or rebuilding the full-screen UI."""
     def _entries():
-        return get_debug_logs()[:50]
+        return get_debug_logs() + _diag_debug_entries()
 
     def _load_items():
         rows = []
@@ -13624,21 +13566,45 @@ def show_debug_browser_interactive() -> None:
             is_ai = bool(entry.request_body)
             summary = (entry.reply or entry.command if is_ai
                        else entry.exec_command or "(no output)")
+            _who = " · ".join(x for x in (
+                entry.agent_id, entry.session_id[:8] if entry.session_id else "",
+                entry.model) if x)
             rows.append(resource_ui.UIItem(
                 key=f"{entry.timestamp}-{entry.loop}-{index}",
-                badge="AI" if is_ai else "CMD",
+                badge="AI" if is_ai else (
+                    "DIAG" if entry.command == "(diagnostic)" else "CMD"),
                 title=" ".join(str(summary).split())[:110] or "(no response)",
-                subtitle=f"{entry.timestamp[-19:]} · {entry.current_path}",
+                subtitle=" · ".join(x for x in (
+                    entry.timestamp[-19:], entry.current_path, _who) if x),
                 status="error" if entry.error or entry.exec_returncode not in (0, None) else "",
                 status_style="class:error", payload=entry,
-                search_text=" ".join((entry.user_input, entry.exec_stdout,
-                                      entry.exec_stderr)),
+                search_text=" ".join((
+                    entry.user_input, entry.reply, entry.command,
+                    " ".join(t.get("name", "") for t in entry.tool_calls_log),
+                    entry.exec_stdout, entry.exec_stderr)),
             ))
         return rows
 
     def _load_detail(row):
         entry = row.payload
         sections = []
+        _meta = []
+        if entry.agent_id:
+            _meta.append(f"agent: {entry.agent_id}")
+        if entry.session_id:
+            _meta.append(f"session: {entry.session_id}")
+        if entry.run_id:
+            _meta.append(f"run: {entry.run_id}")
+        if entry.model:
+            _meta.append(f"model: {entry.model}")
+        if entry.loop_exit_reason:
+            _meta.append(f"exit: {entry.loop_exit_reason}")
+        if entry.error_detail:
+            _meta.append(f"error: {entry.error_detail}")
+        if entry.billing:
+            _meta.append(f"billing: {json.dumps(entry.billing, ensure_ascii=False, default=str)}")
+        if _meta:
+            sections.append(("META", "\n".join(_meta)))
         if entry.user_input:
             sections.append(("USER INPUT", entry.user_input))
         if entry.request_body:
@@ -13648,10 +13614,36 @@ def show_debug_browser_interactive() -> None:
                                        ensure_ascii=False, indent=2)),
                 ("PROMPT PREVIEW", entry.request_body.get("promptPreview", "")),
             ])
+            _prompt_extra = []
+            if entry.request_body.get("promptDigest"):
+                _prompt_extra.append(f"digest: {entry.request_body['promptDigest']}")
+            if entry.request_body.get("promptChurn"):
+                _prompt_extra.append(f"churn: {entry.request_body['promptChurn']} "
+                                     f"{entry.request_body.get('promptChurnCauses') or []}")
+            if entry.request_body.get("loadedSkills"):
+                _prompt_extra.append(f"skills: {', '.join(entry.request_body['loadedSkills'])}")
+            if entry.request_body.get("memorySection"):
+                _prompt_extra.append(f"memory section:\n{entry.request_body['memorySection']}")
+            if _prompt_extra:
+                sections.append(("PROMPT STATE", "\n".join(_prompt_extra)))
+            if entry.request_body.get("history"):
+                _hist = json.dumps(entry.request_body["history"],
+                                   ensure_ascii=False, indent=2, default=str)
+                if len(_hist) > 8000:
+                    _hist = _hist[:8000] + "\n…[truncated]"
+                sections.append(("HISTORY SENT", _hist))
         if entry.reply:
             sections.append(("AI RESPONSE", entry.reply))
         if entry.command:
             sections.append(("TOOL CALLS", entry.command))
+        if entry.tool_calls_log:
+            _tool_lines = []
+            for t in entry.tool_calls_log:
+                _tool_lines.append(
+                    f"{t.get('name', '?')} ok={t.get('ok')} rc={t.get('returncode')} "
+                    f"via={t.get('via', '')}\n  args: {t.get('arguments', '')}\n"
+                    f"  result: {t.get('result', '')}")
+            sections.append(("TOOL LOG", "\n".join(_tool_lines)))
         if entry.exec_command:
             sections.append(("COMMAND", entry.exec_command))
         if entry.exec_stdout:
@@ -13687,6 +13679,15 @@ def show_debug_detail(index: int) -> None:
         f"[bold cyan]#{e.loop}[/bold cyan] — {ts}   "
         f"Path: [dim]{e.current_path}[/dim]"
     )
+    _meta_bits = [x for x in (
+        f"Agent: {e.agent_id}" if e.agent_id else "",
+        f"Session: {e.session_id}" if e.session_id else "",
+        f"Model: {e.model}" if e.model else "",
+        f"Exit: {e.loop_exit_reason}" if e.loop_exit_reason else "",
+        f"Error: {e.error_detail}" if e.error_detail else "",
+    ) if x]
+    if _meta_bits:
+        header += "\n" + "   ".join(_meta_bits)
     console.print(Panel(header, title=f"Debug Entry #{index + 1}"))
 
     # User input
@@ -13723,7 +13724,7 @@ def show_debug_detail(index: int) -> None:
             balance = e.billing.get("balanceCents") or 0
             lines.append(f"[bold]Billing:[/bold] ${cost / 100:.2f} (balance ${balance / 100:.2f})")
         if e.error:
-            lines.append("[red]Error occurred[/red]")
+            lines.append(f"[red]Error: {e.error_detail or 'true'}[/red]")
         console.print(Panel("\n\n".join(lines), title="AI Response"))
 
         # Raw response JSON
@@ -13733,6 +13734,17 @@ def show_debug_detail(index: int) -> None:
             except Exception:
                 raw_preview = str(e.response_raw)[:2000]
             console.print(Panel(raw_preview, title="Raw Response JSON"))
+
+    # Tool calls in this loop (complete record; exec_* below is the last one)
+    if e.tool_calls_log:
+        tool_lines = []
+        for t in e.tool_calls_log:
+            tool_lines.append(
+                f"[bold]{t.get('name', '?')}[/bold] ok={t.get('ok')} "
+                f"rc={t.get('returncode')} via={t.get('via', '')}\n"
+                f"  args: {t.get('arguments', '')}\n"
+                f"  result: {t.get('result', '')}")
+        console.print(Panel("\n\n".join(tool_lines), title="Tool Log"))
 
     # Command execution
     if e.exec_command:
@@ -14343,19 +14355,52 @@ def _enter_session_raw(session, display_name: str = "", display_cmd: str = "") -
     # Sync window size before entering so programs render correctly
     _sync_winsize()
 
-    # Clear screen and show a minimal header (no pending-output replay —
+    # Clear screen and show a minimal header (no raw pending-output replay —
     # stale ANSI absolute-position sequences cause cursor misalignment).
     sys.stdout.write("\033[2J\033[H")
     sys.stdout.write(f"\033[2m{symbols.DOT} {cmd_display}  │  /back or /q detach  │  Ctrl+] force-detach\033[0m\n")
     sys.stdout.write("─" * 60 + "\n")
     sys.stdout.flush()
 
-    # Trigger the sub-terminal to redraw its current content
+    # Trigger a redraw only when the foreground process is in non-canonical
+    # mode (readline/zle, prompt_toolkit, full-screen apps, connected SSH).
+    # In canonical mode (e.g. an SSH/sudo password prompt or a line-buffered
+    # reader), sending Ctrl+L would inject a literal 0x0c byte into stdin;
+    # instead, show the rendered tail of what is already on screen so any
+    # waiting prompt stays visible.
+    pty_session = getattr(session, "_pty", None) or session
+    canonical_mode = False
     try:
-        import os as _os
-        _os.write(mfd, b'\x0c')   # Ctrl+L — most shells/apps redraw on this
-    except OSError:
-        pass
+        canonical_mode = bool(termios.tcgetattr(mfd)[3] & termios.ICANON)
+    except (OSError, termios.error):
+        canonical_mode = False
+
+    if canonical_mode:
+        prior = getattr(session, "raw_output", None)
+        if not isinstance(prior, str):
+            prior = getattr(session, "full_output", "") or ""
+        if prior:
+            rendered = ""
+            try:
+                from terminal_preview import TerminalPreview
+                rows, cols = _get_winsize()[:2]
+                rendered = TerminalPreview().render(
+                    prior, max(20, cols or 80), max(5, (rows or 24) - 3))
+            except Exception:
+                rendered = strip_ansi(prior)
+            if rendered:
+                lines = rendered.splitlines()
+                tail = "\r\n".join(lines[-20:])
+                if tail:
+                    sys.stdout.write(tail)
+                    if prior.endswith(("\n", "\r")):
+                        sys.stdout.write("\r\n")
+                    sys.stdout.flush()
+    else:
+        try:
+            term_attach._write_all(mfd, b'\x0c')   # Ctrl+L — shells/apps redraw on this
+        except OSError:
+            pass
 
     detached = False
     session_died = False
@@ -14374,6 +14419,48 @@ def _enter_session_raw(session, display_name: str = "", display_cmd: str = "") -
     # Detach marker: emitted by laintas-cli when user types /back
     DETACH_MARKER = b'\x1b]777;LAINTAS_DETACH\x07'
     partial_buf = b''
+    # Track private modes (alt screen, mouse reporting, bracketed paste) so
+    # detaching from vim/htop/bash never leaves the outer terminal stuck in them.
+    _reset_modes = dict(term_attach._TRACKED_MODES)
+    _reset_modes[2004] = b"\x1b[?2004l"
+    modes_on: set = set()
+
+    def _emit_output(chunk: bytes, *, already_recorded: bool = False) -> None:
+        nonlocal partial_buf, detached
+        if not already_recorded:
+            record = getattr(pty_session, "_record_output", None)
+            if callable(record):
+                record(chunk)
+        # Prepend any partial marker from previous read
+        data = partial_buf + chunk
+        partial_buf = b''
+
+        # Check for /back detach marker
+        if DETACH_MARKER in data:
+            # The child's next prompt may already be in this
+            # chunk. Do not repaint it over the parent's screen
+            # or forward its cursor-position queries after exit.
+            data = data.split(DETACH_MARKER, 1)[0]
+            detached = True
+
+        # Keep suffix that might be a partial marker
+        for i in range(len(DETACH_MARKER) - 1, 0, -1):
+            if data.endswith(DETACH_MARKER[:i]):
+                partial_buf = data[-i:]
+                data = data[:-i]
+                break
+
+        if data:
+            for match in term_attach._MODE_RE.finditer(data):
+                for part in match.group(1).split(b";"):
+                    mode = int(part)
+                    if mode in _reset_modes:
+                        if match.group(2) == b"h":
+                            modes_on.add(mode)
+                        else:
+                            modes_on.discard(mode)
+            sys.stdout.buffer.write(data)
+            sys.stdout.flush()
 
     try:
         # raw_bytes: keystrokes are forwarded to the sub-terminal verbatim, so
@@ -14385,14 +14472,18 @@ def _enter_session_raw(session, display_name: str = "", display_cmd: str = "") -
         # raises EAGAIN, and this loop degraded to read-only "observe" mode.
         with terminal_arbiter.hold("subterm", TermMode.RAW,
                                    timeout=2.0, raw_bytes=True) as term:
-            while session.is_alive() and not detached:
-                # Non-blocking inbox check first so PTY output is never delayed
-                # by up to 100ms waiting on stdin; select() below provides the
-                # 10ms idle pacing when neither stdin nor PTY is ready.
-                data = term.read_bytes(timeout=0)
-                if data is not None:
+            while not detached:
+                # Drain all currently queued stdin bytes before waiting on mfd
+                # so bursts/pastes are never throttled to one chunk per tick.
+                stdin_eof = False
+                write_failed = False
+                while not detached:
+                    data = term.read_bytes(timeout=0)
+                    if data is None:
+                        break
                     if not data:
-                        break                     # EOF on stdin
+                        stdin_eof = True          # EOF on stdin
+                        break
                     # Ctrl+] (byte 0x1d) → force detach, as for a typed
                     # command (term_attach.DETACH_KEY). Ctrl+\ reaches the
                     # program: it is SIGQUIT in a real terminal.
@@ -14400,59 +14491,54 @@ def _enter_session_raw(session, display_name: str = "", display_cmd: str = "") -
                     if cut >= 0:
                         if cut:
                             try:
-                                os.write(mfd, data[:cut])
+                                term_attach._write_all(mfd, data[:cut])
                             except OSError:
                                 pass
                         detached = True
                         break
                     try:
-                        os.write(mfd, data)
+                        if not term_attach._write_all(mfd, data):
+                            pass
                     except OSError:
+                        write_failed = True
                         break
+                if detached or stdin_eof or write_failed:
+                    if write_failed and term_attach._shell_exited(pty_session):
+                        session_died = True
+                    break
 
                 try:
                     r, _, _ = select.select([mfd], [], [], 0.01)
                 except (select.error, ValueError):
+                    if term_attach._shell_exited(pty_session):
+                        session_died = True
                     break
                 if mfd not in r:
+                    if term_attach._shell_exited(pty_session):
+                        session_died = True
+                        # Flush any final bytes emitted right before exit.
+                        rest = term_attach._read_rest(mfd, pty_session)
+                        if rest:
+                            try:
+                                _emit_output(rest, already_recorded=True)
+                            except (OSError, BrokenPipeError):
+                                pass
+                        break
                     continue
 
                 try:
-                    data = os.read(mfd, 4096)
-                except OSError:
+                    chunk = os.read(mfd, 65536)
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    if exc.errno == errno.EIO or term_attach._shell_exited(pty_session):
+                        session_died = True
                     break
-                if data:
-                    # Keep attached output in the same history the preview
-                    # and trigger scanner consume after we return.
-                    pty_session = getattr(session, "_pty", None) or session
-                    record = getattr(pty_session, "_record_output", None)
-                    if callable(record):
-                        record(data)
-                    # Prepend any partial marker from previous read
-                    data = partial_buf + data
-                    partial_buf = b''
-
-                    # Check for /back detach marker
-                    if DETACH_MARKER in data:
-                        # The child's next prompt may already be in this
-                        # chunk. Do not repaint it over the parent's screen
-                        # or forward its cursor-position queries after exit.
-                        data = data.split(DETACH_MARKER, 1)[0]
-                        detached = True
-
-                    # Keep suffix that might be a partial marker
-                    for i in range(len(DETACH_MARKER) - 1, 0, -1):
-                        if data.endswith(DETACH_MARKER[:i]):
-                            partial_buf = data[-i:]
-                            data = data[:-i]
-                            break
-
-                    if data:
-                        try:
-                            sys.stdout.buffer.write(data)
-                            sys.stdout.flush()
-                        except (OSError, BrokenPipeError):
-                            break
+                if chunk:
+                    try:
+                        _emit_output(chunk)
+                    except (OSError, BrokenPipeError):
+                        break
                 else:
                     # EOF — sub-terminal exited
                     session_died = True
@@ -14461,6 +14547,13 @@ def _enter_session_raw(session, display_name: str = "", display_cmd: str = "") -
         console.print(f"\n[yellow]Cannot take over: {exc}[/yellow]")
         return
     finally:
+        if modes_on:
+            try:
+                sys.stdout.buffer.write(
+                    b"".join(_reset_modes[m] for m in sorted(modes_on)))
+                sys.stdout.flush()
+            except (OSError, BrokenPipeError):
+                pass
         signal.signal(signal.SIGQUIT, old_sigquit)
         signal.signal(signal.SIGWINCH, old_sigwinch)
 
@@ -14691,7 +14784,8 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     ("/handoff", "ls"): _arg_rule(1, "/handoff list"),
     ("/handoff", "help"): _arg_rule(1, "/handoff help"),
     ("/messages",): _arg_rule(
-        2, "/messages [list|read <n>|seen|dismiss <n>|clear]"),
+        2, "/messages [list|read <n>|seen|dismiss <n>|clear|send <text>]"),
+    ("/messages", "send"): _arg_rule(2, "/messages send <text>"),
     # `new` and `note` carry free text, so they stay unconstrained; the leaves
     # below take an id and nothing else, and saying so turns a typo into a
     # usage line instead of a confusing "unknown handoff" error.
@@ -14764,11 +14858,13 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     ("/agent",): _arg_rule(1, "/agent [agent-id-or-name]"),
     ("/fire",): _arg_rule(1, "/fire <agent-id-or-name>"),
     ("/undo",): _arg_rule(1, "/undo [sha]"),
+    # The tail is a free-text corrected prompt, so the word budget is
+    # effectively unbounded; the rule exists to pin the usage string.
+    ("/retry",): _arg_rule(1000, "/retry [--drop] [new prompt]"),
     ("/detail",): _arg_rule(2, "/detail [on|off|trace [N]]"),
     ("/detail", "trace"): _arg_rule(2, "/detail trace [N]"),
+    ("/stream",): _arg_rule(1, "/stream [off|one|detail]"),
     ("/model", "aux"): _arg_rule(2, "/model aux [off|on|status|id|reset]"),
-    ("/model", "image"): _arg_rule(2, "/model image [off|on|status|id|reset]"),
-    ("/model", "video"): _arg_rule(2, "/model video [off|on|status|id|reset]"),
     ("/model", "routing"): _arg_rule(
         3, "/model routing [everyday|complex <id|off> | candidates <id,…|all> | reset]"),
     ("/model", "reset"): _arg_rule(1, "/model reset"),
@@ -14874,6 +14970,7 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     ("/skill", "reload"): _arg_rule(1, "/skill reload"),
     ("/skill", "new"): _arg_rule(2, "/skill new <name>"),
     ("/skill", "dir"): _arg_rule(1, "/skill dir"),
+    ("/mcp", "manager"): _arg_rule(1, "/mcp manager"),
     ("/mcp", "list"): _arg_rule(1, "/mcp list"),
     ("/mcp", "trust"): _arg_rule(
         3, "/mcp trust <name> [--yes]", flag_start=2,
@@ -14971,7 +15068,7 @@ def _validate_slash_args(action: str, args: list[str]) -> None:
 #: is here rather than `/web`: only the alias turns an unknown subcommand into
 #: a query, and a query is prose — "what's the best http client" is an
 #: unclosed quote to shlex, not a mistake by the user.
-_FREE_TEXT_TAIL_COMMANDS = frozenset({"/img", "/video", "/search"})
+_FREE_TEXT_TAIL_COMMANDS = frozenset({"/img", "/video", "/search", "/retry"})
 
 
 def _parse_slash_command(cmd: str) -> tuple[str, str, list[str]]:
@@ -14984,6 +15081,10 @@ def _parse_slash_command(cmd: str) -> tuple[str, str, list[str]]:
         raise SlashCommandUsageError("Could not parse command. Run /help for usage.")
     action = match.group(1).lower()
     raw_args = match.group(2) or ""
+    if action in ("/messages", "/msg"):
+        subcommand, note = _raw_tail_after_word(raw_args)
+        if subcommand.lower() == "send":
+            return action, raw_args, [action, subcommand, note]
     try:
         args = shlex.split(raw_args) if raw_args else []
     except ValueError as exc:
@@ -15273,16 +15374,47 @@ def _print_long_panel(content: str, title: str, border_style: str = "cyan") -> N
         console.print(panel)
 
 
+_DEBUG_SECRET_KEY = re.compile(
+    r"(?:api[_-]?key|token|secret|password|passwd|cookies?|authorization)$", re.I)
+
+
 def _redact_sensitive_text(text: str) -> str:
     patterns = (
         (r"(?i)(authorization\s*:\s*bearer\s+)[^\s\"']+", r"\1[REDACTED]"),
         (r"(?i)((?:api[_-]?key|token|secret|password|passwd|cookie)\s*[=:]\s*)[^\s,;]+", r"\1[REDACTED]"),
-        (r"(?i)(\"(?:api[_-]?key|token|secret|password|passwd|cookie)\"\s*:\s*\")[^\"]+", r"\1[REDACTED]"),
+        # Also handle Python repr and fragments truncated by the tool log.
+        (r"""(?i)(["'][\w.-]*(?:api[_-]?key|token|secret|password|passwd|cookies?|authorization)["']\s*:\s*"""
+         r"""(["']))(?:\\.|(?!\2)[^\r\n\\])*""", r"\1[REDACTED]"),
     )
-    redacted = text
     for pattern, replacement in patterns:
-        redacted = re.sub(pattern, replacement, redacted)
-    return redacted
+        text = re.sub(pattern, replacement, text)
+    return text
+
+
+def _debug_export_field(value, *, raw: bool, indent=None) -> str:
+    """Filter credential fields before stringification or preview truncation."""
+    def redact(item):
+        if isinstance(item, dict):
+            return {key: ("[REDACTED]" if _DEBUG_SECRET_KEY.search(str(key))
+                          else redact(child)) for key, child in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [redact(child) for child in item]
+        if isinstance(item, str):
+            return _redact_sensitive_text(item)
+        return item
+
+    if isinstance(value, str):
+        if raw or not value.lstrip().startswith(("{", "[")):
+            return value
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError):
+            return _redact_sensitive_text(value)
+    try:
+        return json.dumps(value if raw else redact(value), ensure_ascii=False,
+                          indent=indent, default=str)
+    except (TypeError, ValueError, RecursionError):
+        return str(value) if raw else "[unavailable]"
 
 
 def _ui_text_detail(title: str, content: Any, subtitle: str = "",
@@ -15537,11 +15669,15 @@ def _prompt_lab_start_worker(branch_id: str, session: dict,
 
 
 def _evolution_lab_watch_worker(branch_id: str, agent_id: str,
-                                lab_root: str) -> None:
+                                lab_root: str,
+                                prior_candidate_id: Optional[str] = None) -> None:
     info = wait_for_agent(agent_id, timeout=1800)
     with evolution_lab.project_scope(lab_root):
         branch = evolution_lab.read_branch(branch_id)
-        if branch is None or branch.get("candidate_id"):
+        if branch is None:
+            return
+        current_cid = branch.get("candidate_id")
+        if current_cid and current_cid != prior_candidate_id:
             return
         reply = ((info.last_reply if info else "")
                  or "Evolution worker ended without drafting a candidate.")
@@ -15557,6 +15693,8 @@ def _evolution_lab_start_worker(branch_id: str, session: dict,
     parent = get_current_agent()
     if parent is None:
         return None
+    prior_branch = evolution_lab.read_branch(branch_id)
+    prior_candidate_id = prior_branch.get("candidate_id") if prior_branch else None
     task = evolution_lab.build_design_task(branch_id, feedback)
     lab_root = str(evolution_lab.project_root())
     child_id = spawn_subagent(
@@ -15573,7 +15711,7 @@ def _evolution_lab_start_worker(branch_id: str, session: dict,
             branch_id, status="DESIGNING", worker_agent_id=child_id)
         threading.Thread(
             target=_evolution_lab_watch_worker,
-            args=(branch_id, child_id, lab_root), daemon=True,
+            args=(branch_id, child_id, lab_root, prior_candidate_id), daemon=True,
             name=f"evolution-watch-{branch_id[-8:]}",
         ).start()
     return child_id
@@ -15933,12 +16071,11 @@ def _usage_pack_label(what: str, pack: dict) -> str:
 
 
 def _usage_buy_pack(what: str, session: dict) -> None:
-    """Open the central market checkout; every account can buy independently."""
-    kind = "extra_storage_helpwo" if what == "storage" else "extra_calls_cli"
-    console.print("[bold]Laintas Market[/bold]")
-    console.print(f"https://market.laintas.com/?kind={kind}")
-    console.print("[dim]Buy with your Laintas balance. Valid for 30 days; no membership required. "
-                  "Review the current price and optional renewal in the checkout.[/dim]")
+    """Direct users to unified Laintas pricing & balance (Market retired)."""
+    console.print("[bold]Laintas Unified Quota & Billing[/bold]")
+    console.print("https://laintas.com/pricing")
+    console.print("[dim]All Laintas products now share one unified Credits pool and one unified Storage pool "
+                  "(Free 200 MB · Go 5 GB · Pro 20 GB · Gen 50 GB), with wallet balance fallback.[/dim]")
 
 
 def _usage_sparkline(values: list[int]) -> str:
@@ -17427,135 +17564,6 @@ def _cmd_model_aux(args: list, session: dict) -> None:
                       "extraction. The terminal's own model is unchanged.[/dim]")
 
 
-_MEDIA_AXIS_LABELS = {"image": "Image generation", "video": "Video generation"}
-
-
-def _cmd_model_media(kind: str, args: list, session: dict) -> None:
-    """`/model image|video [off|on|status|id|reset]` -- one media axis.
-
-    Mirrors _cmd_model_aux deliberately: the same storage (terminal ui
-    preferences plus runtime config), the same semantics (selecting a model
-    enables the axis, `off` keeps the saved model, `reset` returns to the
-    gateway default), and a picker whose first entry is `off`. The two kinds
-    share nothing else: each has its own enabled flag and its own model.
-    The catalogue comes from /api/models' mediaModels, never from the chat
-    model list.
-    """
-    label = _MEDIA_AXIS_LABELS[kind]
-    enabled_key, model_key = f"{kind}_enabled", f"{kind}_model"
-    current = media_model_override(kind)
-
-    def _apply(**values) -> None:
-        ui = terminal_preferences.get_ui_preferences()
-        ui.update(values)
-        terminal_preferences.update({"ui": ui})
-        for key, value in values.items():
-            set_runtime_config(key, value)
-
-    def _status() -> None:
-        state = "on" if media_generation_enabled(kind) else "off"
-        console.print(f"{label}: [bold]{state}[/bold]; saved model: "
-                      f"[bold]{escape(current or 'gateway default')}[/bold]")
-
-    def _off() -> None:
-        _apply(**{enabled_key: False})
-        console.print(
-            f"[green]{label} off. media.generate_{kind} is no longer offered "
-            f"to the agent and the saved model is kept. "
-            f"Resume with /model {kind} on.[/green]")
-
-    if args and args[0].lower() == "status":
-        _status()
-        return
-    if args and args[0].lower() == "off":
-        _off()
-        return
-    if args and args[0].lower() == "on":
-        _apply(**{enabled_key: True})
-        _status()
-        return
-    if args and args[0].lower() in ("reset", "clear", "default"):
-        _apply(**{enabled_key: True, model_key: ""})
-        console.print(
-            f"[green]{label} model cleared -- the gateway's own default "
-            f"for {kind} will be used.[/green]")
-        return
-    if args:
-        _apply(**{enabled_key: True, model_key: args[0]})
-        console.print(f"[green]{label} model set to: [bold]{args[0]}[/bold][/green]")
-        return
-
-    try:
-        with _safe_status(
-                f"[dim]Fetching available models\u2026 {symbols.BULLET} Esc/Ctrl+C cancel[/dim]"):
-            media = run_cancellable_blocking(
-                lambda cancel: fetch_media_models(session, cancel_event=cancel))
-    except BlockingOperationCancelled:
-        console.print("[dim]Selection cancelled.[/dim]")
-        return
-    except Exception as exc:
-        console.print(f"[red]Failed to fetch models: {exc}[/red]")
-        _status()
-        console.print(f"Usage: /model {kind} [off|on|status|<model-id>|reset]")
-        return
-
-    rows = [row for row in media if row.get("kind") == kind]
-    if not rows:
-        console.print(f"[yellow]No {kind} models are currently offered by the gateway.[/yellow]")
-        _status()
-        return
-    if not sys.stdin.isatty():
-        _status()
-        return
-
-    entries = [{"id": "off", "description": f"Disable {kind} generation"}]
-    for row in rows:
-        notes = []
-        if row.get("default"):
-            notes.append("gateway default")
-        if row.get("device") or row.get("local"):
-            notes.append("your machine \u00b7 free")
-        if row.get("defaultSize"):
-            notes.append(f"default size {row['defaultSize']}")
-        description = str(row.get("description") or "")
-        suffix = " \u00b7 ".join(notes)
-        entries.append({"id": str(row["id"]),
-                        "description": " \u00b7 ".join(p for p in (description, suffix) if p)})
-    current_id = current if media_generation_enabled(kind) else "off"
-    labels, details = [], []
-    sel_idx = 0
-    for i, entry in enumerate(entries):
-        mark = " *" if entry["id"] == current_id else "  "
-        labels.append((f"{mark}[cyan]{escape(entry['id'])}[/cyan]", escape(entry["description"])))
-        details.append(f"Model: {escape(entry['id'])}\n{escape(entry['description'])}"
-                       + ("\n\nCurrently selected." if entry["id"] == current_id else ""))
-        if entry["id"] == current_id:
-            sel_idx = i
-    chosen = select_dialog(
-        labels,
-        title=f"{label} models",
-        full_screen=True,
-        search=True,
-        details=details,
-        confirm_label="Use model",
-        selected_index=sel_idx,
-        hint=(f"{symbols.ARROW_U}{symbols.ARROW_D}/wheel navigate  \u21b5 or click twice "
-              "select  Esc cancel"),
-    )
-    if chosen is None:
-        console.print("[dim]Unchanged.[/dim]")
-        return
-    entry = entries[labels.index(chosen)]
-    if entry["id"] == "off":
-        _off()
-        return
-    _apply(**{enabled_key: True, model_key: entry["id"]})
-    console.print(f"[green]{label} model set to [bold]{entry['id']}[/bold][/green]")
-    if entry["id"] != current:
-        console.print(f"[dim]Applies to media.generate_{kind} only. "
-                      "The terminal's chat model is unchanged.[/dim]")
-
-
 def _cmd_model_agent_base(agent, args: list, session: dict) -> None:
     """``/model @<agent> [id|reset]`` for an Agent with no terminal.
 
@@ -17917,12 +17925,6 @@ def _cmd_model(parts: list, raw_args: str, session: dict) -> None:
     # resolution below rather than pretending "aux" is a terminal name.
     if args and args[0].lower() == "aux":
         _cmd_model_aux(args[1:], session)
-        return
-    # `/model image` and `/model video` are their own axes too: media models
-    # are not chat models and belong to no terminal, so they short-circuit
-    # exactly like aux does.
-    if args and args[0].lower() in ("image", "video"):
-        _cmd_model_media(args[0].lower(), args[1:], session)
         return
     # The auto model's preferences: not a terminal's model either, so the same
     # short-circuit. Not named `auto` — `/model auto` selects the auto model.
@@ -18451,14 +18453,28 @@ def _cmd_memory(parts: list) -> None:
         console.print("[yellow]Usage: /memory \\[global|local|persistent|project|show <id|name>][/yellow]")
 
 
+def _require_storage_mcp_enabled(profile=None) -> None:
+    """Raise SharedStorageError when the official Storage MCP is disabled."""
+    import shared_storage
+
+    active = profile if profile is not None else get_backend_profile()
+    if getattr(active, "sends_laintas_credentials", False):
+        if not _get_mcp_mod().is_server_enabled("storage"):
+            raise shared_storage.SharedStorageError(
+                "Laintas Storage MCP is disabled. Open /mcp (or run /mcp enable storage) to turn it on."
+            )
+
+
 def _shared_storage_client(session: dict):
     """Build a shared-storage client, or explain why we can't."""
     import shared_storage
 
+    profile = get_backend_profile()
+    _require_storage_mcp_enabled(profile)
     if not session.get("userId"):
         raise shared_storage.SharedStorageError(
             "Not signed in. Run /login — shared storage is per Laintas account.")
-    return shared_storage.SharedStorage(get_backend_profile(), session)
+    return shared_storage.SharedStorage(profile, session)
 
 
 def _shared_print_usage(usage) -> None:
@@ -18525,7 +18541,7 @@ def _cmd_shared(parts: list, session: dict) -> None:
 
     The same storage Helpwow mounts as its "Laintas Storage" cloud folder, so
     this is how a terminal hands work to a Helpwow session and takes it back.
-    Unlike /helpwo --remote, it outlives the process and needs no live link.
+    Unlike a live terminal link, it outlives the process and needs no live link.
     """
     import shared_storage as ss
 
@@ -18662,7 +18678,10 @@ def _cmd_shared(parts: list, session: dict) -> None:
                     return
             with _safe_status("[dim]Deleting…[/dim]"):
                 removed = client.remove(target)
-            console.print(f"[green]Deleted {escape(target)} ({removed} objects).[/green]")
+            if removed is None:
+                console.print(f"[yellow]Deletion queued for {escape(target)}. Refresh to check progress.[/yellow]")
+            else:
+                console.print(f"[green]Deleted {escape(target)} ({removed} objects).[/green]")
             return
 
         if sub == "mkdir":
@@ -20485,11 +20504,11 @@ def _cmd_evolve(raw_args: str, parts: list, session: dict) -> None:
             branch = evolution_lab.read_branch(branch["id"]) or branch
         console.print(Panel(
             f"[bold]Evolution Lab branch created[/bold]\n\n"
-            f"Branch: [cyan]{branch['id']}[/cyan]\n"
-            f"Intent: [bold]{branch.get('intent')}[/bold]\n"
-            f"Status: [bold]{branch.get('status')}[/bold]\n"
-            f"Idea: {branch.get('description')}\n"
-            + (f"Worker: [cyan]{worker}[/cyan]" if worker else
+            f"Branch: [cyan]{escape(str(branch['id']))}[/cyan]\n"
+            f"Intent: [bold]{escape(str(branch.get('intent') or ''))}[/bold]\n"
+            f"Status: [bold]{escape(str(branch.get('status') or ''))}[/bold]\n"
+            f"Idea: {escape(str(branch.get('description') or ''))}\n"
+            + (f"Worker: [cyan]{escape(str(worker))}[/cyan]" if worker else
                "[yellow]Snapshot saved; no active parent agent was available.[/yellow]"),
             title="Evolution Lab", border_style="cyan",
         ))
@@ -20534,7 +20553,7 @@ def _cmd_evolve(raw_args: str, parts: list, session: dict) -> None:
             console.print("[dim]Branch selection cancelled.[/dim]")
         else:
             ok, message = evolution_lab.set_active_branch(branch_id)
-            console.print(f"[{'green' if ok else 'red'}]{message}[/{'green' if ok else 'red'}]")
+            console.print(f"[{'green' if ok else 'red'}]{escape(message)}[/{'green' if ok else 'red'}]")
     elif sub == "chat":
         branch = evolution_lab.read_branch()
         feedback = _decode_text_arg(evolve_args_raw) if evolve_args_raw else ""
@@ -20551,9 +20570,11 @@ def _cmd_evolve(raw_args: str, parts: list, session: dict) -> None:
             console.print("[dim]No Evolution Lab candidates.[/dim]")
         for candidate in candidates:
             console.print(
-                f"  [cyan]{candidate.get('id')}[/cyan] "
-                f"[{candidate.get('intent')}] [dim]{candidate.get('status')}[/dim] "
-                f"— {candidate.get('target_type')}:{candidate.get('name')}")
+                f"  [cyan]{escape(str(candidate.get('id') or ''))}[/cyan] "
+                f"\\[{escape(str(candidate.get('intent') or ''))}] "
+                f"[dim]{escape(str(candidate.get('status') or ''))}[/dim] "
+                f"— {escape(str(candidate.get('target_type') or ''))}:"
+                f"{escape(str(candidate.get('name') or ''))}")
     elif sub == "review":
         candidate_id = parts[2] if len(parts) > 2 else evolution_lab.active_candidate_id()
         candidate = evolution_lab.read_candidate(candidate_id)
@@ -20566,14 +20587,17 @@ def _cmd_evolve(raw_args: str, parts: list, session: dict) -> None:
             runs = candidate.get("test_runs") or []
             report = json.dumps(runs[-1].get("report"), ensure_ascii=False, indent=2) \
                 if runs else "(not tested)"
-            _print_long_panel(
+            body = (
                 f"Candidate: {candidate.get('id')}\n"
                 f"Intent: {candidate.get('intent')}\n"
                 f"Target: {candidate.get('target_type')}:{candidate.get('name')}\n"
                 f"SHA-256: {candidate.get('candidate_sha256')}\n"
                 f"Dependencies: {candidate.get('dependencies') or '(none)'}\n\n"
                 f"Description\n{candidate.get('description', '')}\n\n"
-                f"Files\n{files}\n\nLatest test\n{report}",
+                f"Files\n{files}\n\nLatest test\n{report}"
+            )
+            _print_long_panel(
+                escape(body),
                 title="Evolution Candidate", border_style="blue")
     elif sub == "test":
         candidate_id = parts[2] if len(parts) > 2 else evolution_lab.active_candidate_id()
@@ -20582,9 +20606,13 @@ def _cmd_evolve(raw_args: str, parts: list, session: dict) -> None:
         else:
             ok, message, run = evolution_lab.test_candidate(candidate_id)
             detail = json.dumps((run or {}).get("report"), ensure_ascii=False, indent=2)
-            console.print(Panel(detail, title=message,
+            console.print(Panel(Text(detail), title=escape(message),
                                 border_style="green" if ok else "red"))
     elif sub == "activate":
+        unknown_flags = [item for item in parts[2:] if item.startswith("-") and item != "--force"]
+        if unknown_flags:
+            console.print("[yellow]Usage: /evolve activate \\[candidate-id] \\[--force][/yellow]")
+            return
         candidate_id = next((item for item in parts[2:] if item != "--force"), None)
         candidate_id = candidate_id or evolution_lab.active_candidate_id()
         candidate = evolution_lab.read_candidate(candidate_id)
@@ -20605,7 +20633,7 @@ def _cmd_evolve(raw_args: str, parts: list, session: dict) -> None:
             else:
                 ok, message = evolution_lab.activate_candidate(
                     candidate_id, runtime=runtime, force="--force" in parts[2:])
-                console.print(f"[{'green' if ok else 'red'}]{message}[/{'green' if ok else 'red'}]")
+                console.print(f"[{'green' if ok else 'red'}]{escape(message)}[/{'green' if ok else 'red'}]")
     elif sub == "disable":
         extension_name = parts[2] if len(parts) >= 3 else ""
         if not extension_name and sys.stdin.isatty():
@@ -20626,7 +20654,7 @@ def _cmd_evolve(raw_args: str, parts: list, session: dict) -> None:
                 "Disable and unload this extension?", allow_always=False)
             if choice == "yes":
                 ok, message = evolution_lab.disable_extension(extension_name, runtime)
-                console.print(f"[{'green' if ok else 'red'}]{message}[/{'green' if ok else 'red'}]")
+                console.print(f"[{'green' if ok else 'red'}]{escape(message)}[/{'green' if ok else 'red'}]")
     elif sub == "profiles":
         table = Table(title="Evolution profiles")
         for heading in ("Name", "Status", "Extensions"):
@@ -20642,7 +20670,7 @@ def _cmd_evolve(raw_args: str, parts: list, session: dict) -> None:
             console.print("[yellow]Usage: /evolve profile create <name> \\[candidate-id ...][/yellow]")
         else:
             ok, message = evolution_lab.create_profile(parts[3], parts[4:])
-            console.print(f"[{'green' if ok else 'red'}]{message}[/{'green' if ok else 'red'}]")
+            console.print(f"[{'green' if ok else 'red'}]{escape(message)}[/{'green' if ok else 'red'}]")
     elif sub == "use":
         profile_name = parts[2] if len(parts) >= 3 else ""
         if not profile_name and sys.stdin.isatty():
@@ -20663,14 +20691,14 @@ def _cmd_evolve(raw_args: str, parts: list, session: dict) -> None:
                 "Switch extension profile and hot-reload?", allow_always=False)
             if choice == "yes":
                 ok, message = evolution_lab.switch_profile(profile_name, runtime)
-                console.print(f"[{'green' if ok else 'red'}]{message}[/{'green' if ok else 'red'}]")
+                console.print(f"[{'green' if ok else 'red'}]{escape(message)}[/{'green' if ok else 'red'}]")
     elif sub == "rollback":
         choice = _blocking_approval_prompt(
             "Evolution rollback", "Restore the previous feature state.",
             "Roll back and hot-reload now?", allow_always=False)
         if choice == "yes":
             ok, message = evolution_lab.rollback(runtime)
-            console.print(f"[{'green' if ok else 'red'}]{message}[/{'green' if ok else 'red'}]")
+            console.print(f"[{'green' if ok else 'red'}]{escape(message)}[/{'green' if ok else 'red'}]")
     else:
         console.print(
             "[bold]Evolution Lab[/bold]\n"
@@ -21396,17 +21424,25 @@ def _cmd_work(parts: list) -> None:
         console.print("[yellow]Usage: /work \\[status|list|resume <id>|history][/yellow]")
 
 
+_TASK_CHECKLIST_THEME = Theme({
+    "agent": terminal_theme.PALETTES["dark"]["agent_ui"],
+    "error": "bold " + terminal_theme.PALETTES["dark"]["error_strong"],
+    "muted": terminal_theme.PALETTES["dark"]["menu_meta"],
+    "success": terminal_theme.PALETTES["dark"]["accent_bright"],
+    "warning": terminal_theme.PALETTES["dark"]["warning"],
+}, inherit=False)
+
+
 @contextmanager
 def _beta_v1_colors():
     """Render task checklists in the beta v1 palette on every terminal.
 
-    The dark/light text palettes leave these lines alone: named styles come
-    from LAINTAS_THEME and plain ones (``white``) render as written.
+    Plain styles such as ``white`` render as written.
     """
     if terminal_theme.active() == "mono":
         yield
         return
-    with terminal_theme.authored_styles(), console.use_theme(LAINTAS_THEME):
+    with terminal_theme.authored_styles(), console.use_theme(_TASK_CHECKLIST_THEME):
         yield
 
 
@@ -22217,8 +22253,12 @@ def _cmd_debug(parts: list) -> None:
     if len(parts) > 1:
         sub = parts[1].lower()
         if sub == "clear":
-            clear_debug_logs()
-            console.print("[green]Debug log cleared.[/green]")
+            if len(parts) > 2:
+                console.print("[red]Error: /debug clear takes no further arguments[/red]")
+                console.print("Usage: [bold]/debug clear[/bold]")
+            else:
+                clear_debug_logs()
+                console.print("[green]Debug log cleared.[/green]")
         elif len(parts) >= 3 and sub.isdigit():
             # /debug <N> <filename> — save latest N entries to file
             try:
@@ -22235,10 +22275,26 @@ def _cmd_debug(parts: list) -> None:
                     console.print("[yellow]No debug entries to save.[/yellow]")
                 else:
                     filepath = Path(filename).expanduser()
-                    lines = []
+                    _total_cost = sum(
+                        (e.billing.get("costCents") or 0) for e in entries)
+                    lines = [
+                        f"laintas-cli v{__version__} debug export",
+                        f"Exported: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}  "
+                        f"Entries: {len(entries)}  "
+                        f"Total billed: ${_total_cost / 100:.2f}",
+                        "",
+                    ]
                     for i, e in enumerate(entries, 1):
                         lines.append(f"{'='*60}")
                         lines.append(f"Entry #{i}  Loop #{e.loop}  {e.timestamp}  Path: {e.current_path}")
+                        _meta = "  ".join(x for x in (
+                            f"Agent: {e.agent_id}" if e.agent_id else "",
+                            f"Session: {e.session_id}" if e.session_id else "",
+                            f"Model: {e.model}" if e.model else "",
+                            f"Exit: {e.loop_exit_reason}" if e.loop_exit_reason else "",
+                        ) if x)
+                        if _meta:
+                            lines.append(_meta)
                         lines.append(f"{'='*60}")
                         if e.user_input:
                             lines.append(f"\n[User Input]\n{e.user_input[:3000]}")
@@ -22251,7 +22307,17 @@ def _cmd_debug(parts: list) -> None:
                             lines.append(f"\n[Command]\n{e.command}")
                         lines.append(f"\n[Done] {e.done}")
                         if e.error:
-                            lines.append("\n[Error] true")
+                            lines.append(f"\n[Error] {e.error_detail or 'true'}")
+                        if e.tool_calls_log:
+                            lines.append("\n[Tool Log]")
+                            for t in e.tool_calls_log:
+                                lines.append(
+                                    f"- {t.get('name', '?')} ok={t.get('ok')} "
+                                    f"rc={t.get('returncode')} via={t.get('via', '')}")
+                                if t.get("arguments"):
+                                    lines.append(f"  args: {_debug_export_field(t['arguments'], raw=raw_export)}")
+                                if t.get("result"):
+                                    lines.append(f"  result: {_debug_export_field(t['result'], raw=raw_export)}")
                         if e.billing:
                             cost = e.billing.get("costCents") or 0
                             balance = e.billing.get("balanceCents") or 0
@@ -22260,15 +22326,29 @@ def _cmd_debug(parts: list) -> None:
                             lines.append(f"\n[Executed] {e.exec_command}")
                             lines.append(f"[Return Code] {e.exec_returncode}")
                             if e.exec_stdout:
-                                lines.append(f"\n[Stdout]\n{e.exec_stdout}")
+                                _out = e.exec_stdout
+                                if len(_out) > 2000:
+                                    _out = _out[:2000] + "\n…[truncated]"
+                                lines.append(f"\n[Stdout]\n{_out}")
                             if e.exec_stderr:
-                                lines.append(f"\n[Stderr]\n{e.exec_stderr}")
+                                _err = e.exec_stderr
+                                if len(_err) > 2000:
+                                    _err = _err[:2000] + "\n…[truncated]"
+                                lines.append(f"\n[Stderr]\n{_err}")
                         if e.response_raw:
-                            try:
-                                raw_json = json.dumps(e.response_raw, ensure_ascii=False, indent=2)
-                            except Exception:
-                                raw_json = str(e.response_raw)
+                            raw_json = _debug_export_field(e.response_raw, raw=raw_export, indent=2)
                             lines.append(f"\n[Raw Response]\n{raw_json[:2000]}")
+                        lines.append("")
+                    try:
+                        _diags = get_diag_logs()
+                    except Exception:
+                        _diags = []
+                    if _diags:
+                        lines.append(f"{'='*60}")
+                        lines.append("[Diagnostics]")
+                        for d in _diags:
+                            context = _debug_export_field(d.get("ctx") or "", raw=raw_export)
+                            lines.append(f"{d.get('ts', '')}  {d.get('msg', '')}  {context}")
                         lines.append("")
                     try:
                         filepath.parent.mkdir(parents=True, exist_ok=True)
@@ -22288,14 +22368,14 @@ def _cmd_debug(parts: list) -> None:
                             console.print("[dim]Common credential fields were redacted. Use --raw only when necessary.[/dim]")
             except (ValueError, IndexError) as exc:
                 console.print(f"[red]Error: {exc}[/red]")
-                console.print("Usage: [bold]/debug <N> <filename>[/bold]")
+                console.print("Usage: [bold]/debug <count> <filename> \\[--raw][/bold] — export the latest <count> entries")
         else:
             try:
                 idx = int(sub) - 1
                 show_debug_detail(idx)
             except (ValueError, IndexError):
                 console.print(f"[red]Invalid entry number: {sub}[/red]")
-                console.print("Use [bold]/debug[/bold] to browse entries. [bold]/debug <N> <file>[/bold] to save to file.")
+                console.print("Use [bold]/debug[/bold] to browse entries, [bold]/debug <entry#>[/bold] for one entry, [bold]/debug <count> <file>[/bold] to export.")
     else:
         show_debug_browser_interactive()
 
@@ -22590,7 +22670,20 @@ def _cmd_stream(parts: list) -> None:
 
 
 def _cmd_theme(parts: list) -> None:
+    global _prompt_session
     if len(parts) == 1:
+        # Interactive terminal: open the full-screen editor. Anywhere else
+        # (pipes, tests) fall back to printing the current setting.
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            import theme_tui
+            if theme_tui.run_theme_tui():
+                setting = str(get_runtime_config("theme") or "auto")
+                _apply_ui_theme(setting, refresh=True)
+                _restore_typeahead()
+                if _prompt_session is not None:
+                    _prompt_session.style = _build_prompt_style()
+                console.print("[success]Theme updated.[/success]")
+            return
         setting = str(get_runtime_config("theme") or "auto")
         shown = (f"auto ({terminal_theme.active()} terminal)"
                  if setting == "auto" else setting)
@@ -22607,7 +22700,6 @@ def _cmd_theme(parts: list) -> None:
     # Asking again covers a terminal whose colors changed since startup.
     resolved = _apply_ui_theme(name, refresh=True)
     _restore_typeahead()
-    global _prompt_session
     if _prompt_session is not None:
         _prompt_session.style = _build_prompt_style()
     if name == "auto":
@@ -23057,6 +23149,7 @@ def _cmd_fire(parts: list, session: dict, interactive_session) -> bool:
         handle_meta_command._last_chat_history = primary.chat_history
         handle_meta_command._last_existing_session = (
             primary.runtime_session or interactive_session)
+        handle_meta_command._retry_turn_record = None
         handle_meta_command._agent_switch_performed = True
 
     if not unregister_agent(fired_id, delete_persisted=True):
@@ -23222,6 +23315,7 @@ def _cmd_agent(parts: list, session: dict, interactive_session) -> bool:
 
     # Rebind the REPL's runtime locals via handle_meta_command attributes.
     # The main loop picks these up right after handle_meta_command() returns.
+    handle_meta_command._retry_turn_record = None
     handle_meta_command._last_agent_state = agent.state
     handle_meta_command._last_chat_history = agent.chat_history
     handle_meta_command._last_existing_session = agent.runtime_session
@@ -23783,7 +23877,34 @@ def _cmd_abort(parts: list) -> None:
             console.print(f"[red]Agent '{target_id}' not found.[/red]")
 
 
-def _cmd_tools() -> None:
+def show_tools_browser(
+    session: Optional[dict] = None,
+    agent_registry: Optional[AgentRegistry] = None,
+) -> None:
+    """Open the searchable /tools ResourceBrowser TUI."""
+    import resource_tuis
+
+    outcome = resource_tuis.build_tools_browser().run()
+    if outcome.action == "run" and outcome.value:
+        tool_name = str(outcome.value)
+        raw = _safe_input_line(f"JSON parameters for {tool_name} (Enter for {{}}): ")
+        if raw is None:
+            console.print("[dim]Tool invocation cancelled.[/dim]")
+            return
+        _cmd_tool(
+            f"{tool_name} {raw.strip()}".strip(),
+            session if session is not None else {},
+            agent_registry if agent_registry is not None else AgentRegistry(),
+        )
+
+
+def _cmd_tools(
+    session: Optional[dict] = None,
+    agent_registry: Optional[AgentRegistry] = None,
+) -> None:
+    if sys.stdin.isatty():
+        show_tools_browser(session=session, agent_registry=agent_registry)
+        return
     registry = tools_mod.get_registry()
     groups = registry.list_by_source()
     if not groups:
@@ -23796,7 +23917,7 @@ def _cmd_tools() -> None:
             for t in groups[src]:
                 table.add_row(Text(t.name), Text(t.description))
             console.print(table)
-        console.print("[dim]/tool <name> <json> to run a tool; /tool opens the searchable picker.[/dim]")
+        console.print("[dim]/tool <name> <json> to run a tool; /tools opens the interactive browser.[/dim]")
 
 
 def _safe_input_line(prompt: str = "") -> Optional[str]:
@@ -23914,6 +24035,11 @@ def _cmd_tool(raw_args: str, session: dict, agent_registry: AgentRegistry) -> No
                       if agent_registry.agent_id else None,
             cwd=os.getcwd(),
         )
+        if tools_mod.get_registry().get(tool_name) is None:
+            hint = _mcp_missing_tool_hint(tool_name)
+            if hint:
+                console.print(f"[yellow]{escape(hint)}[/yellow]")
+                return
         result = tools_mod.get_registry().invoke(tool_name, params, ctx)
         try:
             console.print(json.dumps(result, ensure_ascii=False, indent=2, default=str), markup=False)
@@ -24073,12 +24199,371 @@ def _warn_mcp_trust_stale(mgr, stale_names: list) -> None:
             "Re-approve each with /mcp trust <name>.[/yellow]")
 
 
+def _mcp_missing_tool_hint(tool_name: str) -> str:
+    """Return an actionable hint when *tool_name* targets an inactive MCP server."""
+    if not isinstance(tool_name, str) or not tool_name.startswith("mcp."):
+        return ""
+    rest = tool_name[4:]
+    server_name, sep, _ = rest.partition(".")
+    if not sep or not server_name:
+        return ""
+    try:
+        mcp_mod = _get_mcp_mod()
+        mgr = mcp_mod.get_manager()
+        cfg = mgr.load_config().get("servers", {}).get(server_name)
+    except Exception:
+        return ""
+    if cfg is None:
+        return (f"MCP server '{server_name}' is not configured. "
+                "Open /mcp to inspect configured servers.")
+    if not cfg.get("enabled", True):
+        return (f"MCP server '{server_name}' is disabled. "
+                f"Open /mcp (or run /mcp enable {server_name}) to turn it on.")
+    if mgr.is_connecting(server_name):
+        return (f"MCP server '{server_name}' is still connecting in the background. "
+                "Try again in a moment or check /mcp.")
+    srv = mgr.servers.get(server_name)
+    if srv is None or srv.status != "up":
+        detail = f" ({srv.last_error})" if (srv and srv.last_error) else ""
+        return (f"MCP server '{server_name}' is not connected{detail}. "
+                f"Open /mcp or run /mcp connect {server_name}.")
+    return ""
+
+
+def _build_mcp_manager_browser(
+    *,
+    initial_key: str = "",
+    input=None,
+    output=None,
+) -> "resource_ui.ResourceBrowser":
+    """Build the full-screen /mcp manager ResourceBrowser."""
+    mcp_mod = _get_mcp_mod()
+    mgr = mcp_mod.get_manager()
+
+    def _server_state(name: str, sc: dict) -> tuple[str, str]:
+        srv = mgr.servers.get(name)
+        enabled = bool(sc.get("enabled", True))
+        if mgr.is_connecting(name):
+            return "connecting…", "class:warning"
+        if srv is not None and srv.status == "up":
+            return "connected", "class:success"
+        if srv is not None and srv.status == "error":
+            return "error", "class:error"
+        if not enabled:
+            return "disabled", "class:muted"
+        if not sc.get("builtin"):
+            trust = trust_store.extension_status("mcp", name, mcp_mod.CONFIG_PATH)
+            if not trust.get("trusted"):
+                return "untrusted", "class:warning"
+        return "offline", "class:muted"
+
+    def load_items() -> list:
+        cfg = mgr.load_config().get("servers", {})
+        groups = tools_mod.get_registry().list_by_source()
+        ordered = sorted(
+            cfg.items(),
+            key=lambda kv: (
+                0 if kv[1].get("builtin") else 1,
+                0 if kv[1].get("enabled", True) else 1,
+                kv[0],
+            ),
+        )
+        items = []
+        for name, sc in ordered:
+            builtin = bool(sc.get("builtin"))
+            transport = "http" if sc.get("transport") == "http" else "stdio"
+            badge = "OFFICIAL" if builtin else transport.upper()
+            status, status_style = _server_state(name, sc)
+            reg_tools = groups.get(f"mcp:{name}", [])
+            endpoint = str(sc.get("url") or sc.get("command") or "?")
+            if reg_tools:
+                subtitle = f"{endpoint}  {symbols.BULLET}  {len(reg_tools)} tool{'s' if len(reg_tools) != 1 else ''}"
+            elif sc.get("integrated_in"):
+                subtitle = f"{endpoint}  {symbols.BULLET}  {sc['integrated_in']}"
+            else:
+                subtitle = endpoint
+            tool_search = " ".join(
+                f"{t.name} {t.description or ''}" for t in reg_tools
+            )
+            items.append(resource_ui.UIItem(
+                key=name,
+                title=name,
+                subtitle=subtitle,
+                badge=badge,
+                status=status,
+                status_style=status_style,
+                payload={"name": name, "config": sc},
+                search_text=(
+                    f"{name} {badge} {status} {endpoint} "
+                    f"{mcp_mod.BUILTIN_SERVER_NOTES.get(name, '')} "
+                    f"{tool_search}"
+                ),
+            ))
+        return items
+
+    def load_detail(item) -> "resource_ui.UIDetail":
+        name = item.key
+        cfg = mgr.load_config().get("servers", {}).get(name) or item.payload.get("config") or {}
+        srv = mgr.servers.get(name)
+        status, _style = _server_state(name, cfg)
+        builtin = bool(cfg.get("builtin"))
+        enabled = bool(cfg.get("enabled", True))
+        transport = "http" if cfg.get("transport") == "http" else "stdio"
+        reg_tools = tools_mod.get_registry().list_by_source().get(f"mcp:{name}", [])
+
+        lines: list = []
+
+        def section(title: str, content: str, kind: str = "text", style: str = ""):
+            if lines:
+                lines.append(resource_ui.UILine(""))
+            lines.append(resource_ui.UILine(title, "class:detail.heading"))
+            if style:
+                for raw_line in (content or "").splitlines() or [""]:
+                    lines.append(resource_ui.UILine(raw_line, style))
+            else:
+                styled = _ui_text_detail("", content or "(none)", kind=kind)
+                lines.extend(styled.lines)
+
+        if builtin:
+            trust_text = "built-in official (no approval required)"
+        else:
+            tr = trust_store.extension_status("mcp", name, mcp_mod.CONFIG_PATH)
+            trust_text = (
+                f"trusted ({str(tr.get('sha256') or '')[:12]}…)"
+                if tr.get("trusted")
+                else f"not trusted ({tr.get('reason') or 'review required'}) — press t to trust"
+            )
+
+        if not builtin and name in mcp_mod.BUILTIN_SERVERS():
+            trust_text += f"\nRename this server in mcp.json to restore the official {name} service."
+        endpoint_line = (
+            f"URL:          {cfg.get('url', '?')}\n"
+            f"Auth:         {cfg.get('auth') or 'none'}"
+            if transport == "http"
+            else (
+                f"Command:      {cfg.get('command', '?')} {' '.join(cfg.get('args') or [])}".strip()
+                + f"\nCWD:          {cfg.get('cwd') or '(inherit)'}"
+            )
+        )
+        overview = (
+            f"Type:         {'Built-in official' if builtin else f'User ({transport})'}\n"
+            f"Enabled:      {'yes' if enabled else 'no'}  (press e or Enter to toggle)\n"
+            f"Status:       {status}\n"
+            f"Trust:        {trust_text}\n"
+            f"{endpoint_line}\n"
+            f"Capabilities: {', '.join(cfg.get('capabilities') or ['core.other'])}\n"
+            f"Timeout:      {cfg.get('call_timeout', mcp_mod.DEFAULT_CALL_TIMEOUT)}s"
+        )
+        section("OVERVIEW", overview)
+
+        note = mcp_mod.BUILTIN_SERVER_NOTES.get(name, "")
+        if note:
+            section("ROLE", note)
+
+        if srv is not None and srv.last_error and srv.status != "up":
+            section("LAST ERROR", str(srv.last_error), style="class:error")
+
+        if reg_tools:
+            tool_blocks = []
+            for tool in reg_tools:
+                props = (tool.schema or {}).get("properties") if isinstance(tool.schema, dict) else None
+                arg_names = ", ".join(props.keys()) if isinstance(props, dict) and props else ""
+                sig = f"{tool.name}({arg_names})"
+                tool_blocks.append(f"{sig}\n  {tool.description or '(no description)'}")
+            section(f"REGISTERED TOOLS · {len(reg_tools)}", "\n\n".join(tool_blocks))
+        else:
+            integrated = str(cfg.get("integrated_in") or "").strip()
+            if not enabled:
+                hint = "Disabled — press e (or Enter) to enable and connect."
+            elif status == "connecting…":
+                hint = "Connecting in the background…"
+            elif status == "untrusted":
+                hint = "Not trusted yet — press t to review and trust, then c to connect."
+            elif integrated and status == "connected":
+                hint = (
+                    f"Integrated into {integrated} (no separate duplicate tool registered "
+                    "so free search engines run first). Press e to disable this fallback."
+                )
+            else:
+                hint = "Not connected — press c to connect."
+            section("REGISTERED TOOLS · 0", hint)
+
+        section(
+            "KEYS",
+            "/          search servers & tools (in detail pane: find text, n/N next/prev)\n"
+            "e / Enter  enable & connect, or disable & disconnect\n"
+            "c          connect / reconnect now (background)\n"
+            "x          disconnect (keep enabled state)\n"
+            "t          review & trust user server\n"
+            "d          remove user server (press twice to confirm)\n"
+            "r          reload all enabled servers (background)\n"
+            f"\nConfig: {mcp_mod.CONFIG_PATH}",
+        )
+
+        subtitle = f"{status}  {symbols.BULLET}  {'official' if builtin else transport}"
+        return resource_ui.UIDetail(
+            title=name,
+            subtitle=subtitle,
+            lines=lines,
+            kind="text",
+        )
+
+    armed_remove = {"key": "", "at": 0.0}
+
+    def toggle_server(item):
+        name = item.key
+        cfg = mgr.load_config().get("servers", {}).get(name) or {}
+        want_enable = not bool(cfg.get("enabled", True))
+        ok, msg, stale = mgr.set_server_enabled(name, want_enable)
+        if not ok:
+            return resource_ui.UIActionResult(
+                message=msg, message_style="class:error", refresh=True)
+        stale_note = f" (re-trust: {', '.join(stale)})" if stale else ""
+        if not want_enable:
+            return resource_ui.UIActionResult(
+                message=f"Disabled '{name}'{stale_note}.",
+                message_style="class:warning",
+                refresh=True,
+            )
+        conn_ok, conn_msg = mgr.connect_async(name)
+        if conn_ok:
+            return resource_ui.UIActionResult(
+                message=f"Enabled '{name}' — {conn_msg}{stale_note}",
+                message_style="class:success",
+                refresh=True,
+            )
+        return resource_ui.UIActionResult(
+            message=f"Enabled '{name}': {conn_msg}{stale_note}",
+            message_style="class:warning",
+            refresh=True,
+        )
+
+    def connect_server(item):
+        name = item.key
+        cfg = mgr.load_config().get("servers", {}).get(name) or {}
+        if not bool(cfg.get("enabled", True)):
+            return resource_ui.UIActionResult(
+                message=f"'{name}' is disabled — press e (or Enter) to enable and connect.",
+                message_style="class:warning",
+            )
+        ok, msg = mgr.connect_async(name)
+        return resource_ui.UIActionResult(
+            message=f"{name}: {msg}",
+            message_style="class:success" if ok else "class:warning",
+            refresh=True,
+        )
+
+    def disconnect_server(item):
+        name = item.key
+        srv = mgr.servers.get(name)
+        if srv is None or srv.status != "up":
+            return resource_ui.UIActionResult(
+                message=f"'{name}' is not connected.",
+                message_style="class:muted",
+            )
+        ok, msg = mgr.disconnect(name)
+        return resource_ui.UIActionResult(
+            message=f"{name}: {msg}",
+            message_style="class:warning" if ok else "class:muted",
+            refresh=True,
+        )
+
+    def trust_server(item):
+        name = item.key
+        cfg = mgr.load_config().get("servers", {}).get(name) or {}
+        if cfg.get("builtin"):
+            return resource_ui.UIActionResult(
+                message=f"'{name}' is a built-in server and needs no trust approval.",
+                message_style="class:muted",
+            )
+        return resource_ui.UIActionResult(close=True, value=name)
+
+    def remove_server(item):
+        name = item.key
+        cfg = mgr.load_config().get("servers", {}).get(name) or {}
+        if cfg.get("builtin"):
+            return resource_ui.UIActionResult(
+                message=f"'{name}' is built-in and cannot be removed; press e to disable it.",
+                message_style="class:warning",
+            )
+        now = time.monotonic()
+        if armed_remove["key"] != name or now - armed_remove["at"] > 4.0:
+            armed_remove.update(key=name, at=now)
+            return resource_ui.UIActionResult(
+                message=f"Press d again within 4s to remove '{name}' from mcp.json.",
+                message_style="class:warning",
+            )
+        armed_remove.update(key="", at=0.0)
+        ok, msg, stale = mgr.remove_server(name)
+        stale_note = f" (re-trust: {', '.join(stale)})" if stale else ""
+        return resource_ui.UIActionResult(
+            message=f"{msg}{stale_note}",
+            message_style="class:success" if ok else "class:error",
+            refresh=True,
+        )
+
+    def reload_all(_item):
+        mgr.reload_async()
+        return resource_ui.UIActionResult(
+            message="Reloading enabled MCP servers in the background…",
+            message_style="class:success",
+            refresh=True,
+        )
+
+    def _primary_label(item) -> str:
+        if item is None:
+            return "Toggle"
+        sc = (item.payload or {}).get("config") or {}
+        return "Disable" if bool(sc.get("enabled", True)) else "Enable"
+
+    return resource_ui.ResourceBrowser(
+        title="MCP Servers",
+        load_items=load_items,
+        load_detail=load_detail,
+        actions=[
+            resource_ui.UIAction("e", "toggle", "Enable/Disable", toggle_server),
+            resource_ui.UIAction("c", "connect", "Connect", connect_server),
+            resource_ui.UIAction("x", "disconnect", "Disconnect", disconnect_server),
+            resource_ui.UIAction("t", "trust", "Trust", trust_server),
+            resource_ui.UIAction("d", "remove", "Remove", remove_server, "class:error"),
+            resource_ui.UIAction("r", "reload", "Reload", reload_all, allow_empty=True),
+        ],
+        primary_action="toggle",
+        primary_label=_primary_label,
+        searchable=True,
+        refresh_interval=0.5,
+        initial_key=initial_key,
+        presentation="operations",
+        pane_labels=("MCP SERVERS", "STATUS & TOOLS"),
+        empty_message="No MCP servers configured. Run /mcp init to create a template.",
+        input=input,
+        output=output,
+    )
+
+
+def show_mcp_manager(*, initial_key: str = "") -> None:
+    """Open the interactive /mcp manager TUI (loops cleanly across trust prompts)."""
+    key = initial_key
+    while True:
+        outcome = _build_mcp_manager_browser(initial_key=key).run()
+        if outcome.action == "trust" and outcome.item is not None:
+            server_name = outcome.item.key
+            _cmd_mcp(["/mcp", "trust", server_name])
+            key = server_name
+            continue
+        return
+
+
 def _cmd_mcp(parts: list) -> bool:
-    if not _get_mcp_mod().MCP_AVAILABLE:
-        console.print(f"[yellow]mcp SDK not installed: {_get_mcp_mod().MCP_IMPORT_ERROR}[/yellow]")
-        console.print("[dim]Install with:  pip install mcp[/dim]")
-        return False
-    sub = (parts[1].lower() if len(parts) > 1 else "list")
+    if len(parts) <= 1:
+        sub = "manager" if sys.stdin.isatty() else "list"
+    else:
+        sub = parts[1].lower()
+    if sub == "manager":
+        if sys.stdin.isatty():
+            show_mcp_manager()
+            return False
+        sub = "list"
     mgr = _get_mcp_mod().get_manager()
 
     def _pick_mcp_server(title: str, predicate=None) -> str:
@@ -24091,12 +24576,15 @@ def _cmd_mcp(parts: list) -> bool:
             label=lambda item: item[0],
             description=lambda item: (
                 f"{(mgr.servers.get(item[0]).status if mgr.servers.get(item[0]) else 'offline')}"
-                f" {symbols.BULLET} {item[1].get('command', '?')}"),
+                f" {symbols.BULLET} {item[1].get('command') or item[1].get('url', '?')}"),
             search=True,
         )
         return chosen[0] if chosen else ""
 
     if sub == "list":
+        if not _get_mcp_mod().MCP_AVAILABLE:
+            console.print("[yellow]mcp SDK not installed. Local adapters are available.[/yellow]")
+            console.print("[dim]For remote servers, run pip install mcp[/dim]")
         cfg = mgr.load_config().get("servers", {})
         if not cfg:
             console.print(f"[dim]No servers in {_get_mcp_mod().CONFIG_PATH}[/dim]")
@@ -24114,12 +24602,12 @@ def _cmd_mcp(parts: list) -> bool:
                 else:
                     status = str(srv.status)
                     style = "green" if srv.status == "up" else "yellow"
-                cmd_str = sc.get("command", "?")
+                cmd_str = sc.get("command") or sc.get("url", "?")
                 table.add_row(Text(name), Text(status.strip("()"), style=style),
                               str(len(srv.tools)) if srv else "0", Text(str(cmd_str)),
                               Text(srv.last_error if srv and srv.last_error and srv.status != "up" else "—"))
             console.print(table)
-            console.print("[dim]/mcp connect <name> to connect; /mcp tools <name> to inspect tools.[/dim]")
+            console.print("[dim]/mcp to open the interactive manager; /mcp enable <name> & /mcp connect <name> to activate.[/dim]")
     elif sub in ("trust", "revoke"):
         server_name = parts[2] if len(parts) >= 3 else ""
         if not server_name and sys.stdin.isatty():
@@ -24204,12 +24692,15 @@ def _cmd_mcp(parts: list) -> bool:
             server_name = _pick_mcp_server(f"{sub.title()} MCP Server")
         if not server_name:
             console.print("[dim]MCP server selection cancelled.[/dim]")
-        elif server_name not in mgr.load_raw_config().get("servers", {}):
+        elif server_name not in mgr.load_config().get("servers", {}):
             console.print(f"[red]Unknown MCP server: {server_name}[/red]")
+        elif sub == "remove" and mgr.load_config()["servers"].get(server_name, {}).get("builtin"):
+            console.print(f"[yellow]{server_name} is a built-in server and cannot be removed; "
+                          f"use /mcp disable {server_name} to switch it off.[/yellow]")
         elif sub == "remove":
             approved = "--yes" in parts[3:]
             if not approved and sys.stdin.isatty():
-                server_cfg = mgr.load_raw_config()["servers"][server_name]
+                server_cfg = mgr.load_config()["servers"].get(server_name, {})
                 argv = [server_cfg.get("command")] + list(server_cfg.get("args") or [])
                 approved = _blocking_approval_prompt(
                     "Remove MCP server",
@@ -24233,9 +24724,14 @@ def _cmd_mcp(parts: list) -> bool:
             if ok and stale:
                 _warn_mcp_trust_stale(mgr, stale)
             if ok and sub == "enable":
-                console.print(f"[dim]If its trust approval went stale with the "
-                              f"config change, run /mcp trust {server_name} "
-                              f"before /mcp connect {server_name}.[/dim]")
+                if mgr.load_config()["servers"].get(server_name, {}).get("builtin"):
+                    console.print(
+                        f"[dim]Built-in server enabled. Run /mcp connect {server_name} "
+                        "to connect it now.[/dim]")
+                else:
+                    console.print(f"[dim]If its trust approval went stale with the "
+                                  f"config change, run /mcp trust {server_name} "
+                                  f"before /mcp connect {server_name}.[/dim]")
     elif sub == "reload":
         results = mgr.reload()
         for n, ok, m in results:
@@ -24253,7 +24749,7 @@ def _cmd_mcp(parts: list) -> bool:
     elif sub == "config":
         console.print(str(_get_mcp_mod().CONFIG_PATH))
     else:
-        console.print("[yellow]Usage: /mcp {list|trust <n>|revoke <n>|connect <n>|disconnect <n>|reload|tools <n>|init|config|remove <n>|disable <n>|enable <n>}[/yellow]")
+        console.print("[yellow]Usage: /mcp [manager|list|trust <n>|revoke <n>|connect <n>|disconnect <n>|reload|tools <n>|init|config|remove <n>|disable <n>|enable <n>][/yellow]")
 
     return False
 
@@ -24282,87 +24778,56 @@ def _app_label(app: str) -> str:
     return app
 
 
-_APP_STATUS_CACHE: dict = {"at": 0.0, "urls": {}}
+def _post_app_notice(app: str, runtime: dict, *, cwd: str | None = None) -> None:
+    """File one internal session message about an app's lifecycle.
 
-
-def _running_app_status_line() -> str:
-    """One quiet status line for running web apps, shown on the prompt.
-
-    Caches manifest/runtime URL lookups for 2s so redrawing the prompt never
-    rescans manifests on disk on every keystroke or Enter.
+    Posted to the session inbox (startup_mail) under the internal key
+    ``app:<name>`` — never an ``official:`` Laintas message. The digest is
+    stable per state, so once the user has read the notice, restarting the
+    same app (even on a fresh ephemeral port, which changes the text) does
+    not light the L> mark again: the notice is delivered once. A different
+    failure carries a different digest and does arrive. The default title
+    is the text the prompt's old per-prompt status line used to show.
     """
-    if not _APP_LAUNCHES and not any(
-            getattr(t, "kind", "") == "app" for t in get_all_terminals()):
-        return ""
-    parts = []
-    seen = set()
-    now = time.monotonic()
-    use_cache = (now - float(_APP_STATUS_CACHE.get("at") or 0.0)) < 2.0
-    cached_urls = _APP_STATUS_CACHE["urls"] if use_cache else {}
-    fresh_urls = {}
     try:
-        import app_host
-
-        def _url_for(app: str, launch=None) -> str:
-            if app in cached_urls:
-                fresh_urls[app] = cached_urls[app]
-                return cached_urls[app]
-            launch = launch or _APP_LAUNCHES.get(app) or {}
-            url = str(launch.get("app_url") or "").strip()
-            if not url and launch.get("state_dir"):
-                try:
-                    runtime = app_host.read_runtime(launch["state_dir"]) or {}
-                    url = str(runtime.get("app_url") or "").strip()
-                except Exception:
-                    url = ""
-            if not url:
-                try:
-                    manifest = app_host.discover_manifests(os.getcwd())[0].get(app)
-                    url = str(getattr(manifest, "app_url", "") or "").strip()
-                except Exception:
-                    url = ""
-            if url:
-                launch["app_url"] = url
-            fresh_urls[app] = url
-            return url
-
-        def _add(app: str, url: str, ready: bool) -> None:
-            if not app or app in seen or not ready:
+        status = runtime.get("status")
+        if status == "ready":
+            if runtime.get("mode") != "app":
                 return
-            seen.add(app)
-            url = str(url or "").strip()
-            parts.append(f"{app}: running · {url}" if url else f"{app}: running")
-
-        for app, launch in list(_APP_LAUNCHES.items()):
-            url = _url_for(app, launch)
-            ready = bool(url)
-            if not ready and launch.get("state_dir"):
-                try:
-                    runtime = app_host.read_runtime(launch["state_dir"]) or {}
-                    ready = str(runtime.get("status") or "") == "ready"
-                except Exception:
-                    ready = False
-            if not ready:
-                term = get_terminal(app)
-                ready = bool(term is not None and getattr(term, "session", None)
-                             and term.session.is_alive())
-            _add(app, url, ready)
-
-        for term in get_all_terminals():
-            if getattr(term, "kind", "") != "app":
-                continue
-            session = getattr(term, "session", None)
-            if session is None or (hasattr(session, "is_alive") and not session.is_alive()):
-                continue
-            app = getattr(term, "app_name", None) or term.name
-            _add(app, _url_for(app), True)
-
-        if not use_cache:
-            _APP_STATUS_CACHE["at"] = now
-            _APP_STATUS_CACHE["urls"] = fresh_urls
+            url = str(runtime.get("app_url") or runtime.get("url") or "")
+            title = f"{app}: running \u00b7 {url}" if url else f"{app}: running"
+            body_lines = []
+            try:
+                import app_host
+                manifest = app_host.discover_manifests(cwd or os.getcwd())[0].get(app)
+                description = str(getattr(manifest, "description", "") or "").strip()
+                if description:
+                    body_lines.append(description)
+            except Exception:
+                pass
+            if runtime.get("app_url"):
+                body_lines.append(f"Project URL: {runtime['app_url']}")
+            if runtime.get("url"):
+                body_lines.append(f"Bridge API: {runtime['url']}")
+            if runtime.get("log"):
+                body_lines.append(f"App log: {runtime['log']}")
+            startup_mail.post(
+                f"app:{app}", title, "\n".join(body_lines),
+                action=(f"It has its own agent and its own conversation. "
+                        f"/t opens the terminal list; /app stop {app} closes it."),
+                level="good", digest=f"app:{app}:running")
+        elif status in ("error", "exited"):
+            message = str(runtime.get("message")
+                          or runtime.get("output_tail")
+                          or "unknown error").strip()
+            tag = hashlib.sha256(
+                message.encode("utf-8", "replace")).hexdigest()[:12]
+            startup_mail.post(
+                f"app:{app}", f"{app}: failed to start", message,
+                action=f"/t to look at the sub-terminal; /app start {app} retries it.",
+                level="alert", digest=f"app:{app}:error:{tag}")
     except Exception:
-        return ""
-    return "   ".join(parts)
+        pass
 
 
 def _app_log_text(app: str, *, lines: int = 80) -> str:
@@ -24405,6 +24870,7 @@ def _app_log_text(app: str, *, lines: int = 80) -> str:
 
 def _report_app_runtime(app: str, runtime: dict, *, open_url: bool) -> None:
     """Tell the main terminal how an app sub-terminal's startup went."""
+    _post_app_notice(app, runtime)
     label = _app_label(app)
     status = runtime.get("status")
     if status == "ready":
@@ -24488,9 +24954,11 @@ def _create_restored_terminal_session(record: dict, agent_registry=None):
             remote_cli=record.get("ssh_remote_cli") or "laintas-cli",
         )
         invitation = launch["invitation"]
-        sub = SubTerminalSession(launch["command"], use_tmux=False)
+        sub = None
         try:
+            sub = SubTerminalSession(launch["command"], use_tmux=False)
             sub.start()
+            terminal_persistence.deliver_ssh_bootstrap(sub, launch)
             time.sleep(0.1)
             if not sub.is_alive():
                 raise RuntimeError(f"SSH CLI terminal '{name}' exited during restore")
@@ -24549,6 +25017,14 @@ def _create_restored_terminal_session(record: dict, agent_registry=None):
             record.get("name") or app, app, directory, state, {},
             remote_parent_id=parent, cwd=last_cwd, register=False)
         _APP_LAUNCHES[app] = {"state_dir": directory, "launch_id": launch_id}
+
+        def _notify_when_ready() -> None:
+            runtime = _wait_for_app_runtime(directory, launch_id, sub)
+            if _APP_LAUNCHES.get(app, {}).get("launch_id") == launch_id:
+                _post_app_notice(app, runtime, cwd=last_cwd)
+
+        threading.Thread(target=_notify_when_ready, daemon=True,
+                         name=f"app-restore-{app}").start()
         return sub
     if kind == terminal_persistence.KIND_NESTED_CLI:
         parent = None
@@ -24735,6 +25211,13 @@ def _launch_app_from_flag(name: str, agent_registry: Optional[AgentRegistry]) ->
                           display_cmd=existing.command)
 
 
+def _wait_for_app_runtime(directory, launch_id, sub) -> dict:
+    runtime = app_host.wait_runtime(directory, launch_id, timeout=90.0, alive=sub.is_alive)
+    if runtime.get("status") == "exited":
+        runtime.update(_subterminal_exit_details(sub))
+    return runtime
+
+
 def _launch_app_subterminal(app: str, *, persistent: bool, options: dict,
                             agent_registry: Optional[AgentRegistry],
                             open_url: bool, wait: bool = False) -> Optional[dict]:
@@ -24791,10 +25274,7 @@ def _launch_app_subterminal(app: str, *, persistent: bool, options: dict,
         f"…[/dim]")
 
     def _await() -> dict:
-        runtime = app_host.wait_runtime(directory, launch_id, timeout=90.0,
-                                        alive=sub.is_alive)
-        if runtime.get("status") == "exited":
-            runtime.update(_subterminal_exit_details(sub))
+        runtime = _wait_for_app_runtime(directory, launch_id, sub)
         _report_app_runtime(app, runtime, open_url=open_url)
         return runtime
 
@@ -25324,15 +25804,63 @@ def _cmd_app_marketplace(sub: str, rest: list) -> None:
         return
 
 
+def show_app_manager(agent_registry: AgentRegistry, *, initial_key: str = "") -> None:
+    """Open the interactive /app manager + marketplace TUI."""
+    import resource_tuis
+
+    key = initial_key
+    while True:
+        outcome = resource_tuis.build_app_browser(
+            cwd=os.getcwd(),
+            get_terminal=get_terminal,
+            get_log_text=_app_log_text,
+            stop_app=_close_app_subterminal,
+            app_launches=_APP_LAUNCHES,
+            initial_key=key,
+        ).run()
+        if not isinstance(outcome.value, tuple) or len(outcome.value) != 2:
+            return
+        act, target = outcome.value
+        if act == "trust":
+            _cmd_app(["/app", "trust", target], agent_registry)
+            key = target
+            continue
+        if act == "install":
+            _cmd_app(["/app", "install", target], agent_registry)
+            key = target.split("/")[-1]
+            continue
+        if act == "start":
+            _cmd_app(["/app", "start", target], agent_registry)
+            return
+        if act == "enter":
+            term = get_terminal(target)
+            if term is not None and term.session is not None and term.session.is_alive():
+                console.print(
+                    f"[dim]Entering {escape(target)}. Esc or exit returns to /app.[/dim]")
+                enter_session(term.session, display_name=term.name,
+                              display_cmd=term.command)
+            key = target
+            continue
+        return
+
+
 def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
-    """/app list | available | search | install | remove | start | stop | trust | revoke | log
+    """/app [manager|list|available|search|install|remove|start|stop|trust|revoke|log]
 
     Any application described by a manifest (bundled com, ~/.laintas/apps/*.json,
     or the project's .laintas/apps/*.json) runs the way Helpwow does: in its
-    own sub-terminal, with its own agent. Helpwow itself is not one of them —
-    it has /helpwo. `laintas-cli --launch-app com` starts com directly.
+    own sub-terminal, with its own agent. Helpwow itself is not one of them.
+    `laintas-cli --launch-app com` starts com directly.
     """
-    sub = parts[1].lower() if len(parts) >= 2 else "list"
+    if len(parts) < 2:
+        sub = "manager" if sys.stdin.isatty() else "list"
+    else:
+        sub = parts[1].lower()
+    if sub == "manager":
+        if sys.stdin.isatty():
+            show_app_manager(agent_registry)
+            return
+        sub = "list"
     rest = parts[2:]
     name = rest[0] if rest else ""
     manifests, problems = app_host.discover_manifests(os.getcwd())
@@ -25690,6 +26218,8 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
             try:
                 sub = SubTerminalSession(lain_cmd, use_tmux=False)
                 sub.start()
+                if want_ssh_cli:
+                    _tp.deliver_ssh_bootstrap(sub, launch)
                 time.sleep(0.1)
                 if not sub.is_alive():
                     raise RuntimeError("Terminal did not start")
@@ -25728,9 +26258,15 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                         term_info.link_creation_id = invitation["id"]
             except BaseException as exc:
                 if sub is not None:
-                    sub.close()
+                    try:
+                        sub.close()
+                    except Exception:
+                        pass
                 if service is not None:
-                    service.release(name)
+                    try:
+                        service.release(name)
+                    except Exception:
+                        pass
                 if isinstance(exc, (KeyboardInterrupt, SystemExit)):
                     raise
                 console.print(
@@ -26358,6 +26894,21 @@ def _web_cookies(parts: list) -> None:
 _WEB_SUBCOMMANDS = ("status", "engines", "test", "try", "cookies")
 
 
+def show_web_browser(*, initial_key: str = "") -> None:
+    """Open the interactive /web diagnostics, probe, and cookie-jar TUI."""
+    ws, err = _web_modules()
+    if ws is None:
+        console.print(f"[red]{err}[/red]")
+        return
+    import resource_tuis
+
+    resource_tuis.build_web_browser(
+        ws_module=ws,
+        get_config=get_runtime_config,
+        initial_key=initial_key,
+    ).run()
+
+
 def _cmd_web(parts: list) -> None:
     sub = parts[1].lower() if len(parts) > 1 else ""
     # /search is the alias people reach for first: anything that is not a
@@ -26365,6 +26916,9 @@ def _cmd_web(parts: list) -> None:
     # directly, so "/search python asyncio" works without the "try" word.
     if parts[0] == "/search" and sub and sub not in _WEB_SUBCOMMANDS:
         _web_try(["/web", "try", *parts[1:]])
+        return
+    if not sub and sys.stdin.isatty():
+        show_web_browser()
         return
     if sub in ("", "status"):
         _web_status()
@@ -26635,6 +27189,7 @@ def _cmd_continue(session: dict, agent_registry: AgentRegistry) -> bool:
             if agent_registry.agent_id:
                 agent_registry._push_events(events)
 
+    handle_meta_command._retry_turn_record = None
     _prev_state.pop("_max_loops_exhausted", None)
     _prev_state.pop("_exhaustion_loop_count", None)
 
@@ -26686,6 +27241,439 @@ def _cmd_continue(session: dict, agent_registry: AgentRegistry) -> bool:
         except Exception:
             pass
 
+    return False
+
+
+# ── /retry: revert the last turn and re-run it ─────────────────────────
+# Revert only changes attributable to the foreground turn. The checkpoint
+# alone cannot distinguish the user's edits from the agent's edits.
+
+def _parse_retry_args(raw_args: str) -> tuple:
+    """Split /retry arguments into (drop, new_prompt).
+
+    Only a leading --drop is special; everything after it (or the whole
+    argument string when there is no flag) is the corrected prompt,
+    verbatim. Pure, so tests can pin the grammar.
+    """
+    text = (raw_args or "").strip()
+    drop = False
+    if (text == "--drop" or text.startswith("--drop ")
+            or text.startswith("--drop\t")):
+        drop = True
+        text = text[len("--drop"):].strip()
+    return drop, text
+
+
+def _retry_history_digest(messages):
+    """Detect in-place message edits as well as replacements and appends."""
+    try:
+        data = json.dumps(messages, separators=(",", ":"), default=str)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return hashlib.sha256(data.encode()).digest()
+
+
+def _retry_live_session_id():
+    live = getattr(handle_meta_command, "_current_live_session", None) or {}
+    return live.get("session_id") or live.get("id")
+
+
+def _begin_retry_turn_record(record_input, agent_state, chat_history, *,
+                             launched_input=None, attempt=1,
+                             via_retry=False) -> dict:
+    """Stash everything /retry needs to undo and re-run this turn.
+
+    Called immediately before a top-level turn launches. ``record_input``
+    is the prompt the turn is accounted to (for a retry re-run that is the
+    corrected prompt, not the whole brief, so a second retry never nests
+    briefs); ``launched_input`` is the exact string handed to the loop.
+    The state copy is best-effort: if the state refuses to deep-copy the
+    record carries None and /retry refuses to change files or history.
+    """
+    history = chat_history if isinstance(chat_history, list) else []
+    history_len = len(history)
+    # The REPL appends this turn's user message to chat_history just
+    # before launching the loop; the rollback must remove that entry too,
+    # so the re-run starts from the exact pre-turn conversation.
+    if (not via_retry and history and isinstance(history[-1], dict)
+            and history[-1].get("role") == "user"
+            and history[-1].get("content") == record_input):
+        history_len -= 1
+    state_copy = None
+    if isinstance(agent_state, dict):
+        try:
+            copyable = {key: value for key, value in agent_state.items()
+                        if not isinstance(value, threading.Thread)}
+            state_copy = copy.deepcopy(copyable)
+        except Exception:
+            state_copy = None
+    from retry_files import TurnFiles
+    record = {
+        "files": TurnFiles(os.getcwd()),
+        "session_id": (agent_state or {}).get("_session_id"),
+        "agent_id": get_current_agent_id(),
+        "account": paths.ACCOUNT_USER_ID,
+        "history": history,
+        "history_prefix": _retry_history_digest(history[:history_len]),
+        "live_session_id": _retry_live_session_id(),
+        "original_input": record_input,
+        "launched_input": (launched_input if launched_input is not None
+                           else record_input),
+        "history_len": history_len,
+        "snapshot_sha": None,
+        "snapshot_pending": False,
+        "run_id": "",
+        "run_ids": [],
+        "agent_state_copy": state_copy,
+        "attempt": int(attempt or 1),
+        "via_retry": bool(via_retry),
+    }
+    handle_meta_command._retry_turn_record = record
+    handle_meta_command._retry_attempt_count = record["attempt"]
+    return record
+
+
+def _finish_retry_turn_record(record, state) -> None:
+    """Take run identity and checkpoint from the returned state."""
+    if not isinstance(record, dict) or not isinstance(state, dict):
+        return
+    if not record.get("session_id"):
+        record["session_id"] = state.get("_session_id")
+    sha = state.get("_snapshot_sha")
+    if sha:
+        record["snapshot_sha"] = str(sha)
+    record["snapshot_pending"] = bool(state.get("_snapshot_pending"))
+    run_id = state.get("_run_id")
+    if run_id:
+        record["run_id"] = str(run_id)
+        run_ids = record.setdefault("run_ids", [])
+        if record["run_id"] not in run_ids:
+            run_ids.append(record["run_id"])
+
+
+def _run_recorded_turn(record, deps, prompt, session, state, chat, **kwargs):
+    """Ordinary, plan execution and retry turns share the same handoff."""
+    response = None
+    try:
+        response = _run_agent_loop_with_interrupt(
+            deps, prompt, session, state, chat, retry_record=record, **kwargs)
+        return response
+    finally:
+        _finish_retry_turn_record(record, (response or {}).get("state", state))
+        if not response or response.get("_queued_for_primary") or response.get("exit_reason") == "busy":
+            handle_meta_command._retry_turn_record = None
+
+
+def _seal_retry_history(record, chat):
+    # A compaction or history rewrite during the turn can invalidate the
+    # offset even when the list still contains the same number of entries.
+    prefix = record.get("history_prefix")
+    if prefix and prefix == _retry_history_digest(chat[:record["history_len"]]):
+        record["history_end"] = _retry_history_digest(chat)
+
+
+def _retry_context_matches(record, state, chat):
+    agent = get_current_agent()
+    if agent and agent.status in {"queued", "running", "thinking", "waiting"}:
+        return False
+    return bool(
+        getattr(handle_meta_command, "_retry_turn_record", None) is record
+        and getattr(handle_meta_command, "_last_agent_state", None) is state
+        and getattr(handle_meta_command, "_last_chat_history", None) is chat
+        and record.get("session_id")
+        and state.get("_session_id") == record["session_id"]
+        and _retry_live_session_id() == record["live_session_id"]
+        and record["agent_id"] == get_current_agent_id()
+        and record["account"] == paths.ACCOUNT_USER_ID
+        and Path.cwd().resolve() == record["files"].root
+        and chat is record["history"]
+        and record.get("history_end")
+        and _retry_history_digest(chat) == record["history_end"])
+
+
+def _turn_debug_entries(record) -> list:
+    """The /debug entries belonging to the recorded turn, newest first."""
+    run_ids = [r for r in (record.get("run_ids") or []) if r]
+    if record.get("run_id") and record["run_id"] not in run_ids:
+        run_ids.append(record["run_id"])
+    if not run_ids:
+        return []
+    wanted = set(run_ids)
+    return [entry for entry in get_debug_logs()
+            if str(getattr(entry, "run_id", "") or "") in wanted]
+
+
+def _turn_shell_commands(record) -> list:
+    """Shell commands the turn ran, per /debug, in run order."""
+    commands = []
+    for entry in reversed(_turn_debug_entries(record)):
+        for call in getattr(entry, "tool_calls_log", None) or []:
+            if not isinstance(call, dict):
+                continue
+            if call.get("name") not in ("shell.exec", "terminal.exec"):
+                continue
+            args = call.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    continue
+            command = str(args.get("command") or "").strip() if isinstance(args, dict) else ""
+            if command and command not in commands:
+                commands.append(command)
+    return commands
+
+
+def _summarize_wrong_attempt(record) -> str:
+    """Compact account of the reverted turn for the retry brief.
+
+    Built from the turn's /debug entries: tools used, shell commands run,
+    how the turn ended, and an excerpt of its final reply.
+    """
+    lines = []
+    if record.get("via_retry"):
+        lines.append(
+            "That turn was itself a retry of an earlier reverted attempt.")
+    entries = _turn_debug_entries(record)
+    if not entries:
+        lines.append("No debug record survives for the reverted turn.")
+        return "\n".join(lines)
+    tool_names = []
+    for entry in reversed(entries):  # chronological
+        for call in getattr(entry, "tool_calls_log", None) or []:
+            if not isinstance(call, dict):
+                continue
+            name = str(call.get("name") or "")
+            if name and name not in tool_names:
+                tool_names.append(name)
+    if tool_names:
+        lines.append("Tools used: " + ", ".join(tool_names))
+    for command in _turn_shell_commands(record)[:5]:
+        lines.append(f"Shell command run: {command[:200]}")
+    exit_reason = ""
+    error_detail = ""
+    for entry in entries:
+        if not exit_reason:
+            exit_reason = str(getattr(entry, "loop_exit_reason", "") or "")
+        if not error_detail:
+            error_detail = str(getattr(entry, "error_detail", "") or "")
+    if exit_reason:
+        lines.append(f"How it ended: {exit_reason}")
+    if error_detail:
+        lines.append(f"Error: {error_detail[:300]}")
+    reply = str(getattr(entries[0], "reply", "") or "").strip()
+    if reply:
+        lines.append(f"Final reply excerpt: {reply[:300]}")
+    return "\n".join(lines)
+
+
+def _retry_revert_lines(summary) -> list:
+    """Brief lines describing what the revert did, from a summary dict."""
+    summary = summary or {}
+    lines = []
+    if summary.get("restored"):
+        lines.append("Verified file changes were reverted to the checkpoint "
+                     "recorded before each file's first change.")
+    elif summary.get("attempted"):
+        lines.append("Some file changes may remain. Inspect the working tree.")
+    else:
+        lines.append("No verified file changes were rolled back.")
+    if summary.get("external"):
+        lines.append("Shell or external tool effects were not reverted. "
+                     "Check their current state before repeating them.")
+    for rel in summary.get("trashed") or []:
+        lines.append(
+            f"Created by the wrong attempt and moved to the retry trash: {rel}")
+    for rel in summary.get("kept_unknown") or []:
+        lines.append(
+            "Created during the wrong attempt by an unknown source; left "
+            f"in place and untrusted: {rel}")
+    return lines
+
+
+def _build_retry_brief(record, new_prompt, drop, revert_summary,
+                       wrong_attempt_summary) -> str:
+    """The <retry> context block injected at the head of the re-run.
+
+    Pure text assembly so tests can pin the three modes: with a correction
+    the original prompt is labelled wrong and the new one correct; without
+    one only the previous approach is labelled wrong (the task itself was
+    not the problem); with --drop the original prompt is not shown at all.
+    """
+    attempt = int(record.get("attempt") or 1) + 1
+    lines = [f'<retry attempt="{attempt}">']
+    if drop:
+        lines.append(
+            "The user discarded the previous turn's prompt entirely. Do not try to "
+            "reconstruct or follow that prompt; the only task is the one "
+            "given after this block.")
+    elif new_prompt:
+        lines.append(
+            "The previous attempt at this task was wrong. "
+            "Its prompt and what it did are recorded "
+            "below as the wrong example; the corrected prompt after them "
+            "is the one to follow.")
+        lines.append(
+            f"<wrong_prompt>\n{record.get('original_input') or ''}\n</wrong_prompt>")
+        if wrong_attempt_summary:
+            lines.append(
+                f"<wrong_attempt>\n{wrong_attempt_summary}\n</wrong_attempt>")
+        lines.append(f"<correct_prompt>\n{new_prompt}\n</correct_prompt>")
+        lines.append(
+            "Do not repeat the wrong attempt's approach. Follow the "
+            "correct prompt.")
+    else:
+        lines.append(
+            "The previous attempt at this task used a wrong approach. "
+            "The task itself is unchanged and "
+            "is repeated after this block; choose a different approach "
+            "from the one recorded below.")
+        if wrong_attempt_summary:
+            lines.append(
+                f"<wrong_attempt>\n{wrong_attempt_summary}\n</wrong_attempt>")
+    lines.extend(_retry_revert_lines(revert_summary))
+    lines.append("</retry>")
+    return "\n".join(lines)
+
+
+def _cmd_retry(raw_args: str, session: dict,
+               agent_registry: AgentRegistry) -> bool:
+    """Revert the last turn's changes and re-run the turn.
+
+    The original prompt is labelled the wrong prompt and the correction
+    given here the correct one; with no correction the task is re-run
+    unchanged but the previous approach is labelled wrong; with --drop
+    the original prompt is discarded outright instead of being shown.
+    """
+    drop, new_prompt = _parse_retry_args(raw_args)
+    if drop and not new_prompt:
+        raise SlashCommandUsageError(
+            "Usage: /retry [--drop] [new prompt] "
+            "(--drop discards the old prompt, so it requires a new one)")
+    record = getattr(handle_meta_command, "_retry_turn_record", None)
+    if not record:
+        console.print("[yellow]No previous turn to retry.[/yellow]")
+        return False
+    _current_live = getattr(handle_meta_command, "_current_live_session", None)
+    state = getattr(handle_meta_command, "_last_agent_state", None)
+    chat = getattr(handle_meta_command, "_last_chat_history", None)
+    if state is None or chat is None:
+        console.print("[yellow]No previous turn to retry.[/yellow]")
+        return False
+    deps = getattr(handle_meta_command, "_last_deps", None) or get_loop_deps()
+    run_session = getattr(handle_meta_command, "_last_session", None) or session
+    events_cb = getattr(handle_meta_command, "_last_events_cb", None)
+    existing_session = getattr(
+        handle_meta_command, "_last_existing_session", None)
+    if not events_cb:
+        def events_cb(events: list):
+            if agent_registry.agent_id:
+                agent_registry._push_events(events)
+
+    files = record["files"]
+    if not _retry_context_matches(record, state, chat):
+        console.print("[yellow]The conversation or workspace changed, or the agent is busy. Retry cancelled.[/yellow]")
+        return False
+    if record.get("snapshot_pending") or files.unverified:
+        console.print("[yellow]Cannot verify all file changes. Retry cancelled.[/yellow]")
+        return False
+    try:
+        restored_state = copy.deepcopy(record["agent_state_copy"])
+    except Exception:
+        restored_state = None
+    if not isinstance(restored_state, dict):
+        console.print("[yellow]Pre-turn state unavailable. Retry cancelled.[/yellow]")
+        return False
+
+    wrong_attempt = _summarize_wrong_attempt(record)
+    if files.changes or files.external:
+        body = [f"Revert {len(files.changes)} verified file change(s).",
+                "New files will be saved in the retry trash."]
+        body.extend(str(p.relative_to(files.root)) for p in list(files.changes)[:10])
+        if files.external:
+            body.append("Shell and external effects will remain. Repeating them may cause duplicate changes.")
+            body.extend(f"$ {c[:160]}" for c in _turn_shell_commands(record)[:5])
+        if not sys.stdin.isatty() or _blocking_approval_prompt(
+                "Revert last turn", escape("\n".join(body)),
+                "Revert these files and re-run the turn?", allow_always=False) != "yes":
+            console.print("[dim]Retry cancelled. No changes were reverted.[/dim]")
+            return False
+
+        if not _retry_context_matches(record, state, chat):
+            console.print("[yellow]The session changed during approval. Retry cancelled.[/yellow]")
+            return False
+    try:
+        moved, folder = files.restore(record.get("snapshot_sha"), record.get("run_id"))
+    except (OSError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Retry aborted: {escape(str(exc))}[/red]")
+        return False
+    if folder:
+        console.print(f"[dim]Recovery copies: {escape(str(folder))}[/dim]")
+    revert_summary = {"restored": bool(files.changes), "external": files.external,
+                      "trashed": moved}
+    del chat[record["history_len"]:]
+    state.clear()
+    state.update(restored_state)
+    state["_session_id"] = record["session_id"]
+
+    brief = _build_retry_brief(
+        record, new_prompt, drop, revert_summary, wrong_attempt)
+    if new_prompt:
+        effective_input = brief + "\n\n" + new_prompt
+        record_input = new_prompt
+    else:
+        effective_input = brief + "\n\n" + str(record.get("original_input") or "")
+        record_input = str(record.get("original_input") or "")
+    attempt_no = int(record.get("attempt") or 1) + 1
+    _excerpt = (new_prompt or "same task, new approach")[:80]
+    console.print(
+        f"[green]Retrying turn (attempt {attempt_no}) — correction: "
+        f"{escape(_excerpt)}[/green]")
+
+    # The re-run is a fresh top-level turn, so it gets its own turn
+    # record (stashed before the user entry is appended, mirroring the
+    # REPL) and can itself be retried.
+    _new_record = _begin_retry_turn_record(
+        record_input, state, chat, launched_input=effective_input,
+        attempt=attempt_no, via_retry=True)
+    chat.append({"role": "user", "content": effective_input,
+                 "input_kind": "prompt"})
+    state["_is_retry"] = True
+    state["_retry_of_run_id"] = str(record.get("run_id") or "")
+    response = _run_recorded_turn(
+        _new_record, deps, effective_input, run_session, state, chat,
+        events_cb=events_cb, existing_session=existing_session)
+
+    _continued_state = prepare_state_for_repl(response.get("state", state))
+    if isinstance(state, dict):
+        state.clear()
+        state.update(_continued_state)
+        _continued_state = state
+    handle_meta_command._last_agent_state = _continued_state
+    handle_meta_command._last_chat_history = chat
+    handle_meta_command._last_original_input = effective_input
+    handle_meta_command._last_deps = deps
+    handle_meta_command._last_session = run_session
+    handle_meta_command._last_events_cb = events_cb
+    handle_meta_command._last_existing_session = response.get("session")
+    if response.get("msg") and not response.get("_history_recorded"):
+        chat.append({"role": "assistant", "content": response["msg"]})
+    _seal_retry_history(_new_record, chat)
+    if _current_live:
+        try:
+            updated = session_store.sync_runtime(
+                _current_live, _continued_state, chat,
+                cwd=_current_live.get("cwd") or os.getcwd(),
+                objective=effective_input,
+                last_user_input=effective_input,
+                exit_reason=response.get("exit_reason"),
+                tasks=task_manager.export_active_tasks(
+                    cwd=_current_live.get("cwd") or os.getcwd(),
+                    session_id=str(state.get("_session_id") or "") or None),
+            )
+            handle_meta_command._current_live_session = updated
+        except Exception:
+            pass
     return False
 
 
@@ -27344,7 +28332,20 @@ def _workflow_result(kind: str, result: dict) -> None:
         console.print(Text(message, style="white"))
 
 
+def _workflow_service_command(parts: list) -> bool:
+    if len(parts) < 2 or parts[1].lower() not in ("start", "list", "stop", "build"):
+        return False
+    from workflow_host.commands import execute
+    try:
+        console.print(Text(execute(parts[0][1:].lower(), parts[1].lower(), parts[2:])))
+    except (OSError, ValueError, TypeError) as exc:
+        console.print(Text(str(exc), style="red"))
+    return True
+
+
 def _cmd_hwo(parts: list, session: dict) -> None:
+    if _workflow_service_command(parts):
+        return
     sub = parts[1].lower() if len(parts) > 1 else ""
     current = get_current_agent()
     if sub == "status":
@@ -27427,6 +28428,8 @@ def _cmd_hwo(parts: list, session: dict) -> None:
 
 
 def _cmd_hwg(parts: list, session: dict) -> None:
+    if _workflow_service_command(parts):
+        return
     import hwg_runner
     sub = parts[1].lower() if len(parts) > 1 else "status"
     current = get_current_agent()
@@ -27508,6 +28511,9 @@ def _cmd_hwg(parts: list, session: dict) -> None:
             "msg": (
                 "Usage:\n"
                 "  /hwg <file.hwg>            open the graph viewer\n"
+                "  /hwg build [project]\n"
+                "  /hwg start [project] [--port N]\n"
+                "  /hwg list | stop [port]\n"
                 "  /hwg compile <file.hwg>\n"
                 "  /hwg run <file.hwg>\n"
                 "  /hwg resume <runId> [PASS|FAIL|verdict] [outputs-json]\n"
@@ -27535,13 +28541,41 @@ def _cmd_version(action: str, parts: list) -> None:
         handle_version_command(parts)
 
 
+def show_extensions_manager(mgr, session: dict, *, initial_key: str = "") -> None:
+    """Open the interactive /extensions manager + marketplace TUI."""
+    import resource_tuis
+
+    key = initial_key
+    while True:
+        outcome = resource_tuis.build_extensions_browser(
+            mgr=mgr,
+            observer_health=lambda: extension_runtime.get_runtime().observer_health(),
+            initial_key=key,
+        ).run()
+        if not isinstance(outcome.value, tuple) or len(outcome.value) != 2:
+            return
+        act, target = outcome.value
+        if act == "trust":
+            _cmd_extensions(["/extensions", "trust", target], session)
+            key = target
+            continue
+        if act == "install":
+            _cmd_extensions(["/extensions", "install", target], session)
+            key = target.split("/")[-1]
+            continue
+        return
+
+
 def _cmd_extensions(parts: list, session: dict) -> None:
     """Handle extension installation, publication, and local lifecycle."""
     import extension_manager
     import extension_scanner
 
     args = [str(p) for p in parts[1:]]
-    sub = args[0].lower() if args else "list"
+    if not args:
+        sub = "manager" if sys.stdin.isatty() else "list"
+    else:
+        sub = args[0].lower()
     rest = args[1:]
 
     def _scan_community(staging: Path) -> dict:
@@ -27559,6 +28593,12 @@ def _cmd_extensions(parts: list, session: dict) -> None:
     mgr = extension_manager.ExtensionManager(
         runtime=extension_runtime.get_runtime(), console=console,
         community_scanner=_scan_community, status=_safe_status)
+
+    if sub == "manager":
+        if sys.stdin.isatty():
+            show_extensions_manager(mgr, session)
+            return
+        sub = "list"
 
     if sub == "list":
         entries = mgr.list_installed()
@@ -27673,9 +28713,7 @@ def _cmd_extensions(parts: list, session: dict) -> None:
             console.print("[yellow]Usage: /extensions publish <name>[/yellow]")
             return
         try:
-            import shared_storage
-            storage_client = shared_storage.SharedStorage(
-                get_backend_profile(), session)
+            storage_client = _shared_storage_client(session)
             item = mgr.publish(rest[0], storage_client)
             console.print(
                 f"[green]Published {item.get('id')} v{item.get('version')}.[/green]")
@@ -27944,6 +28982,25 @@ def _build_mailbox_browser(*, input=None,
         return resource_ui.UIActionResult(
             message="Cleared", message_style="class:success", refresh=True)
 
+    def compose_note(_item, _detail, text, _interrupt):
+        """The reader's input strip is a note composer.
+
+        What is typed there goes to this account's own inbox on the same
+        sending path as /messages send — the browser framework's one text
+        input, labelled for the job (the station browser labels its strip
+        "Command" the same way). It runs on the browser's worker thread and
+        answers with only a status line plus a refresh, so the message
+        being read is left exactly as it was; the sync inside
+        _post_self_note is what puts the new note at the top of the list.
+        """
+        title, body = _split_note_text(text)
+        sent, line = _post_self_note(_repl_session or None,
+                                     title=title, body=body)
+        return resource_ui.UIActionResult(
+            message=line,
+            message_style="class:success" if sent else "class:error",
+            refresh=sent)
+
     def open_item(item):
         message = startup_mail.get(item.payload) if item is not None else None
         if message is None:
@@ -27964,7 +29021,10 @@ def _build_mailbox_browser(*, input=None,
             resource_ui.UIAction("o", "open", "Open", open_item),
             resource_ui.UIAction("x", "dismiss", "Dismiss", dismiss,
                                  "class:error"),
-            resource_ui.UIAction("a", "mark-all", "Mark all read", mark_all,
+            # "A", not "a": the browser framework reserves "a" for focusing
+            # the input strip, and binds it after the actions, so an action
+            # on "a" would never fire once a strip exists.
+            resource_ui.UIAction("A", "mark-all", "Mark all read", mark_all,
                                  allow_empty=True),
             resource_ui.UIAction("c", "clear", "Clear all", clear_all,
                                  "class:error", allow_empty=True),
@@ -27974,6 +29034,10 @@ def _build_mailbox_browser(*, input=None,
         pane_labels=("MESSAGES", "CONTENT"),
         initial_key=_mailbox_initial_key,
         empty_message="No messages.",
+        assistant_handler=compose_note,
+        assistant_label="Note",
+        assistant_placeholder="Write a note to your inbox — "
+                              "title :: body, or just the note",
         # Left as None in normal use so the browser takes the real terminal.
         # Tests inject dummies: a prompt_toolkit Application resolves its
         # input at CONSTRUCTION time, so building one headless binds fd 0 and
@@ -28047,6 +29111,58 @@ def _offer_context_import(item, ref, session) -> None:
         console.print("[dim]Open it with /resume to carry on from that context.[/dim]")
 
 
+def _split_note_text(text: str) -> tuple:
+    """One typed note text into its (title, body), one rule for every input.
+
+    "title :: body" splits on the separator; anything else takes its first
+    line as the title and keeps the whole text as the body (a one-line note
+    is title-only). /messages send and the reader's note input share this,
+    so the same words make the same note wherever they are typed.
+    """
+    text = str(text or "").strip()
+    if " :: " in text:
+        title, body = (part.strip() for part in text.split(" :: ", 1))
+        return title, body
+    title = text.splitlines()[0][:120] if text else ""
+    return title, "" if title == text else text
+
+
+def _post_self_note(session, *, title: str, body: str) -> tuple:
+    """Post a note into this account's own Laintas inbox.
+
+    Routes through the official Messages MCP (`mcp.laintas.com/messages`,
+    tool `messages_send`) when a Laintas session token is available, falling
+    back to `POST /api/messages/send` for legacy/custom backends.
+    The recipient is always this account — there is no one else to send to.
+    Returns (sent, user-facing line); each caller presents it its own way.
+    """
+    active_session = session or {}
+    if not (active_session.get("token") or official_messages.auth_args(active_session)):
+        # The reader is built without the live session; the session the
+        # startup sync remembered is the same account, already proven.
+        active_session = official_messages.remembered_session()
+    if not (active_session.get("token") or official_messages.auth_args(active_session)):
+        return False, "Sign in to send a message."
+    sent, line = official_messages.send_note(
+        active_session, LAINTAS_BASE, title=title, body=body, from_label="laintas-cli")
+    if sent:
+        try:
+            official_messages.sync(active_session, LAINTAS_BASE)
+        except Exception:
+            pass
+    return sent, line
+
+
+def _send_self_message(session, *, title: str, body: str) -> None:
+    """The console face of _post_self_note, for /messages send."""
+    sent, line = _post_self_note(session, title=title, body=body)
+    if sent:
+        console.print(f"[green]{line}[/green] "
+                      "[dim]It shows in Helpwow, on laintas.com and here.[/dim]")
+    else:
+        console.print(f"[red]{escape(line)}[/red]")
+
+
 def _cmd_messages(parts: list, session: dict = None) -> None:
     """``/messages`` — the same notices the L> mark holds, from the keyboard.
 
@@ -28106,6 +29222,16 @@ def _cmd_messages(parts: list, session: dict = None) -> None:
         console.print(f"[green]Dismissed {escape(title)}.[/green]")
         return
 
+    if action == "send":
+        text = argument.strip()
+        if not text:
+            raise SlashCommandUsageError(
+                "Usage: /messages send <text>, or "
+                "/messages send <title> :: <text>")
+        title, body = _split_note_text(text)
+        _send_self_message(session, title=title, body=body)
+        return
+
     if action == "clear":
         if not items:
             console.print("[dim]No messages.[/dim]")
@@ -28117,7 +29243,7 @@ def _cmd_messages(parts: list, session: dict = None) -> None:
         return
 
     raise SlashCommandUsageError(
-        "Usage: /messages [list|read <n>|seen|dismiss <n>|clear]")
+        "Usage: /messages [list|read <n>|seen|dismiss <n>|clear|send <text>]")
 
 
 def _show_mailbox() -> None:
@@ -28222,7 +29348,7 @@ def _handle_meta_command_impl(cmd: str, agent_registry: AgentRegistry, session: 
         _cmd_memory(parts)
 
 
-    elif action == "/shared":
+    elif action in ("/shared", "/share"):
         _cmd_shared(parts, session)
 
     elif action == "/prop":
@@ -28329,7 +29455,7 @@ def _handle_meta_command_impl(cmd: str, agent_registry: AgentRegistry, session: 
         _cmd_abort(parts)
 
     elif action == "/tools":
-        _cmd_tools()
+        _cmd_tools(session=session, agent_registry=agent_registry)
 
     elif action == "/tool":
         _cmd_tool(raw_args, session, agent_registry)
@@ -28369,6 +29495,9 @@ def _handle_meta_command_impl(cmd: str, agent_registry: AgentRegistry, session: 
 
     elif action == "/continue":
         return _cmd_continue(session, agent_registry)
+
+    elif action == "/retry":
+        return _cmd_retry(raw_args, session, agent_registry)
 
     elif action == "/told":
         return _cmd_told(parts)
@@ -28603,7 +29732,7 @@ def show_help(command: str = ""):
 
     def _print_group(title: str, rows: list) -> None:
         # Rich grid, not hand-rolled ljust: usage strings vary from "/cwd" to
-        # multi-branch monsters like /helpwo, and a fixed pad width computed
+        # multi-branch monsters like /handoff, and a fixed pad width computed
         # from the longest one pushed every description past the wrap column
         # onto unindented continuation lines. A borderless Table wraps both
         # columns with a hanging indent and keeps descriptions aligned.
@@ -28615,7 +29744,7 @@ def show_help(command: str = ""):
             console.print()
             return
         table = RichTable.grid(padding=(0, 2))
-        # Long usage strings (/helpwo, /usage …) may exceed any sane column
+        # Long usage strings (/handoff, /usage …) may exceed any sane column
         # width; let them fold within the column rather than overflow="ignore",
         # which renders past the column edge and overwrites the description.
         table.add_column(style="accent.dim", max_width=64, overflow="fold")
@@ -28782,6 +29911,104 @@ def _shorten_path(p: str, max_len: int = 48) -> str:
     if len(p) > max_len:
         p = "…" + p[-(max_len - 1):]
     return p
+
+
+def _post_startup_mcp_notice(results: list) -> None:
+    """Record startup MCP status in the L> inbox once per state (quiet on unchanged restarts)."""
+    entries = sorted(
+        (str(name), bool(ok), str(msg))
+        for name, ok, msg in (results or [])
+        if name != "(none)" and not (not ok and str(msg) == "disabled")
+    )
+    if not entries:
+        return
+    up = [name for name, ok, _ in entries if ok]
+    failed = [(name, msg) for name, ok, msg in entries if not ok]
+    if failed:
+        level = "warn"
+        if up:
+            title = f"MCP: {len(up)} connected, {len(failed)} failed"
+        else:
+            title = f"MCP: {len(failed)} failed"
+    else:
+        level = "info"
+        title = f"MCP connected: {', '.join(up)}"
+    body = "\n".join(f"{name}: {msg}" for name, _ok, msg in entries)
+    digest = "startup-mcp:" + hashlib.sha1(
+        json.dumps(entries, ensure_ascii=False).encode("utf-8", "replace")
+    ).hexdigest()[:16]
+    startup_mail.post(
+        "startup:mcp", title, body,
+        action="/mcp list", level=level, digest=digest)
+
+
+def _post_startup_restored_terminals_notice(restored: list) -> None:
+    """Record restored sub-terminals in the L> inbox once per state (quiet on unchanged restarts)."""
+    if not restored:
+        return
+    names = [str(name) for name in restored]
+    title = (
+        f"Restored {len(names)} sub-terminal"
+        f"{'s' if len(names) != 1 else ''}: {', '.join(names)}"
+    )
+    digest = "startup-terminals:" + hashlib.sha1(
+        json.dumps(sorted(names), ensure_ascii=False).encode("utf-8", "replace")
+    ).hexdigest()[:16]
+    startup_mail.post(
+        "startup:terminals", title, "",
+        action="/term list", level="info", digest=digest)
+
+
+def _start_background_mcp_connect(*, execute_session: Optional[dict] = None) -> Optional[threading.Thread]:
+    """Wire MCP host providers and connect enabled servers silently off the main thread.
+
+    Startup never blocks waiting on remote HTTP MCP endpoints or stdio
+    subprocesses. Local-adapter built-ins (such as storage) connect first
+    inside the worker, and state changes land once in the L> inbox.
+    """
+    try:
+        mcp_mod = _get_mcp_mod()
+        mcp_mod.set_session_provider(load_session if execute_session is None else lambda: execute_session)
+        try:
+            import storage_mcp_bridge as _storage_bridge
+
+            def _storage_approval(kind, title, body, reason):
+                if kind == "delete":
+                    return request_file_delete_approval(title, body, reason)
+                return request_file_write_approval(title, body, reason)
+
+            _storage_bridge.set_approval_provider(_storage_approval)
+        except Exception:
+            pass
+
+        if execute_session is not None:
+            # No startup inbox or UI refresh for a one-shot JSON/text job.
+            return mcp_mod.get_manager().start_background_connect()
+
+        if not mcp_mod.MCP_AVAILABLE and mcp_mod.CONFIG_PATH.exists():
+            startup_mail.post(
+                "startup:mcp-sdk",
+                "MCP SDK not installed",
+                f"{mcp_mod.MCP_IMPORT_ERROR}\nInstall with: pip install mcp",
+                action="pip install mcp",
+                level="warn",
+                digest="startup-mcp-sdk:missing",
+            )
+
+        def _on_done(results: list) -> None:
+            _post_startup_mcp_notice(results)
+            _refresh_live_prompt()
+
+        return mcp_mod.get_manager().start_background_connect(on_complete=_on_done)
+    except Exception as exc:
+        startup_mail.post(
+            "startup:mcp-error",
+            "MCP startup failed",
+            str(exc),
+            action="/mcp",
+            level="warn",
+        )
+        return None
 
 
 def show_banner(agent_name: str, session: dict = None):
@@ -30733,7 +31960,7 @@ def _maybe_step_prefill(response) -> None:
 def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
                                    chat_history, events_cb=None,
                                    existing_session=None,
-                                   continue_thread=False):
+                                   continue_thread=False, retry_record=None):
     """Run the foreground agent loop with soft-interrupt support.
 
     Wraps run_agent_loop() with:
@@ -30919,6 +32146,7 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
     run_error = ""
 
     # ── Auto-Pilot: heuristic classification + decomposition + auto-exec ──
+    auto_pilot.set_pending_plan(None)
     effective_input = user_input
     try:
         if get_runtime_config("auto_pilot_enabled"):
@@ -31023,6 +32251,7 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
                     max_loops_override=_step_cap,
                     step_mode=_step_cap is not None,
                     progress_cb=_publish_report_evidence,
+                    retry_record=retry_record,
                 )
     except Exception as exc:
         run_error = f"{type(exc).__name__}: {exc}"
@@ -31082,6 +32311,9 @@ def _run_agent_loop_with_interrupt(deps, user_input, session, agent_state,
             "error": run_error,
         }
     finally:
+        # A plan belongs to one turn, even when Esc or an exception prevents
+        # the top-level loop from consuming it.
+        auto_pilot.set_pending_plan(None)
         # Pause the Thinking/Planning spinner before teardown so it never
         # lingers on screen while closing reporters or persisting state.
         if run_ui is not None:
@@ -31277,16 +32509,26 @@ def _run_execute_mode(task: str, session: dict, depth: int, session_id: str = No
         "role": "user", "content": task, "input_kind": "prompt",
     })
 
-    response = run_agent_loop(
-        get_loop_deps(),
-        original_input=task,
-        session=session,
-        state=agent_state,
-        chat_history=chat_history,
-        events_cb=None,
-        existing_session=None,
-        depth=depth,
-    )
+    # Run inside the execute lease and stdout diversion. Local adapters are
+    # first in the startup queue. Bound the wait for remote tool discovery.
+    worker = _start_background_mcp_connect(execute_session=session or {}) if depth == 0 else None
+    try:
+        if worker is not None:
+            worker.join(timeout=5.0)
+        response = run_agent_loop(
+            get_loop_deps(),
+            original_input=task,
+            session=session,
+            state=agent_state,
+            chat_history=chat_history,
+            events_cb=None,
+            existing_session=None,
+            depth=depth,
+        )
+    finally:
+        if worker is not None:
+            _get_mcp_mod().get_manager().shutdown()
+            _get_mcp_mod().set_session_provider(None)
 
     result = response.get("msg", "")
     if result and not response.get("_history_recorded"):
@@ -32418,28 +33660,10 @@ def main():
     except Exception as _e:
         console.print(f"[yellow]skill loader error: {_e}[/yellow]")
 
-    # Connect MCP servers (if any configured + mcp SDK installed). Best-effort.
+    # Connect MCP servers silently in the background so startup never blocks
+    # waiting on remote HTTP endpoints or stdio subprocesses.
     if args.depth == 0:
-        try:
-            if not _get_mcp_mod().MCP_AVAILABLE:
-                if _get_mcp_mod().CONFIG_PATH.exists():
-                    console.print(f"[dim yellow]mcp config present but SDK missing: {_get_mcp_mod().MCP_IMPORT_ERROR}[/dim yellow]")
-                    console.print("[dim]Install with: pip install mcp[/dim]")
-            else:
-                # Servers initialise one after another, up to ~20s each, and
-                # the results only print once all of them are done.
-                if _get_mcp_mod().CONFIG_PATH.exists():
-                    with _safe_status("[dim]Connecting MCP servers…[/dim]"):
-                        _mcp_results = _get_mcp_mod().get_manager().connect_all_enabled()
-                else:
-                    _mcp_results = _get_mcp_mod().get_manager().connect_all_enabled()
-                for n, ok, m in _mcp_results:
-                    if n == "(none)":
-                        continue
-                    style = "green" if ok else "yellow"
-                    console.print(f"[{style}]mcp {n}: {m}[/{style}]")
-        except Exception as _e:
-            console.print(f"[yellow]mcp connect error: {_e}[/yellow]")
+        _start_background_mcp_connect()
 
     _quit_checkpoint_saved = False
 
@@ -32508,6 +33732,8 @@ def main():
                     "\n[yellow]Foreground Agent interrupt requested. "
                     "Press Ctrl+C again to exit.[/yellow]")
                 return
+        if "workflow_host.commands" in sys.modules:
+            sys.modules["workflow_host.commands"].close_all()
         if args.depth > 0:
             # Sub-terminal CLI: its console may already be a dead PTY (parent
             # closed it / tmux window killed), where console.print and the
@@ -32629,11 +33855,7 @@ def main():
             restored = _persist_rt.restore_persisted_terminals(
                 lambda record, _reg=agent_registry: _create_restored_terminal_session(
                     record, _reg))
-            if restored:
-                console.print(
-                    f"[dim]Restored {len(restored)} sub-terminal"
-                    f"{'s' if len(restored) != 1 else ''}: "
-                    f"{escape(', '.join(restored))}[/dim]")
+            _post_startup_restored_terminals_notice(restored)
         except Exception as _restore_exc:
             console.print(
                 f"[dim yellow]Could not restore sub-terminals: "
@@ -32642,7 +33864,7 @@ def main():
     # ── Monitor-only mode (no interactive REPL) ──
     # Runs purely as a remote executor: heartbeat + /poll loop already
     # started above when the agent registered. Here we just park the main
-    # thread until SIGINT/SIGTERM. See HELPWO_INTEGRATION_PLAN.md phase D.
+    # thread until SIGINT/SIGTERM.
     if args.monitor_only:
         if (_active_backend.sends_laintas_credentials
                 and not session.get("userId")):
@@ -32869,6 +34091,7 @@ def main():
                     current_live_session)
                 if switched is not None:
                     agent_state, current_live_session = switched
+                    handle_meta_command._retry_turn_record = None
                     handle_meta_command._current_live_session = current_live_session
                     handle_meta_command._last_agent_state = agent_state
                     handle_meta_command._last_chat_history = chat_history
@@ -33004,6 +34227,7 @@ def main():
                     _inherited_state.pop("_session_id", None)
                 chat_history.clear()
                 chat_history.extend(_inherited_history)
+                handle_meta_command._retry_turn_record = None
                 agent_state.clear()
                 agent_state.update(_restore_resume_blob(_fork_blob, [])
                                    if _fork_blob else prepare_state_for_repl(_inherited_state))
@@ -33066,6 +34290,7 @@ def main():
                 continue
             _close_live_session(current_live_session)
             chat_history.clear()
+            handle_meta_command._retry_turn_record = None
             agent_state = {
                 "shortTermMemory": "",
                 "lastReply": "",
@@ -33595,10 +34820,12 @@ def main():
             add_debug_log(DebugEntry(
                 timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
                 loop=loop_id,
+                agent_id=str(agent_registry.agent_id or ""),
                 user_input=user_input[:2000],
                 current_path=os.getcwd(),
                 exec_command=user_input,
                 exec_stdout=result.get("stdout", "")[:2000],
+                exec_stderr=result.get("stderr", "")[:2000],
                 exec_returncode=result.get("returncode", -1),
                 done=True,
             ))
@@ -33636,9 +34863,12 @@ def main():
                 if agent_registry.agent_id:
                     agent_registry._push_events(events)
 
-            response = _run_agent_loop_with_interrupt(get_loop_deps(), user_input, session, agent_state, chat_history,
-                                      events_cb=local_events_cb,
-                                      existing_session=interactive_session)
+            _retry_record = _begin_retry_turn_record(
+                user_input, agent_state, chat_history)
+            response = _run_recorded_turn(
+                _retry_record, get_loop_deps(), user_input, session, agent_state,
+                chat_history, events_cb=local_events_cb,
+                existing_session=interactive_session)
             interactive_session = response.get("session")
 
             # ── Store context for /continue ──
@@ -33666,8 +34896,8 @@ def main():
             if _show_plan_approval_menu():
                 console.print("[dim]Re-running task in ACT mode...[/dim]")
                 _plan_state = response.get("state", agent_state)
-                response = _run_agent_loop_with_interrupt(
-                    get_loop_deps(), user_input, session, _plan_state, chat_history,
+                response = _run_recorded_turn(
+                    _retry_record, get_loop_deps(), user_input, session, _plan_state, chat_history,
                     events_cb=local_events_cb,
                     existing_session=interactive_session,
                     continue_thread=True)
@@ -33684,6 +34914,9 @@ def main():
         # Save AI reply to chat history
         if response.get("msg") and not response.get("_history_recorded"):
             chat_history.append({"role": "assistant", "content": response["msg"]})
+
+        if not _system_input:
+            _seal_retry_history(_retry_record, chat_history)
 
         # ── Cross-interaction state preservation ──
         # Preserve recent context across REPL interactions so the model

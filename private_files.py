@@ -299,11 +299,15 @@ def check_tool(name, params, cwd=None, *, external=False):
         if error:
             raise PrivateFileError(error)
     write = name in _WRITE_TOOLS
-    if name.startswith('storage.'):
+    # The storage tools moved to the Storage MCP bridge and are named
+    # mcp.storage.* now; they carry the same local paths and must answer
+    # to exactly the same checks as their storage.* predecessors.
+    storage_name = name[4:] if name.startswith('mcp.storage.') else name
+    if storage_name.startswith('storage.'):
         # Storage paths are remote names, not host filesystem paths.
-        if name == 'storage.put' and params.get('local_path'):
+        if storage_name == 'storage.put' and params.get('local_path'):
             check(params['local_path'], 'read', cwd)
-        elif name == 'storage.get':
+        elif storage_name == 'storage.get':
             remote_name = os.path.basename(str(params.get('path') or '').strip())
             local_target = params.get('local_path') or remote_name
             if isinstance(local_target, str) and local_target:

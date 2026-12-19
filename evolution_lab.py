@@ -265,7 +265,8 @@ def _baseline_path(candidate: dict) -> Optional[Path]:
     kind = candidate.get("target_type")
     if kind == "extension":
         return paths.extensions_dir() / str(candidate.get("name"))
-    return paths.project_dir()
+    return paths.project_file(
+        paths.CWD_COMMANDS if kind == "commands" else paths.CWD_LOOP)
 
 
 def test_candidate(candidate_id: str) -> tuple[bool, str, Optional[dict]]:
@@ -340,46 +341,47 @@ def create_profile(name: str, candidate_ids: list[str]) -> tuple[bool, str]:
 
 
 def switch_profile(name: str, runtime) -> tuple[bool, str]:
-    path = _item_path("profiles", name)
-    profile = _read_json(path, None) if path else None
-    if not isinstance(profile, dict):
-        return False, f"Profile {name} not found."
-    for candidate_id in (profile.get("extensions") or {}).values():
-        candidate = read_candidate(str(candidate_id))
-        runs = (candidate or {}).get("test_runs") or []
-        if (not candidate or not runs or not runs[-1].get("passed")
-                or runs[-1].get("candidate_sha256") != _candidate_digest(candidate)):
-            return False, f"Profile candidate is missing a current passing test: {candidate_id}"
-    previous = str(_state().get("active_profile") or "default")
-    for item in runtime.list():
-        runtime.unload(item["name"])
-    state = _state()
-    state["active_profile"] = name
-    _save_state(state)
-    for candidate_id in (profile.get("extensions") or {}).values():
-        ok, message = activate_candidate(
-            str(candidate_id), runtime=runtime, record_history=False)
-        if not ok:
-            state["active_profile"] = previous
-            _save_state(state)
-            previous_profile = get_active_profile()
-            for previous_id in (previous_profile.get("extensions") or {}).values():
-                activate_candidate(
-                    str(previous_id), runtime=runtime, force=True,
-                    record_history=False)
-            # The blanket unload above took user-installed extensions with
-            # it; bring them back so a failed switch leaves no dormancy.
-            runtime.load_installed()
-            return False, f"Profile switch failed: {message}"
-    # Switching profiles must not silently unload extensions the user
-    # installed outside the Lab.
-    runtime.load_installed()
-    _append_history({
-        "id": uuid.uuid4().hex, "action": "switch",
-        "before_profile": previous, "after_profile": name,
-        "created_at": _now(),
-    })
-    return True, f"Evolution profile {name} selected and hot-reloaded."
+    with _LOCK:
+        path = _item_path("profiles", name)
+        profile = _read_json(path, None) if path else None
+        if not isinstance(profile, dict):
+            return False, f"Profile {name} not found."
+        for candidate_id in (profile.get("extensions") or {}).values():
+            candidate = read_candidate(str(candidate_id))
+            runs = (candidate or {}).get("test_runs") or []
+            if (not candidate or not runs or not runs[-1].get("passed")
+                    or runs[-1].get("candidate_sha256") != _candidate_digest(candidate)):
+                return False, f"Profile candidate is missing a current passing test: {candidate_id}"
+        previous = str(_state().get("active_profile") or "default")
+        for item in runtime.list():
+            runtime.unload(item["name"])
+        state = _state()
+        state["active_profile"] = name
+        _save_state(state)
+        for candidate_id in (profile.get("extensions") or {}).values():
+            ok, message = activate_candidate(
+                str(candidate_id), runtime=runtime, record_history=False)
+            if not ok:
+                state["active_profile"] = previous
+                _save_state(state)
+                previous_profile = get_active_profile()
+                for previous_id in (previous_profile.get("extensions") or {}).values():
+                    activate_candidate(
+                        str(previous_id), runtime=runtime, force=True,
+                        record_history=False)
+                # The blanket unload above took user-installed extensions with
+                # it; bring them back so a failed switch leaves no dormancy.
+                runtime.load_installed()
+                return False, f"Profile switch failed: {message}"
+        # Switching profiles must not silently unload extensions the user
+        # installed outside the Lab.
+        runtime.load_installed()
+        _append_history({
+            "id": uuid.uuid4().hex, "action": "switch",
+            "before_profile": previous, "after_profile": name,
+            "created_at": _now(),
+        })
+        return True, f"Evolution profile {name} selected and hot-reloaded."
 
 
 def _append_history(value: dict) -> None:
@@ -434,10 +436,12 @@ def activate_candidate(candidate_id: str, runtime=None,
         backup = _root() / "backups" / backup_id
         backup.parent.mkdir(parents=True, exist_ok=True)
         target: Optional[Path] = None
+        existed_before = False
         try:
             if kind == "extension":
                 target = paths.extensions_dir() / name
-                if target.exists():
+                existed_before = target.exists()
+                if existed_before:
                     shutil.copytree(target, backup)
                 staging = paths.extensions_dir() / f".{name}.{uuid.uuid4().hex}.tmp"
                 _write_candidate_files(candidate, staging)
@@ -476,8 +480,9 @@ def activate_candidate(candidate_id: str, runtime=None,
             else:
                 target = paths.project_file(
                     paths.CWD_COMMANDS if kind == "commands" else paths.CWD_LOOP)
+                existed_before = target.exists()
                 backup.mkdir(parents=True, exist_ok=True)
-                if target.exists():
+                if existed_before:
                     shutil.copy2(target, backup / target.name)
                 content = candidate["files"][0]["content"]
                 tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
@@ -507,6 +512,7 @@ def activate_candidate(candidate_id: str, runtime=None,
                     "id": uuid.uuid4().hex, "action": "activate",
                     "candidate_id": candidate_id, "target_type": kind,
                     "name": name, "backup": str(backup),
+                    "existed_before": existed_before,
                     "before": before, "created_at": _now(),
                 })
             return True, f"Candidate {candidate_id} activated and hot-reloaded."
@@ -540,6 +546,30 @@ def load_active_extensions(runtime) -> list[tuple[str, bool, str]]:
     return results
 
 
+def _extension_manifest_matches(disk_text: str, expected_text: str) -> bool:
+    """Compare extension.json while ignoring the Lab's own trustedBy stamp."""
+    if disk_text == expected_text:
+        return True
+    try:
+        disk_obj = json.loads(disk_text)
+        expected_obj = json.loads(expected_text)
+    except ValueError:
+        return False
+    if not isinstance(disk_obj, dict) or not isinstance(expected_obj, dict):
+        return False
+    normalized = json.loads(json.dumps(disk_obj))
+    install = normalized.get("install")
+    expected_install = expected_obj.get("install")
+    if (isinstance(install, dict)
+            and install.get("trustedBy") == "evolution-lab"
+            and (not isinstance(expected_install, dict)
+                 or "trustedBy" not in expected_install)):
+        install.pop("trustedBy", None)
+        if not install and "install" not in expected_obj:
+            normalized.pop("install", None)
+    return normalized == expected_obj
+
+
 def reconcile_workspace() -> None:
     """Reconcile candidate labels after /reload or out-of-band edits."""
     for candidate in list_candidates():
@@ -559,7 +589,12 @@ def reconcile_workspace() -> None:
             target = paths.extensions_dir() / str(candidate.get("name") or "")
             for item in candidate.get("files") or []:
                 try:
-                    if (target / item["path"]).read_text(encoding="utf-8") != item["content"]:
+                    disk_text = (target / item["path"]).read_text(encoding="utf-8")
+                    expected_text = item["content"]
+                    ok = (_extension_manifest_matches(disk_text, expected_text)
+                          if item["path"] == "extension.json"
+                          else disk_text == expected_text)
+                    if not ok:
                         matches = False
                         break
                 except OSError:
@@ -603,84 +638,110 @@ def disable_extension(name: str, runtime) -> tuple[bool, str]:
         return True, f"Extension {name} disabled."
 
 
+def _set_candidate_status(candidate_id: Optional[str], status: str) -> None:
+    if not candidate_id:
+        return
+    candidate = read_candidate(str(candidate_id))
+    if not candidate:
+        return
+    candidate["status"] = status
+    candidate["updated_at"] = _now()
+    path = _item_path("candidates", str(candidate_id))
+    if path:
+        _atomic_json(path, candidate)
+
+
 def rollback(runtime) -> tuple[bool, str]:
-    path = _root() / "activation-history.jsonl"
-    try:
-        entries = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-    except (OSError, ValueError):
-        return False, "No Evolution Lab activation history."
-    reverted = {str(item.get("target_id")) for item in entries if item.get("action") == "rollback"}
-    changes = [item for item in entries if item.get("action") != "rollback"
-               and str(item.get("id")) not in reverted]
-    if not changes:
-        return False, "No Evolution Lab change to roll back."
-    last = changes[-1]
-    name = str(last.get("name") or "")
-    if last.get("action") == "switch":
-        previous = str(last.get("before_profile") or "default")
-        profile_path = _item_path("profiles", previous)
-        if profile_path is None or not profile_path.exists():
-            return False, f"Previous profile {previous} is missing."
-        for item in runtime.list():
-            runtime.unload(item["name"])
-        state = _state()
-        state["active_profile"] = previous
-        _save_state(state)
-        previous_profile = get_active_profile()
-        for candidate_id in (previous_profile.get("extensions") or {}).values():
-            ok, message = activate_candidate(
-                str(candidate_id), runtime=runtime, force=True,
-                record_history=False)
-            if not ok:
-                return False, f"Profile rollback failed: {message}"
-        runtime.load_installed()
-    elif last.get("action") == "disable":
-        profile = get_active_profile()
-        profile["extensions"] = dict(last.get("before") or {})
-        profile_path = _item_path("profiles", str(profile.get("name") or "default"))
-        assert profile_path is not None
-        _atomic_json(profile_path, profile)
-        if name:
-            runtime.load(name)
-            restored_id = (last.get("before") or {}).get(name)
-            restored = read_candidate(str(restored_id or ""))
-            if restored:
-                restored["status"] = "ACTIVE"
-                restored["updated_at"] = _now()
-                restored_path = _item_path("candidates", str(restored_id))
-                if restored_path:
-                    _atomic_json(restored_path, restored)
-    else:
-        kind = last.get("target_type")
-        backup = Path(str(last.get("backup") or ""))
-        if kind == "extension":
-            target = paths.extensions_dir() / name
-            runtime.unload(name)
-            shutil.rmtree(target, ignore_errors=True)
-            if backup.is_dir():
-                shutil.copytree(backup, target)
-                runtime.load(name)
+    with _LOCK:
+        path = _root() / "activation-history.jsonl"
+        try:
+            entries = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        except (OSError, ValueError):
+            return False, "No Evolution Lab activation history."
+        reverted = {str(item.get("target_id")) for item in entries if item.get("action") == "rollback"}
+        changes = [item for item in entries if item.get("action") != "rollback"
+                   and str(item.get("id")) not in reverted]
+        if not changes:
+            return False, "No Evolution Lab change to roll back."
+        last = changes[-1]
+        name = str(last.get("name") or "")
+        if last.get("action") == "switch":
+            previous = str(last.get("before_profile") or "default")
+            profile_path = _item_path("profiles", previous)
+            if profile_path is None or not profile_path.exists():
+                return False, f"Previous profile {previous} is missing."
+            for item in runtime.list():
+                runtime.unload(item["name"])
+            state = _state()
+            state["active_profile"] = previous
+            _save_state(state)
+            previous_profile = get_active_profile()
+            for candidate_id in (previous_profile.get("extensions") or {}).values():
+                ok, message = activate_candidate(
+                    str(candidate_id), runtime=runtime, force=True,
+                    record_history=False)
+                if not ok:
+                    return False, f"Profile rollback failed: {message}"
+            runtime.load_installed()
+        elif last.get("action") == "disable":
             profile = get_active_profile()
             profile["extensions"] = dict(last.get("before") or {})
             profile_path = _item_path("profiles", str(profile.get("name") or "default"))
             assert profile_path is not None
             _atomic_json(profile_path, profile)
+            if name:
+                runtime.load(name)
+                restored_id = (last.get("before") or {}).get(name)
+                _set_candidate_status(restored_id, "ACTIVE")
         else:
-            target = paths.project_file(
-                paths.CWD_COMMANDS if kind == "commands" else paths.CWD_LOOP)
-            source = backup / target.name
-            if not source.is_file():
-                return False, "Evolution backup is missing."
-            shutil.copy2(source, target)
-            trust_store.trust_executable_file(target, "evolution:rollback")
-            if kind == "loop":
-                import agent_loop
-                agent_loop.clear_loop_command_cache()
-    _append_history({
-        "id": uuid.uuid4().hex, "action": "rollback",
-        "target_id": last.get("id"), "created_at": _now(),
-    })
-    return True, "Latest Evolution Lab change rolled back and hot-reloaded."
+            kind = last.get("target_type")
+            backup = Path(str(last.get("backup") or ""))
+            if kind == "extension":
+                target = paths.extensions_dir() / name
+                runtime.unload(name)
+                shutil.rmtree(target, ignore_errors=True)
+                if backup.is_dir():
+                    shutil.copytree(backup, target)
+                    runtime.load(name)
+                profile = get_active_profile()
+                before = dict(last.get("before") or {})
+                profile["extensions"] = before
+                profile_path = _item_path("profiles", str(profile.get("name") or "default"))
+                assert profile_path is not None
+                _atomic_json(profile_path, profile)
+                _set_candidate_status(last.get("candidate_id"), "ROLLED_BACK")
+                if before.get(name):
+                    _set_candidate_status(before.get(name), "ACTIVE")
+            else:
+                target = paths.project_file(
+                    paths.CWD_COMMANDS if kind == "commands" else paths.CWD_LOOP)
+                source = backup / target.name
+                if source.is_file():
+                    shutil.copy2(source, target)
+                    trust_store.trust_executable_file(target, "evolution:rollback")
+                elif last.get("existed_before") is False:
+                    try:
+                        target.unlink()
+                    except FileNotFoundError:
+                        pass
+                else:
+                    return False, "Evolution backup is missing."
+                if kind == "loop":
+                    import agent_loop
+                    agent_loop.clear_loop_command_cache()
+                else:
+                    try:
+                        import laintas_cli
+                        laintas_cli._extra_cmd_handler_cache = None
+                        laintas_cli._extra_cmd_mtime_cache = 0
+                    except Exception:
+                        pass
+                _set_candidate_status(last.get("candidate_id"), "ROLLED_BACK")
+        _append_history({
+            "id": uuid.uuid4().hex, "action": "rollback",
+            "target_id": last.get("id"), "created_at": _now(),
+        })
+        return True, "Latest Evolution Lab change rolled back and hot-reloaded."
 
 
 def build_design_task(branch_id: str, feedback: str = "") -> str:

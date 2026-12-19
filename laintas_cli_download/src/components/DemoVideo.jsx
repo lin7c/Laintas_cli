@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { Pause, Play, RotateCcw } from 'lucide-react';
 import { useMotionPreference } from '../hooks/useMotionPreference';
+import { useLanguage } from '../contexts/LanguageContext';
 
 /* Visibility may pause playback; only the visitor can undo a manual pause. */
 export default function DemoVideo({ lang, c }) {
+  const { t: lt } = useLanguage();
+  const u = lt.ui;
   const ref = useRef(null);
   const visible = useRef(false);
   const wantsPlayback = useRef(true);
@@ -12,7 +15,6 @@ export default function DemoVideo({ lang, c }) {
   const [failed, setFailed] = useState(false);
   const reducedMotion = useMotionPreference();
   const variant = lang === 'zh' ? 'zh' : 'en';
-  const zh = lang === 'zh';
 
   useEffect(() => {
     const video = ref.current;
@@ -59,9 +61,9 @@ export default function DemoVideo({ lang, c }) {
   }
   return <figure id="demo" className="hp-video">
     <div className="hp-video-toolbar">
-      <div><button type="button" onClick={toggle} aria-label={zh ? (playing ? '暂停演示' : '播放演示') : (playing ? 'Pause demo' : 'Play demo')} aria-pressed={playing}>
-        {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}<span>{zh ? (playing ? '暂停' : '播放') : (playing ? 'Pause' : 'Play')}</span>
-      </button><button type="button" onClick={restart} aria-label={zh ? '重新播放' : 'Restart demo'}><RotateCcw size={15} aria-hidden="true" /><span>{zh ? '重播' : 'Restart'}</span></button></div>
+      <div><button type="button" onClick={toggle} aria-label={playing ? u.pauseDemo : u.playDemo} aria-pressed={playing}>
+        {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}<span>{playing ? u.pause : u.play}</span>
+      </button><button type="button" onClick={restart} aria-label={u.restartDemo}><RotateCcw size={15} aria-hidden="true" /><span>{u.restart}</span></button></div>
     </div>
     <div className="hp-video-frame">
       <video ref={ref} key={variant} muted loop playsInline preload="metadata" controls
@@ -72,14 +74,14 @@ export default function DemoVideo({ lang, c }) {
           else wantsPlayback.current = false;
         }}
         onError={() => setFailed(true)}
-        poster={`/media/laintas-cli-demo-${variant}.jpg`} aria-label={zh ? 'Laintas CLI 演示' : 'Laintas CLI demo'}>
+        poster={`/media/laintas-cli-demo-${variant}.jpg`} aria-label={u.demoDemo}>
         <source src={`/media/laintas-cli-demo-${variant}.webm`} type="video/webm" />
         <source src={`/media/laintas-cli-demo-${variant}.mp4`} type="video/mp4" />
       </video>
     </div>
-    {failed && <p className="demo-error" role="status">{zh ? '演示暂时无法播放。' : 'The demo could not play. '}
-      <a href={`/media/laintas-cli-demo-${variant}.mp4`}>{zh ? '打开视频文件' : 'Open the video file'}</a>
-      <button type="button" onClick={restart}>{zh ? '重新加载' : 'Try again'}</button>
+    {failed && <p className="demo-error" role="status">{u.demoFailed}
+      <a href={`/media/laintas-cli-demo-${variant}.mp4`}>{u.openVideo}</a>
+      <button type="button" onClick={restart}>{u.tryAgain}</button>
     </p>}
   </figure>;
 }

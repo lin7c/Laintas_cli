@@ -85,7 +85,7 @@ function Row({ runs, charWidth }) {
 const MemoRow = memo(Row);
 
 export default function TerminalReplay({ hold = 12 }) {
-  const { lang } = useLanguage();
+  const { lang, t: lt } = useLanguage();
   const [session, setSession] = useState(null);
   const [rows, setRows] = useState([]);
   const [metrics, setMetrics] = useState({ charWidth: BASE_FONT * 0.6, scale: 1 });
@@ -204,9 +204,7 @@ export default function TerminalReplay({ hold = 12 }) {
     return () => cancelAnimationFrame(raf);
   }, [session, total, reduceMotion]);
 
-  const label = lang === 'zh'
-    ? `laintas-cli v${session?.meta?.version || ''} 真实会话录像`
-    : `Recorded laintas-cli v${session?.meta?.version || ''} session`;
+  const label = lt.ui.replayLabel(session?.meta?.version || '');
 
   const { charWidth, scale } = metrics;
   const lineHeight = Math.round(BASE_FONT * 1.45 * 100) / 100;

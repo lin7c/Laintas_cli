@@ -1,5 +1,5 @@
 {
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Canonical context-compaction policy shared across agent products (laintas_cli, Helpwow). Single source of truth for the KNOBS that drive compaction; each product implements the mechanism against its own message/history structure. Vendored into each product like tools/catalog.json. DO NOT edit the vendored copies — edit here and re-sync.",
   "auto": true,
   "buffer_tokens": 20000,
@@ -23,7 +23,7 @@
   ],
   "summary_output_tokens": 4096,
   "summary_chunk_tokens": 24000,
-  "summary_model": "google/gemma-4-26b-a4b-it",
+  "summary_model": "priority",
   "summary_review_model": "priority",
   "file_read_retention": {
     "description": "Shared rules for retaining file-read content so the agent does not re-read files it already has (the re-read amnesia loop). Each product keeps its OWN per-path cache + file I/O; this only standardizes the BEHAVIOR. Modeled on Helpwow's fileViewStates.",

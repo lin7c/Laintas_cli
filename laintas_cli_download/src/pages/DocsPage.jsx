@@ -43,17 +43,19 @@ function Inline({ text }) {
 
 function CodeBlock({ label, code, lang }) {
   const { state, copy } = useClipboard(code);
+  const { t: lt } = useLanguage();
+  const u = lt.ui;
   return (
     <div className="cd-code">
       <div className="cd-code-bar">
         <span>{pick(label, lang) || ''}</span>
-        <button type="button" onClick={copy} disabled={state === 'pending'} aria-label={lang === 'zh' ? '复制代码' : 'Copy code'}>
+        <button type="button" onClick={copy} disabled={state === 'pending'} aria-label={u.copyCode}>
           {state === 'copied' ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-          <span aria-live="polite">{state === 'copied' ? (lang === 'zh' ? '已复制' : 'Copied') : (lang === 'zh' ? '复制' : 'Copy')}</span>
+          <span aria-live="polite">{state === 'copied' ? lt.common.copied : lt.common.copy}</span>
         </button>
       </div>
       <pre><code>{code}</code></pre>
-      {state === 'failed' && <p className="cd-copy-error" role="status">{lang === 'zh' ? '无法自动复制，请选中代码后手动复制。' : 'Copy unavailable. Select the code and copy it manually.'}</p>}
+      {state === 'failed' && <p className="cd-copy-error" role="status">{u.copyCodeFailed}</p>}
     </div>
   );
 }
@@ -106,9 +108,9 @@ function Block({ block, lang, sectionId }) {
 }
 
 export default function DocsPage() {
-  const { lang } = useLanguage();
+  const { lang, t: lt } = useLanguage();
+  const u = lt.ui;
   const navigate = useNavigate();
-  const zh = lang === 'zh';
   const sections = useMemo(() => GROUPS.flatMap(g => g.sections), []);
   const [active, setActive] = useState(sections[0].id);
   const [drawer, setDrawer] = useState(false);
@@ -190,7 +192,7 @@ export default function DocsPage() {
   const outline = (activeSection?.blocks || []).filter(b => b.t === 'h');
 
   const nav = (
-    <nav className="cd-nav" aria-label={zh ? '文档目录' : 'Documentation contents'}>
+    <nav className="cd-nav" aria-label={u.docsContents}>
       {GROUPS.map(group => (
         <div key={group.title.en} className="cd-nav-group">
           <p className="cd-nav-title">{pick(group.title, lang)}</p>
@@ -213,22 +215,20 @@ export default function DocsPage() {
 
         <article className="cd-article" onClick={onContentClick}>
           <header className="cd-hero">
-            <h1>{zh ? 'Laintas CLI 文档' : 'Laintas CLI documentation'}</h1>
+            <h1>{u.docsTitle}</h1>
             <p>
-              {zh
-                ? '安装、日常使用、模式与安全策略、扩展方式和完整命令参考。本文档对应最新发布版本；你的版本以 /help 输出为准。'
-                : 'Installing, everyday use, modes and the security policy, extending it, and a full command reference. Written for the latest release; /help shows what your installed version has.'}
+              {u.docsLead}
             </p>
           </header>
 
           <div className="cd-search-area">
-            <label className="cd-search"><Search size={18} aria-hidden="true" /><span className="sr-only">{zh ? '搜索文档' : 'Search documentation'}</span>
-              <input ref={searchRef} name="docs-search" type="search" autoComplete="off" placeholder={zh ? '搜索安装、命令、权限…' : 'Search installation, commands, permissions…'} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') { setQuery(''); event.stopPropagation(); } }} aria-controls={query.trim() ? 'docs-search-results' : undefined} />
+            <label className="cd-search"><Search size={18} aria-hidden="true" /><span className="sr-only">{u.searchDocs}</span>
+              <input ref={searchRef} name="docs-search" type="search" autoComplete="off" placeholder={u.searchPlaceholder} value={query} onChange={event => setQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') { setQuery(''); event.stopPropagation(); } }} aria-controls={query.trim() ? 'docs-search-results' : undefined} />
             </label>
             {query.trim() && <div id="docs-search-results" className="cd-search-results">
-              <p role="status">{results.length ? (zh ? `找到 ${results.length} 个相关章节` : `${results.length} matching sections`) : (zh ? '没有找到相关内容，试试更短的关键词。' : 'No matches. Try a shorter search term.')}</p>
+              <p role="status">{results.length ? u.matchingSections(results.length) : u.noMatches}</p>
               {results.map(({ section, title }) => <a key={section.id} href={`#${section.id}`} onClick={event => { event.preventDefault(); setQuery(''); go(section.id); }}>{title}<ArrowRight size={15} aria-hidden="true" /></a>)}
-              <button type="button" onClick={() => { setQuery(''); searchRef.current?.focus(); }}>{zh ? '清除搜索' : 'Clear search'}</button>
+              <button type="button" onClick={() => { setQuery(''); searchRef.current?.focus(); }}>{u.clearSearch}</button>
             </div>}
           </div>
 
@@ -241,9 +241,9 @@ export default function DocsPage() {
           )))}
         </article>
 
-        <aside className="cd-outline" aria-label={zh ? '本节内容' : 'In this section'}>
+        <aside className="cd-outline" aria-label={u.inSection}>
           {outline.length > 0 && <>
-            <p className="cd-nav-title">{zh ? '本节内容' : 'In this section'}</p>
+            <p className="cd-nav-title">{u.inSection}</p>
             {outline.map(h => {
               const id = `${activeSection.id}--${h.id || slug(pick(h, 'en'))}`;
               return <a key={id} href={`#${id}`} onClick={(e) => { e.preventDefault(); go(id); }}>{pick(h, lang)}</a>;
@@ -253,13 +253,13 @@ export default function DocsPage() {
       </div>
 
       <button type="button" className="cd-drawer-button" onClick={() => setDrawer(true)}
-        aria-label={zh ? '打开文档目录' : 'Open contents'}>
+        aria-label={u.openContents}>
         <Menu size={15} /><span>{pick(activeSection?.title, lang)}</span>
       </button>
       <dialog ref={dialogRef} className="cd-drawer-layer" aria-labelledby="contents-title" onClose={() => setDrawer(false)} onClick={event => { if (event.target === event.currentTarget) setDrawer(false); }}>
           <div className="cd-drawer">
-            <h2 id="contents-title">{zh ? '文档目录' : 'Contents'}</h2>
-            <button type="button" className="cd-drawer-close" onClick={() => setDrawer(false)} aria-label={zh ? '关闭' : 'Close'}>
+            <h2 id="contents-title">{u.contents}</h2>
+            <button type="button" className="cd-drawer-close" onClick={() => setDrawer(false)} aria-label={u.close}>
               <X size={17} />
             </button>
             {nav}

@@ -1,4 +1,4 @@
-"""S3 (bughunt): JSON-quoted secret values must be redacted.
+r"""S3 (bughunt): JSON-quoted secret values must be redacted.
 
 The KEY pattern excluded quotes from the value (`[^\s"']{4,}`), so a JSON
 string value — `"api_key": "sk-..."` — starts with a quote and never

@@ -160,6 +160,103 @@ while True:
             session.close()
             self.assertFalse(session.is_alive())
 
+    def test_shell_session_echoes_typed_input_before_enter(self):
+        for label, make_session in (
+            ("term0", lambda: cli.InteractiveSession("/bin/bash", timeout=0, stream_output=False, persistent=True)),
+            ("shell_subterminal", lambda: cli.SubTerminalSession("/bin/bash", use_tmux=False)),
+        ):
+            with self.subTest(label=label):
+                session = make_session()
+                session.start()
+                self.addCleanup(session.close)
+                deadline = time.monotonic() + 3
+                while not session.full_output and time.monotonic() < deadline:
+                    session.read_output(0.05)
+
+                output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+                stage = {"step": 0, "saw_echo": False, "deadline": time.monotonic() + 6}
+
+                def read_bytes(timeout):
+                    raw = output.buffer.getvalue().decode("utf-8", "replace")
+                    if stage["step"] == 0:
+                        stage["step"] = 1
+                        return b"echo VISIBLE_BEFORE_ENTER"
+                    if stage["step"] == 1:
+                        if "echo VISIBLE_BEFORE_ENTER" in raw:
+                            stage["saw_echo"] = True
+                            stage["step"] = 2
+                            return b"\r"
+                    elif stage["step"] == 2:
+                        if "\nVISIBLE_BEFORE_ENTER" in raw or "\rVISIBLE_BEFORE_ENTER" in raw:
+                            stage["step"] = 3
+                            return b"\x1d"
+                    if time.monotonic() >= stage["deadline"]:
+                        return b"\x1d"
+                    time.sleep(0.02)
+                    return None
+
+                with mock.patch.object(cli.terminal_arbiter, "hold", return_value=
+                                       contextlib.nullcontext(SimpleNamespace(read_bytes=read_bytes))), \
+                        mock.patch.object(cli.sys, "stdout", output), \
+                        mock.patch.object(cli, "console", Console(file=output)):
+                    cli.enter_session(session, label)
+                    output.flush()
+                    captured = output.buffer.getvalue().decode("utf-8", "replace")
+
+                self.assertTrue(
+                    stage["saw_echo"],
+                    f"Typed command was not echoed before Enter ({label}): {captured!r}",
+                )
+                self.assertIn("VISIBLE_BEFORE_ENTER", captured)
+                self.assertTrue(session.is_alive())
+                if "\x1b[?2004h" in captured:
+                    self.assertIn("\x1b[?2004l", captured)
+                session.close()
+
+    def test_canonical_password_prompt_receives_clean_input_and_reports_exit(self):
+        # Canonical no-echo prompt (like ssh/sudo password prompts): entering
+        # must not inject Ctrl+L into stdin, must keep the secret un-echoed,
+        # must show the waiting prompt, and must report process exit cleanly.
+        session = cli.InteractiveSession(
+            'bash -c \'read -r -s -p "Secret Password: " pw; printf "\\nLEN=%d RAW=%s\\n" "${#pw}" "$pw"\'',
+            timeout=10,
+            stream_output=False,
+        )
+        session.start()
+        self.addCleanup(session.close)
+        deadline = time.monotonic() + 3
+        while "Secret Password:" not in session.full_output and time.monotonic() < deadline:
+            session.read_output(0.05)
+        self.assertIn("Secret Password:", session.full_output)
+
+        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        sent = {"done": False, "deadline": time.monotonic() + 5}
+
+        def read_bytes(timeout):
+            if not sent["done"]:
+                sent["done"] = True
+                return b"s3cr3t\r"
+            if time.monotonic() >= sent["deadline"]:
+                return b"\x1d"
+            time.sleep(0.02)
+            return None
+
+        with mock.patch.object(cli.terminal_arbiter, "hold", return_value=
+                               contextlib.nullcontext(SimpleNamespace(read_bytes=read_bytes))), \
+                mock.patch.object(cli.sys, "stdout", output), \
+                mock.patch.object(cli, "console", Console(file=output)):
+            cli.enter_session(session, "ssh-auth")
+            output.flush()
+            captured = output.buffer.getvalue().decode("utf-8", "replace")
+
+        self.assertIn("Secret Password:", captured)
+        self.assertIn("LEN=6 RAW=s3cr3t", captured)
+        # Secret must only appear in the script's explicit RAW=... echo, not before it.
+        before_result = captured.split("LEN=6", 1)[0]
+        self.assertNotIn("s3cr3t", before_result)
+        self.assertIn("Sub-terminal exited", captured)
+        self.assertFalse(session.is_alive())
+
 
 class CLINavigationTests(unittest.TestCase):
     def test_create_enter_back_and_reenter_real_cli(self):
@@ -220,6 +317,105 @@ class CLINavigationTests(unittest.TestCase):
                 wait_for("primary@term1")
                 os.write(master, b"/back\r")
                 wait_for("Returned to outer")
+                wait_for("primary@outer")
+            finally:
+                process.send_signal(signal.SIGTERM) if process.poll() is None else None
+                deadline = time.monotonic() + 10
+                while process.poll() is None and time.monotonic() < deadline:
+                    ready, _, _ = select.select([master], [], [], .1)
+                    if ready:
+                        try:
+                            os.read(master, 65536)
+                        except OSError:
+                            break
+                if process.poll() is None:
+                    process.kill()
+                process.wait(timeout=5)
+                os.close(master)
+
+    def test_enter_term0_and_shell_subterminal_echo_before_enter_real_cli(self):
+        import pyte
+        repo = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory(prefix="laintas-echo-nav-") as directory:
+            master, slave = pty.openpty()
+            termios.tcsetwinsize(slave, (42, 160))
+            env = {**os.environ, "LAINTAS_HOME": directory + "/home",
+                   "LAINTAS_BACKEND": "http://127.0.0.1:1", "TERM": "xterm-256color",
+                   "LAINTAS_TERMINAL_ID": "echo-nav-test", "PYTHONDONTWRITEBYTECODE": "1"}
+            env.pop("TMUX", None)
+            process = subprocess.Popen(
+                [sys.executable, str(repo / "laintas_cli.py"), "--depth", "1",
+                 "--terminal-name", "outer"], cwd=directory, env=env,
+                stdin=slave, stdout=slave, stderr=slave, start_new_session=True)
+            os.close(slave)
+            screen = pyte.Screen(160, 42)
+            stream = pyte.ByteStream(screen)
+            transcript = bytearray()
+
+            def wait_for(text, timeout=20):
+                deadline = time.monotonic() + timeout
+                while time.monotonic() < deadline:
+                    ready, _, _ = select.select([master], [], [], .1)
+                    if ready:
+                        try:
+                            data = os.read(master, 65536)
+                        except OSError:
+                            break
+                        stream.feed(data)
+                        transcript.extend(data)
+                        if b"\x1b[6n" in data:
+                            os.write(master, b"\x1b[1;1R")
+                    if text in "\n".join(screen.display):
+                        return
+                    if process.poll() is not None:
+                        break
+                self.fail(f"Missing {text!r}:\n" + "\n".join(screen.display)
+                          + "\nRecent raw output:\n" + repr(bytes(transcript[-16000:])))
+
+            try:
+                wait_for("primary@outer")
+
+                # 1. Enter term0 via /t before any direct command has ever run.
+                prompt_tag = os.path.basename(directory)
+                os.write(master, b"/t\r")
+                wait_for("New terminal")
+                os.write(master, b"e")
+                # Ctrl+L now triggers an immediate clean bash prompt redraw.
+                wait_for(prompt_tag)
+                # Type without Enter: the typed text MUST appear on screen.
+                os.write(master, b"echo TERM0_ECHO_OK")
+                wait_for("echo TERM0_ECHO_OK", timeout=5)
+                os.write(master, b"\r")
+                wait_for("TERM0_ECHO_OK", timeout=5)
+                os.write(master, b"\x1d")
+                wait_for("Detached. Returned to outer")
+                wait_for("primary@outer")
+
+                # 2. Create a --shell sub-terminal, enter via /t, type before Enter, then exit.
+                os.write(master, b"/t sh1 --shell\r")
+                wait_for("Created shell terminal sh1")
+                os.write(master, b"/t\r")
+                wait_for("TERMINALS  1/2")
+                os.write(master, b"\x1b[B")
+                wait_for("TERMINALS  2/2")
+                os.write(master, b"e")
+                # Wait until the browser exits and sh1's live bash prompt is on screen.
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    ready, _, _ = select.select([master], [], [], 0.1)
+                    if ready:
+                        data = os.read(master, 65536)
+                        stream.feed(data)
+                        transcript.extend(data)
+                    joined = "\n".join(screen.display)
+                    if "TERMINALS  2/2" not in joined and prompt_tag in joined:
+                        break
+                os.write(master, b"echo SUBSHELL_ECHO_OK")
+                wait_for("echo SUBSHELL_ECHO_OK", timeout=5)
+                os.write(master, b"\r")
+                wait_for("SUBSHELL_ECHO_OK", timeout=5)
+                os.write(master, b"exit\r")
+                wait_for("Sub-terminal exited. Returned to outer")
                 wait_for("primary@outer")
             finally:
                 process.send_signal(signal.SIGTERM) if process.poll() is None else None

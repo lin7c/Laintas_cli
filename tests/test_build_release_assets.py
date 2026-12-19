@@ -20,17 +20,19 @@ def test_manifest_covers_all_tracked_top_level_modules():
     pm = json.loads((repo / "package_manifest.json").read_text(encoding="utf-8"))
     modules = set(pm["modules"])
 
-    out = subprocess.run(
-        ["git", "ls-files", "*.py"], cwd=repo,
-        capture_output=True, text=True, check=True)
-    tracked_top = {
-        line[:-3] for line in out.stdout.splitlines()
-        if "/" not in line and line.endswith(".py") and (repo / line).is_file()
-    }
+    if (repo / ".git").exists():
+        out = subprocess.run(
+            ["git", "ls-files", "*.py"], cwd=repo,
+            capture_output=True, text=True, check=True)
+        sources = (repo / line for line in out.stdout.splitlines() if "/" not in line)
+    else:
+        # Source archives have no index. Check every module they contain.
+        sources = repo.glob("*.py")
+    tracked_top = {path.stem for path in sources if path.is_file()}
     # setup.py is the packaging entry point, not a shipped module.
     missing = sorted(m for m in tracked_top - modules if m != "setup")
     assert not missing, f"top-level modules not registered in package_manifest.json: {missing}"
-    assert "stuck_signals" in modules
+    assert {"stuck_signals", "edge_mcp", "storage_mcp_bridge", "retry_files"} <= modules
 
 
 
@@ -83,6 +85,9 @@ def test_source_update_bundle_includes_license(tmp_path, monkeypatch):
 
     assert "LICENSE" in manifest["files"]
     assert (out / "LICENSE").read_text() == "license terms\n"
+    rebuilt = build_release_assets._gen_src_out(str(out))
+    assert rebuilt["files"] == manifest["files"]
+    assert "manifest.json" not in rebuilt["files"]
 
 
 def test_release_assets_include_source_and_versioned_deb():

@@ -18,7 +18,7 @@ import re
 import shutil
 import threading
 import time
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional, Union
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
@@ -319,7 +319,7 @@ class ResourceBrowser:
                  load_detail: Optional[DetailLoader] = None,
                  actions: Iterable[UIAction] = (),
                  primary_action: str = "view",
-                 primary_label: str = "View",
+                 primary_label: Union[str, Callable[[Optional[UIItem]], str]] = "View",
                  searchable: bool = True,
                  refresh_interval: Optional[float] = None,
                  empty_message: str = "Nothing here yet.",
@@ -1112,8 +1112,10 @@ class ResourceBrowser:
             rows.append(("SEARCH", "/  find in focused pane    n/N  next/previous match"))
         if self.assistant_handler is not None:
             rows.append((self.assistant_label, "a  focus input    Enter  submit    Esc  return"))
-        action_text = "    ".join(f"{action.key}  {action.label}"
-                                  for action in self.actions)
+        action_text = "    ".join(
+            f"{'Enter' if action.key == 'enter' else action.key}  {action.label}"
+            for action in self.actions
+        )
         if action_text:
             rows.append(("ACTIONS", action_text))
         rows.append(("REFRESH", "Ctrl+R  reload the list"))
@@ -1195,6 +1197,10 @@ class ResourceBrowser:
         prompt = self.assistant.text.strip()
         if not prompt or self.assistant_handler is None or self.assistant_busy:
             return
+        # The strip is an input, not a document: once the text is taken,
+        # it is gone, so a second Enter cannot submit the same words
+        # twice (a resent command, a duplicated note).
+        self.assistant.text = ""
         item, detail = self._selected_item(), self.detail
         self._assistant_interrupt = threading.Event()
         interrupt = self._assistant_interrupt
@@ -1270,6 +1276,17 @@ class ResourceBrowser:
             target=work, name="resource-ui-assistant", daemon=True)
         self._assistant_thread.start()
 
+    def _current_primary_label(self) -> str:
+        if callable(self.primary_label):
+            try:
+                label = str(self.primary_label(self._selected_item()) or "")
+                if label:
+                    return label
+            except Exception:
+                pass
+            return "View"
+        return str(self.primary_label or "View")
+
     def _footer_fragments(self):
         width = max(1, shutil.get_terminal_size((100, 30)).columns)
         if self.help_open:
@@ -1290,7 +1307,7 @@ class ResourceBrowser:
         else:
             parts = [("Esc", "Close")]
             if self.filtered:
-                parts.extend([("↵", self.primary_label), ("↑↓", "Navigate")])
+                parts.extend([("↵", self._current_primary_label()), ("↑↓", "Navigate")])
             if self.searchable:
                 parts.append(("/", "Find"))
             parts.extend((action.key, action.label) for action in self.actions
@@ -1307,7 +1324,8 @@ class ResourceBrowser:
             parts = [("↑↓", "Scroll"), ("[/]", "Section"), ("↵", "Expand/Collapse"), ("p", "Next"),
                      ("x", "Expand/Collapse all"), ("Esc", "Back")]
         if self.assistant_handler is not None and not self.assistant_active:
-            parts.insert(-1, ("a", "Command" if self.assistant_label == "Command" else "Ask AI"))
+            parts.insert(-1, ("a", {"Command": "Command", "AI": "Ask AI"}.get(
+                self.assistant_label, self.assistant_label)))
         escape_label = ("Clear Find" if self._detail_query else
                         "Back" if not self.is_wide and self.mode == "detail" else
                         "Clear filter" if self._list_query else "Close")

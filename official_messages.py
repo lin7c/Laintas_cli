@@ -79,6 +79,16 @@ def auth_args(session: dict) -> dict | None:
     return None
 
 
+def remembered_session() -> dict:
+    """The session the last sync or delete used, or {} if none ran yet.
+
+    Callers that were never handed the live session dict — the message
+    reader is built without one — can still act on the account through
+    the session the startup sync already proved works.
+    """
+    return _remote["session"] or {}
+
+
 def _load_cache() -> list[dict]:
     try:
         with open(CACHE_FILE, "r", encoding="utf-8") as handle:
@@ -124,10 +134,46 @@ def _save_pending(ids: list[str]) -> None:
             pass
 
 
+def _mcp_client(session: dict, base_url: str):
+    """Return an EdgeMcpClient for official Laintas origins with a session token."""
+    if not session or not base_url:
+        return None
+    try:
+        import edge_mcp
+        if not edge_mcp.is_official_laintas_origin(base_url):
+            return None
+        return edge_mcp.client_for_session(session, timeout=max(_TIMEOUT, 15))
+    except Exception:
+        return None
+
+
+def _site_auth(session: dict, base_url: str) -> dict | None:
+    """Use a token-only session for Core fallback only at official origins."""
+    credentials = auth_args(session)
+    if credentials or not (session or {}).get("token"):
+        return credentials
+    import edge_mcp
+    if edge_mcp.is_official_laintas_origin(base_url):
+        return {"headers": {"Authorization": f"Bearer {session['token']}"}}
+    return None
+
+
 def _delete_on_site(session: dict, base_url: str, message_id: str) -> bool:
     """True once the site has the delete (or the message is already gone)."""
-    args = auth_args(session)
-    if not args or not base_url:
+    if not base_url or not message_id:
+        return False
+    client = _mcp_client(session, base_url)
+    if client is not None:
+        try:
+            import edge_mcp
+            result = client.call_tool("messages", "messages_delete", {"id": message_id})
+            ok, _payload, _err = edge_mcp.unpack_tool_result(result, "messages_delete")
+            if ok:
+                return True
+        except Exception:
+            pass
+    args = _site_auth(session, base_url)
+    if not args:
         return False
     try:
         import requests
@@ -175,14 +221,29 @@ def delete(keys) -> int:
 
 def fetch(session: dict, base_url: str, *, lang: str = "zh") -> list[dict] | None:
     """The account's live messages, or None when the site could not be asked."""
-    args = auth_args(session)
+    lang_code = "en" if lang == "en" else "zh"
+    client = _mcp_client(session, base_url)
+    if client is not None:
+        try:
+            import edge_mcp
+            result = client.call_tool(
+                "messages", "messages_list", {"lang": lang_code, "limit": 50})
+            ok, payload, _err = edge_mcp.unpack_tool_result(result, "messages_list")
+            if ok and isinstance(payload.get("messages"), list):
+                messages = payload["messages"]
+                # A truncated page must never replace the complete offline cache.
+                if int(payload.get("total", len(messages))) <= len(messages):
+                    return [m for m in messages if isinstance(m, dict) and m.get("slug")]
+        except Exception:
+            pass
+    args = _site_auth(session, base_url)
     if not args:
         return None
     try:
         import requests  # imported here so the module is importable without it
         response = requests.get(
             f"{base_url.rstrip('/')}/api/messages",
-            params={"lang": "en" if lang == "en" else "zh"},
+            params={"lang": lang_code},
             timeout=_TIMEOUT, allow_redirects=False, **args,
         )
         if response.status_code != 200:
@@ -191,7 +252,58 @@ def fetch(session: dict, base_url: str, *, lang: str = "zh") -> list[dict] | Non
     except Exception:
         return None
     messages = payload.get("messages") if isinstance(payload, dict) else None
-    return [m for m in messages if isinstance(m, dict) and m.get("slug")] if messages else []
+    if not isinstance(messages, list):
+        return None
+    return [m for m in messages if isinstance(m, dict) and m.get("slug")]
+
+
+def send_note(
+    session: dict,
+    base_url: str,
+    *,
+    title: str,
+    body: str,
+    from_label: str = "laintas-cli",
+) -> tuple[bool, str]:
+    """Post a note into this account's own Laintas inbox via MCP (with HTTP fallback)."""
+    clean_title = str(title or "").strip()
+    clean_body = str(body or "").strip()
+    if not clean_title and not clean_body:
+        return False, "title or body required"
+    client = _mcp_client(session, base_url)
+    if client is not None:
+        try:
+            import edge_mcp
+            result = client.call_tool(
+                "messages",
+                "messages_send",
+                {"title": clean_title, "body": clean_body, "from": from_label},
+            )
+            ok, _payload, err = edge_mcp.unpack_tool_result(result, "messages_send")
+            if ok:
+                return True, "Sent to your Laintas inbox."
+            # Fall back to the HTTP endpoint only if the live gateway does not
+            # yet expose messages_send; real validation/auth errors surface directly.
+            if err.strip().lower() != "unknown tool: messages_send":
+                return False, f"Could not send: {err}"
+        except Exception:
+            # The write may already have committed. Only an explicit unknown
+            # tool response above guarantees it is safe to try the other API.
+            return False, "Delivery unconfirmed. Check your inbox before retrying."
+    args = _site_auth(session, base_url)
+    if not args:
+        return False, "Sign in to send a message."
+    try:
+        import requests
+        response = requests.post(
+            f"{base_url.rstrip('/')}/api/messages/send",
+            json={"title": clean_title, "body": clean_body, "from": from_label},
+            timeout=15, allow_redirects=False, **args)
+    except Exception as exc:
+        return False, f"Could not send: {exc}"
+    if response.status_code != 200:
+        return False, f"Could not send (HTTP {response.status_code})."
+    return True, "Sent to your Laintas inbox."
 
 
 def post(messages: list[dict]) -> int:

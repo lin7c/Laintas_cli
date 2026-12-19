@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { Check, Copy, RefreshCw, Search, X } from 'lucide-react';
-import { useLanguage } from '@/contexts/LanguageContext';
+import { useLanguage, LOCALES } from '@/contexts/LanguageContext';
 import { useClipboard } from '../hooks/useClipboard';
 import './PluginMarket.css';
 
 const COPY = {
   zh: {
-    summaries: { 'ai-pow': '记录 Git 提交的工作过程与验证日志。', blindpick: '比较两个模型的任务结果，选择后应用。', canvas: '在终端查看和编辑 Excalidraw 白板。', issues: '管理 Issues 问答、个人任务与交付。', swebench: '生成 SWE-bench 预测结果。', whatsapp: '通过 WhatsApp 提交任务并接收执行结果。' },
+    summaries: { 'ai-pow': '记录 Git 提交的工作过程与验证日志。', blindpick: '比较两个模型的任务结果，选择后应用。', canvas: '在终端查看和编辑 Excalidraw 白板。', swebench: '生成 SWE-bench 预测结果。', whatsapp: '通过 WhatsApp 提交任务并接收执行结果。' },
     title: '插件市场', all: '全部', official: '官方', community: '社区',
     search: '搜索插件、作者或功能', refresh: '刷新', loading: '正在加载…',
     errorOfficial: '官方目录暂不可用。', errorCommunity: '社区目录暂不可用。',
@@ -16,6 +16,12 @@ const COPY = {
     copy: '复制安装命令', copied: '已复制', copyFailed: '无法复制，请手动选择命令。',
     docs: '开发文档', installation: '安装说明',
     installNote: '在 laintas-cli 中执行安装命令。社区扩展安装前会进行 AI 辅助源码审查，并由你确认。',
+    intro: '找到需要的能力，复制命令，在 CLI 中安装。',
+    sourceLegend: '插件来源',
+    resultCount: (n) => `找到 ${n} 个插件`,
+    clear: '清除搜索',
+    retry: '重试更新',
+    reload: '重新加载',
   },
   en: {
     summaries: {},
@@ -27,6 +33,80 @@ const COPY = {
     copy: 'Copy install command', copied: 'Copied', copyFailed: 'Copy unavailable. Select the command manually.',
     docs: 'Developer docs', installation: 'Installation',
     installNote: 'Run the install command in laintas-cli. Community extensions receive an AI-assisted source review and require your confirmation.',
+    intro: 'Find a capability. Copy the command. Install it in your CLI.',
+    sourceLegend: 'Plugin source',
+    resultCount: (n) => `${n} matching plugins`,
+    clear: 'Clear search',
+    retry: 'Retry update',
+    reload: 'Try again',
+  },
+es: {
+    summaries: { 'ai-pow': 'Registra el proceso de trabajo y los registros de verificación de los commits de Git.', blindpick: 'Compara los resultados de dos modelos y aplica el elegido.', canvas: 'Ver y editar pizarras Excalidraw en la terminal.', swebench: 'Genera resultados de predicción de SWE-bench.', whatsapp: 'Envía tareas por WhatsApp y recibe los resultados.' },
+    title: 'Mercado de plugins', all: 'Todo', official: 'Oficial', community: 'Comunidad',
+    search: 'Buscar plugins, autores o funciones', refresh: 'Actualizar', loading: 'Cargando…',
+    errorOfficial: 'Directorio oficial no disponible.', errorCommunity: 'Directorio de la comunidad no disponible.',
+    empty: 'No hay plugins disponibles.', noResults: 'No hay plugins coincidentes.', emptyCommunity: 'Aún no hay plugins de la comunidad.',
+    cached: 'En caché', cachedTitle: 'El directorio de la comunidad no pudo actualizarse. Se muestran las entradas en caché.',
+    copy: 'Copiar comando de instalación', copied: 'Copiado', copyFailed: 'Copia no disponible. Selecciona el comando manualmente.',
+    docs: 'Documentación para desarrolladores', installation: 'Instalación',
+    installNote: 'Ejecuta el comando de instalación en laintas-cli. Las extensiones de la comunidad reciben una revisión de código asistida por IA y requieren tu confirmación.',
+    intro: 'Encuentra una capacidad. Copia el comando. Instálala en tu CLI.',
+    sourceLegend: 'Origen del plugin',
+    resultCount: (n) => `${n} plugins coincidentes`,
+    clear: 'Borrar búsqueda',
+    retry: 'Reintentar actualización',
+    reload: 'Intentar de nuevo',
+  },
+  ja: {
+    summaries: { 'ai-pow': 'Gitコミットの作業過程と検証ログを記録します。', blindpick: '2つのモデルのタスク結果を比較し、選んだ方を適用します。', canvas: 'ターミナルでExcalidrawホワイトボードを表示・編集します。', swebench: 'SWE-benchの予測結果を生成します。', whatsapp: 'WhatsApp経由でタスクを送り、実行結果を受け取ります。' },
+    title: 'プラグインマーケット', all: 'すべて', official: '公式', community: 'コミュニティ',
+    search: 'プラグイン、作者、機能を検索', refresh: '更新', loading: '読み込み中…',
+    errorOfficial: '公式ディレクトリは利用できません。', errorCommunity: 'コミュニティディレクトリは利用できません。',
+    empty: '利用できるプラグインはありません。', noResults: '一致するプラグインはありません。', emptyCommunity: 'コミュニティプラグインはまだありません。',
+    cached: 'キャッシュ', cachedTitle: 'コミュニティディレクトリを更新できませんでした。キャッシュされたエントリを表示しています。',
+    copy: 'インストールコマンドをコピー', copied: 'コピーしました', copyFailed: 'コピーできません。コマンドを手動で選択してください。',
+    docs: '開発者ドキュメント', installation: 'インストール',
+    installNote: 'laintas-cliでインストールコマンドを実行してください。コミュニティ拡張機能はAI支援のソースレビューを受け、あなたの確認が必要です。',
+    intro: '必要な機能を見つけ、コマンドをコピーして、CLIにインストールします。',
+    sourceLegend: 'プラグインの出所',
+    resultCount: (n) => `${n}件のプラグインが一致`,
+    clear: '検索をクリア',
+    retry: '更新を再試行',
+    reload: '再試行',
+  },
+  fr: {
+    summaries: { 'ai-pow': 'Enregistre le processus de travail et les journaux de vérification des commits Git.', blindpick: 'Compare les résultats de deux modèles et applique celui choisi.', canvas: 'Affichez et modifiez des tableaux Excalidraw dans le terminal.', swebench: 'Génère des résultats de prédiction SWE-bench.', whatsapp: 'Envoyez des tâches via WhatsApp et recevez les résultats.' },
+    title: 'Marché de plugins', all: 'Tout', official: 'Officiel', community: 'Communauté',
+    search: 'Rechercher des plugins, auteurs ou fonctions', refresh: 'Actualiser', loading: 'Chargement…',
+    errorOfficial: 'Répertoire officiel indisponible.', errorCommunity: 'Répertoire communautaire indisponible.',
+    empty: 'Aucun plugin disponible.', noResults: 'Aucun plugin correspondant.', emptyCommunity: 'Aucun plugin communautaire pour le moment.',
+    cached: 'En cache', cachedTitle: 'Le répertoire communautaire n’a pas pu s’actualiser. Affichage des entrées en cache.',
+    copy: 'Copier la commande d’installation', copied: 'Copié', copyFailed: 'Copie indisponible. Sélectionnez la commande manuellement.',
+    docs: 'Documentation développeur', installation: 'Installation',
+    installNote: 'Exécutez la commande d’installation dans laintas-cli. Les extensions communautaires reçoivent une revue de code assistée par IA et exigent votre confirmation.',
+    intro: 'Trouvez une capacité. Copiez la commande. Installez-la dans votre CLI.',
+    sourceLegend: 'Source du plugin',
+    resultCount: (n) => `${n} plugins correspondants`,
+    clear: 'Effacer la recherche',
+    retry: 'Réessayer la mise à jour',
+    reload: 'Réessayer',
+  },
+  de: {
+    summaries: { 'ai-pow': 'Zeichnet den Arbeitsprozess und die Verifizierungsprotokolle von Git-Commits auf.', blindpick: 'Vergleicht Aufgabenergebnisse zweier Modelle und wendet das gewählte an.', canvas: 'Excalidraw-Whiteboards im Terminal ansehen und bearbeiten.', swebench: 'Erzeugt SWE-bench-Vorhersageergebnisse.', whatsapp: 'Aufgaben über WhatsApp einreichen und Ausführungsergebnisse erhalten.' },
+    title: 'Plugin-Markt', all: 'Alle', official: 'Offiziell', community: 'Community',
+    search: 'Plugins, Autoren oder Fähigkeiten suchen', refresh: 'Aktualisieren', loading: 'Wird geladen…',
+    errorOfficial: 'Offizielles Verzeichnis nicht verfügbar.', errorCommunity: 'Community-Verzeichnis nicht verfügbar.',
+    empty: 'Keine Plugins verfügbar.', noResults: 'Keine passenden Plugins.', emptyCommunity: 'Noch keine Community-Plugins.',
+    cached: 'Zwischengespeichert', cachedTitle: 'Das Community-Verzeichnis konnte nicht aktualisiert werden. Zwischengespeicherte Einträge werden angezeigt.',
+    copy: 'Installationsbefehl kopieren', copied: 'Kopiert', copyFailed: 'Kopieren nicht möglich. Wählen Sie den Befehl manuell aus.',
+    docs: 'Entwicklerdokumentation', installation: 'Installation',
+    installNote: 'Führen Sie den Installationsbefehl in laintas-cli aus. Community-Erweiterungen erhalten eine KI-gestützte Quellprüfung und erfordern Ihre Bestätigung.',
+    intro: 'Finden Sie eine Fähigkeit. Kopieren Sie den Befehl. Installieren Sie sie in Ihrer CLI.',
+    sourceLegend: 'Plugin-Quelle',
+    resultCount: (n) => `${n} passende Plugins`,
+    clear: 'Suche löschen',
+    retry: 'Aktualisierung erneut versuchen',
+    reload: 'Erneut versuchen',
   },
 };
 
@@ -35,6 +115,8 @@ function normalizeEntries(entries, source) {
   for (const entry of entries) {
     if (!entry || typeof entry.id !== 'string' || typeof entry.version !== 'string'
       || !(source === 'official' ? /^laintas\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/ : /^@[a-z0-9][a-z0-9-]{1,38}[a-z0-9]\/[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/).test(entry.id)) continue;
+    // Issues was retired on 2026-12-07; never list its extension again.
+    if (source === 'official' && entry.id.split('/')[1] === 'issues') continue;
     const name = source === 'official' ? entry.name || entry.id.split('/')[1] : entry.manifest?.displayName || entry.slug || entry.id.split('/')[1];
     const description = source === 'official' ? entry.description || '' : entry.manifest?.summary || entry.manifest?.description || '';
     if (typeof name !== 'string' || !name.trim() || typeof description !== 'string') continue;
@@ -120,18 +202,18 @@ export default function ExtensionsSection({ standalone = false }) {
   const loading = officialState === 'loading' || communityState === 'loading';
   const Heading = standalone ? 'h1' : 'h2';
 
-  return <section id="extensions" className={`cli-plugin-market plugin-market${standalone ? ' is-standalone' : ''}`} lang={lang === 'zh' ? 'zh-CN' : 'en'}>
+  return <section id="extensions" className={`cli-plugin-market plugin-market${standalone ? ' is-standalone' : ''}`} lang={LOCALES[lang] || 'en-US'}>
     <div className="plugin-market-heading"><Heading>{c.title}</Heading><Link className="plugin-market-docs" to="/docs#extensions">{c.docs}</Link></div>
-    <p className="plugin-market-intro">{lang === 'zh' ? '找到需要的能力，复制命令，在 CLI 中安装。' : 'Find a capability. Copy the command. Install it in your CLI.'}</p>
+    <p className="plugin-market-intro">{c.intro}</p>
     <div className="plugin-market-search"><Search size={18} aria-hidden="true" /><input type="search" name="plugins-search" autoComplete="off" maxLength={200} aria-label={c.search} placeholder={`${c.search}…`} value={query} onChange={event => setFilter('q', event.target.value)} /><button className={`plugin-market-refresh${loading ? ' is-loading' : ''}`} disabled={loading} onClick={() => setRevision(value => value + 1)} aria-label={c.refresh} title={c.refresh}><RefreshCw size={16} aria-hidden="true" /></button></div>
-    <fieldset className="plugin-market-filters"><legend className="sr-only">{lang === 'zh' ? '插件来源' : 'Plugin source'}</legend>
+    <fieldset className="plugin-market-filters"><legend className="sr-only">{c.sourceLegend}</legend>
       {['all', 'official', 'community'].map(value => <label key={value} className={source === value ? 'is-selected' : ''}><input type="radio" name="plugin-source" value={value} checked={source === value} onChange={() => setFilter('source', value)} />{c[value]}</label>)}
       {loading && <span className="plugin-market-loading" role="status">{c.loading}</span>}
       {communityState === 'cached' && source !== 'official' && <span className="plugin-market-cached" title={c.cachedTitle}>{c.cached}</span>}
     </fieldset>
-    {communityState === 'cached' && source !== 'official' && <p className="plugin-market-cache-note" role="status">{c.cachedTitle} <button type="button" onClick={() => setRevision(value => value + 1)}>{lang === 'zh' ? '重试更新' : 'Retry update'}</button></p>}
-    {((officialState === 'error' && source !== 'community') || (communityState === 'error' && source !== 'official')) && <p className="plugin-market-error" role="alert">{officialState === 'error' && source !== 'community' ? c.errorOfficial : ''} {communityState === 'error' && source !== 'official' ? c.errorCommunity : ''} <button type="button" disabled={loading} onClick={() => setRevision(value => value + 1)}>{lang === 'zh' ? '重新加载' : 'Try again'}</button></p>}
-    {query.trim() && <div className="plugin-market-result-count"><span role="status">{lang === 'zh' ? `找到 ${visible.length} 个插件` : `${visible.length} matching plugins`}</span><button type="button" onClick={() => setFilter('q', '')}><X size={14} aria-hidden="true" />{lang === 'zh' ? '清除搜索' : 'Clear search'}</button></div>}
+    {communityState === 'cached' && source !== 'official' && <p className="plugin-market-cache-note" role="status">{c.cachedTitle} <button type="button" onClick={() => setRevision(value => value + 1)}>{c.retry}</button></p>}
+    {((officialState === 'error' && source !== 'community') || (communityState === 'error' && source !== 'official')) && <p className="plugin-market-error" role="alert">{officialState === 'error' && source !== 'community' ? c.errorOfficial : ''} {communityState === 'error' && source !== 'official' ? c.errorCommunity : ''} <button type="button" disabled={loading} onClick={() => setRevision(value => value + 1)}>{c.reload}</button></p>}
+    {query.trim() && <div className="plugin-market-result-count"><span role="status">{c.resultCount(visible.length)}</span><button type="button" onClick={() => setFilter('q', '')}><X size={14} aria-hidden="true" />{c.clear}</button></div>}
     {['official', 'community'].map(group => {
       const entries = visible.filter(entry => entry.source === group);
       if (!entries.length) return null;

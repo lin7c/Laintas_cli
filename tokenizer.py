@@ -78,6 +78,8 @@ def count_tokens(text: str, model: Optional[str] = None) -> int:
     """
     if not isinstance(text, str):
         text = str(text) if text is not None else ""
+    if not text:
+        return 0
     enc = _encoder_for_model(model)
     if enc is not None:
         try:

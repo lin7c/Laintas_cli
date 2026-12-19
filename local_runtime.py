@@ -7,7 +7,7 @@ Helpwow reaches a laintas_cli host over one of two topologies:
             rides a WebRTC DataChannel so the bytes stay off the relay —
             webrtc_channel.py owns that side.
 
-  loopback  the page is being served by THIS process's own /helpwo bridge.
+  loopback  the page is being served by THIS process's own local bridge.
             There is no NAT to traverse and no relay to avoid: the browser and
             the shell are one machine, one origin, already authenticated by the
             bridge's own cookie.
@@ -16,7 +16,7 @@ Until now only two of the five surfaces knew about that distinction. The
 filesystem had a proper abstraction (LocalWorkspaceProvider vs RemoteProvider)
 and VNC had two hand-written modules (vncOverWs vs vncOverRtc), but command
 execution, the interactive PTY and the HTTP tunnel were P2P-only. A local
-`/helpwo` session therefore negotiated ICE with itself to run `ls`, and — since
+session therefore negotiated ICE with itself to run `ls`, and — since
 aiortc is an optional extra guarded by a try/except — a CLI installed without
 it could read and write files locally while `shell_exec` and the terminal
 failed outright, on the very machine serving the page.

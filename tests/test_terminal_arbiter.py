@@ -336,25 +336,18 @@ class ProcessExitTests(unittest.TestCase):
 
     REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-    # This test boots the real CLI, which requires an authenticated session
-    # (~/.laintas/session.json). Without one the CLI enters the device-login
-    # flow and never reaches its prompt — that is an environment limitation,
-    # not a regression. Skip instead of failing (e.g. on CI runners).
-    @unittest.skipUnless(
-        os.environ.get("LAINTAS_E2E_SESSION") == "1"
-        # The child CLI inherits this process's environment, so an isolated
-        # LAINTAS_HOME hides ~/.laintas entirely: checking the real home would
-        # skip past the login flow guard and then boot into device login.
-        or (
-            not os.environ.get("LAINTAS_HOME")
-            and Path.home().joinpath(".laintas/session.json").exists()
-        )
-        or os.path.exists(os.path.join(os.environ.get("LAINTAS_HOME", ""), "session.json")),
-        "no saved login session: CLI cannot reach its prompt (CI runner)",
-    )
     def test_terminal_is_pristine_after_sigterm(self):
         import signal
         import subprocess
+
+        # Reaching the prompt and handling SIGTERM require no model call.
+        # Use an isolated anonymous backend unless login testing was requested.
+        env = dict(os.environ, TERM="xterm-256color")
+        if env.get("LAINTAS_E2E_SESSION") != "1":
+            home = tempfile.TemporaryDirectory()
+            self.addCleanup(home.cleanup)
+            env.update(HOME=home.name, LAINTAS_HOME=str(Path(home.name) / ".laintas"),
+                       LAINTAS_ACCOUNT_MODE="anonymous", LAINTAS_BACKEND="http://127.0.0.1:1")
 
         master, slave = pty.openpty()
         pristine = termios.tcgetattr(slave)
@@ -363,7 +356,7 @@ class ProcessExitTests(unittest.TestCase):
             [sys.executable, "laintas_cli.py"],
             stdin=slave, stdout=slave, stderr=slave, cwd=self.REPO,
             start_new_session=True,
-            env={**os.environ, "TERM": "xterm-256color"},
+            env=env,
         )
         os.close(slave)
         self.addCleanup(self._kill, proc)

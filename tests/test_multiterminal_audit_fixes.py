@@ -578,22 +578,17 @@ class RemoteAndLocalRuntimeTests(unittest.TestCase):
             sub_cls.assert_called_once_with(cli.DEFAULT_SHELL, use_tmux=False)
             reg_fn.assert_called_once()
 
-    def test_running_app_status_line_caches_manifest_lookup_and_com_talk_uses_state_dir(self):
+    def test_running_app_notice_includes_url_and_com_talk_uses_state_dir(self):
         import app_host
         import importlib.util
-        cli._APP_STATUS_CACHE.update(at=0.0, urls={})
-        fake_term = mock.Mock(kind="app", name="demo", app_name="demo",
-                              session=mock.Mock(is_alive=lambda: True))
-        fake_manifest = mock.Mock(app_url="http://127.0.0.1:9999")
-        with mock.patch.object(cli, "_APP_LAUNCHES", {}), \
-                mock.patch.object(cli, "get_all_terminals", return_value=[fake_term]), \
-                mock.patch.object(app_host, "discover_manifests",
-                                  return_value=({"demo": fake_manifest}, [])) as disc:
-            line1 = cli._running_app_status_line()
-            line2 = cli._running_app_status_line()
-        self.assertIn("http://127.0.0.1:9999", line1)
-        self.assertEqual(line1, line2)
-        self.assertEqual(disc.call_count, 1)
+        url = "http://127.0.0.1:9999"
+        with mock.patch.object(cli.startup_mail, "post") as post, \
+                mock.patch.object(app_host, "discover_manifests", return_value=({}, [])):
+            cli._post_app_notice("demo", {"status": "ready", "mode": "app", "app_url": url})
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[0], "app:demo")
+        self.assertIn(url, post.call_args.args[1])
+        self.assertEqual(post.call_args.kwargs["digest"], "app:demo:running")
 
         path = app_host.bundled_manifest_dir() / "com" / "server.py"
         spec = importlib.util.spec_from_file_location("com_server_audit", path)

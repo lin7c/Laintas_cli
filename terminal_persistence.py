@@ -23,6 +23,7 @@ import secrets
 import shlex
 import socket
 import stat
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -156,9 +157,10 @@ def build_ssh_cli_command(
     parent_terminal: str,
     depth: int,
     instance_id: str,
-    invitation: dict,
-    worker_secret: str,
-    parent_peer: dict,
+    # Older callers pass these. Never interpolate credentials in argv.
+    invitation: Optional[dict] = None,
+    worker_secret: Optional[str] = None,
+    parent_peer: Optional[dict] = None,
     local_worker_port: int,
     remote_worker_port: int,
     remote_ctrl_port: int,
@@ -168,6 +170,7 @@ def build_ssh_cli_command(
     remote_cli: str = "laintas-cli",
     ssh_bin: str = "ssh",
     must_exist_identity: bool = False,
+    ready_marker: str = "LAINTAS_LINK_READY",
 ) -> str:
     """Build a dual-tunneled `exec ssh ...` command launching a linked remote laintas-cli.
 
@@ -186,9 +189,6 @@ def build_ssh_cli_command(
         "LAINTAS_TERMINAL_ID": terminal_id,
         "LAINTAS_INSTANCE_ID": str(instance_id),
         "LAINTAS_TERM_LISTEN_PORT": str(int(remote_worker_port)),
-        "LAINTAS_TERM_SECRET": str(worker_secret),
-        "LAINTAS_TERM_PARENT_PEER": json.dumps(parent_peer, separators=(",", ":")),
-        "LAINTAS_TERM_INVITE": json.dumps(invitation, separators=(",", ":")),
     }
     exports = "; ".join(f"export {k}={shlex.quote(v)}" for k, v in remote_env.items())
     cli_argv = cli_tokens + [
@@ -196,7 +196,17 @@ def build_ssh_cli_command(
         "--terminal-name", terminal_name,
         "--parent-terminal", parent_terminal or "term0",
     ]
-    remote_inner = f"{exports}; exec {shlex.join(cli_argv)}"
+    # The command line is public on many systems. Read a single, tab-delimited
+    # record from the authenticated SSH channel, only after disabling echo.
+    # Split the marker so even a diagnostic echoing argv cannot trigger delivery.
+    marker_parts = shlex.join([ready_marker[:8], ready_marker[8:]])
+    remote_inner = (
+        f"{exports}; saved=$(stty -g) && stty -echo && "
+        f"printf '\\n%s%s\\n' {marker_parts} && "
+        "IFS='\t' read -r LAINTAS_TERM_SECRET LAINTAS_TERM_PARENT_PEER LAINTAS_TERM_INVITE && "
+        'stty "$saved" && export LAINTAS_TERM_SECRET LAINTAS_TERM_PARENT_PEER LAINTAS_TERM_INVITE && '
+        f"exec {shlex.join(cli_argv)}"
+    )
     remote_cmd = "sh -c " + shlex.quote(remote_inner)
 
     argv = [
@@ -247,6 +257,8 @@ def prepare_ssh_cli_launch(
     local_worker_port = _pick_free_local_port()
     remote_worker_port, remote_ctrl_port = _pick_remote_tunnel_ports()
     worker_secret = secrets.token_hex(32)
+    tunnel_secret = secrets.token_hex(32)
+    ready_marker = "LAINTAS_LINK_READY_" + secrets.token_hex(16)
 
     instance, invitation = service.prepare_created(name, owner_id)
     worker_ref = "local:" + instance
@@ -254,24 +266,22 @@ def prepare_ssh_cli_launch(
         transport.register_peer(
             worker_ref,
             port=local_worker_port,
-            secret=worker_secret,
+            secret=worker_secret, local_secret=tunnel_secret,
             user_id=getattr(service, "user_id", ""),
         )
         parent_peer = {
             "ref": ctrl_ref,
             "port": remote_ctrl_port,
-            "secret": ctrl_secret,
+            "secret": tunnel_secret,
             "user_id": getattr(service, "user_id", ""),
         }
         ssh_cmd = build_ssh_cli_command(
             clean_target,
             terminal_name=name,
+            ready_marker=ready_marker,
             parent_terminal=parent_terminal,
             depth=depth,
             instance_id=instance,
-            invitation=invitation,
-            worker_secret=worker_secret,
-            parent_peer=parent_peer,
             local_worker_port=local_worker_port,
             remote_worker_port=remote_worker_port,
             remote_ctrl_port=remote_ctrl_port,
@@ -291,6 +301,9 @@ def prepare_ssh_cli_launch(
         raise
     return {
         "command": ssh_cmd,
+        "ready_marker": ready_marker,
+        "bootstrap": ("\t".join((worker_secret, json.dumps(parent_peer, separators=(",", ":")),
+                                 json.dumps(invitation, separators=(",", ":")))) + "\n").encode("ascii"),
         "instance": instance,
         "invitation": invitation,
         "ssh_target": clean_target,
@@ -301,6 +314,40 @@ def prepare_ssh_cli_launch(
         "remote_worker_port": remote_worker_port,
         "remote_ctrl_port": remote_ctrl_port,
     }
+
+
+def deliver_ssh_bootstrap(sub, launch: dict) -> None:
+    """Wait for the remote shell after interactive SSH authentication."""
+    marker = launch["ready_marker"]
+    payload = launch.pop("bootstrap")
+    expires = launch["invitation"]["expires"]
+    # Keep our own reference so teardown cannot recycle the descriptor under
+    # this writer for a different terminal.
+    fd = os.dup(sub._pty.master_fd)
+
+    def deliver():
+        import termios
+        try:
+            while time.time() < expires and sub.is_alive():
+                if marker in sub.full_output.splitlines():
+                    if termios.tcgetattr(fd)[3] & termios.ECHO:
+                        break
+                    if os.write(fd, payload) != len(payload):
+                        break
+                    return
+                sub.read_output(timeout=0.1)
+                time.sleep(0.02)
+        except (OSError, ValueError, AttributeError, termios.error):
+            pass
+        finally:
+            os.close(fd)
+        sub.close()
+
+    try:
+        threading.Thread(target=deliver, daemon=True, name="ssh-link-bootstrap").start()
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def infer_kind(command: str = "", app_name: str = "", ssh_target: str = "") -> str:

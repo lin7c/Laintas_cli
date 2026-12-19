@@ -1582,6 +1582,9 @@ class SlashRegistryTests(unittest.TestCase):
                     mock.patch.object(laintas_cli, "_get_mcp_mod") as mcp_mod:
                 mcp_mod.return_value.MCP_AVAILABLE = False
                 mcp_mod.return_value.MCP_IMPORT_ERROR = "missing"
+                manager = mcp_mod.return_value.get_manager.return_value
+                manager.load_config.return_value = {"servers": {"storage": {"enabled": True}}}
+                manager.servers = {}
                 laintas_cli.handle_meta_command("/skill LIST", _Registry(), {})
                 laintas_cli.handle_meta_command("/mcp LIST", _Registry(), {})
         finally:
@@ -1589,6 +1592,7 @@ class SlashRegistryTests(unittest.TestCase):
         text = output.getvalue()
         self.assertIn("No skills", text)
         self.assertIn("mcp SDK not installed", text)
+        self.assertIn("storage", text)
 
     def test_bash_receives_exact_raw_command(self):
         output = io.StringIO()
@@ -2525,7 +2529,9 @@ class ResumeTranscriptTests(unittest.TestCase):
 
 
 class TerminalOutputStyleTests(unittest.TestCase):
-    def test_markdown_and_code_inherit_terminal_background(self):
+    def test_only_fenced_code_has_a_themed_background(self):
+        import terminal_theme
+
         output = io.StringIO()
         test_console = Console(
             file=output,
@@ -2533,20 +2539,30 @@ class TerminalOutputStyleTests(unittest.TestCase):
             color_system="truecolor",
             width=100,
             theme=laintas_cli.LAINTAS_THEME,
-            style="white",
+            style="foreground",
         )
 
-        test_console.print(laintas_cli.Markdown(
-            "ordinary `inline`\n\n```python\nprint('white')\n```"))
+        test_console.no_color = False
+        with mock.patch.object(terminal_theme, "_active", "dark"):
+            test_console.print(laintas_cli.Markdown(
+                "ordinary `inline`\n\n```python\nprint('white')\n```"))
 
         rendered = output.getvalue()
-        self.assertIn("ordinary", rendered)
+        first_line = rendered.splitlines()[0]
+        self.assertEqual(first_line.strip(), "ordinary inline")
         self.assertIn("print", rendered)
-        self.assertNotIn("\x1b[48;", rendered)
+        self.assertIn("\x1b[48;2;22;27;34m", rendered)
         self.assertNotIn("\x1b[44m", rendered)
 
+    def test_no_color_disables_menu_background(self):
+        with mock.patch.dict(os.environ, NO_COLOR="1"):
+            style = laintas_cli._build_prompt_style()
+            self.assertFalse(style.get_attrs_for_style_str("class:completion-menu").bgcolor)
+
     def test_prompt_toolkit_chrome_preserves_slash_menu_only(self):
-        style = laintas_cli._build_prompt_style()
+        with mock.patch.dict(os.environ):
+            os.environ.pop("NO_COLOR", None)
+            style = laintas_cli._build_prompt_style()
         for style_name in ("bottom-toolbar", "paste-placeholder"):
             attrs = style.get_attrs_for_style_str(f"class:{style_name}")
             self.assertFalse(attrs.bgcolor, style_name)

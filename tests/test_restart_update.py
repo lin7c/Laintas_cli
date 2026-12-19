@@ -350,7 +350,7 @@ class UpdateChannelTests(unittest.TestCase):
     def test_download_page_links_at_the_same_channel(self):
         """The page's buttons and `/v` must not drift apart again."""
         page = (Path(__file__).resolve().parents[1]
-                / "laintas_cli_download/src/components/DownloadSection.jsx"
+                / "laintas_cli_download/src/components/InstallPanel.jsx"
                 ).read_text(encoding="utf-8")
         self.assertIn(
             "https://cli.laintas.com/releases/latest",

@@ -100,7 +100,7 @@ def build_parser():
     parser.add_argument("--parent-agent-id", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--remote-parent-id", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--connect", action="store_true", default=False, help=argparse.SUPPRESS)
-    # Internal: this sub-terminal hosts an application (/helpwo, /app).
+    # Internal: this sub-terminal hosts an application (/app).
     parser.add_argument("--app", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--app-state", type=str, default=None, help=argparse.SUPPRESS)
     parser.add_argument("--app-launch-id", type=str, default=None, help=argparse.SUPPRESS)

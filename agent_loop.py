@@ -137,8 +137,8 @@ _DEFAULT_CONFIG = {
     # Display order of the same slots, left to right. Empty = built-in order;
     # invalid ids are rejected and omitted valid ids follow in default order.
     "rprompt_slot_order": "",
-    # `/helpwo` is the local opt-in that exposes this CLI as a runtime
-    # environment in the user's Helpwow account. The environment's terminal is
+    # Registering this CLI as a runtime environment in the user's Helpwow
+    # account exposes its terminal there. The environment's terminal is
     # available by default; security-conscious hosts can opt out with this.
     "disable_remote_terminal": False,
     # Every AI command/delegation in this environment requires an explicit
@@ -173,26 +173,16 @@ _DEFAULT_CONFIG = {
     # as long as it takes, a wedged backend still gets cut off.
     "compact_background_timeout": 180,
     # Model for the auxiliary calls (compaction, critic, memory extraction).
-    # Empty = use whatever the terminal has selected, i.e. the main model, which
-    # is the historical behaviour. These calls are tool-less, structured and
-    # high-volume; pointing them at a cheaper long-context model separates the
-    # "reasoning" bill from the "context plumbing" bill.
-    # Deliberately pinned, unlike the rest of the defaults that follow the
-    # admin page's priority: compaction wants a cheap long-context model.
+    # Empty = use whatever the terminal has selected, i.e. the main model.
+    # Default "priority" reuses the gateway's top-priority chat model in direct
+    # mode (or `laintas-model-lite` when tier auto-routing is enabled), so
+    # operators can swap the underlying model from the admin page without
+    # re-releasing clients.
     "aux_enabled": True,
-    "aux_model": "google/gemma-4-26b-a4b-it",
+    "aux_model": "priority",
     # Canonical model id only: the gateway resolves duplicate upstreams using
     # supplier priority/failover. Never pin compaction to OpenRouter here.
     "aux_provider": "",
-    # Models for the media generation tools (media.generate_image and
-    # media.generate_video), chosen with /model image and /model video.
-    # Empty = the gateway's own default for that kind. The enabled flags are
-    # the real off switch: a disabled kind's tool leaves the advertised tool
-    # list entirely, not just its prompt wording.
-    "image_enabled": True,
-    "image_model": "",
-    "video_enabled": True,
-    "video_model": "",
     # Thinking level for the review pass of compaction. `auto` leaves it to the
     # backend, which treats review as a judgement call and thinks at `medium`:
     # measured 2026-09-15 that is 4k-11k reasoning tokens and 1.5-4 minutes per
@@ -320,6 +310,7 @@ class ParseError(AgentLoopError):
 
 
 # ── Diagnostic logging (uses debug ring buffer when available) ─────────
+_debug_logs_lock = threading.RLock()
 _debug_log: list[dict] = []
 _recent_tool_failures: list[dict] = []
 _failure_lock = threading.RLock()
@@ -328,15 +319,17 @@ def _diag(message: str, **context) -> None:
     """Log a diagnostic event to the in-memory debug ring buffer.
     
     Non-fatal errors that were previously silently swallowed now leave a
-    trace here, visible via /debug without polluting the console.
+    trace here, surfaced via /debug (see get_diag_logs) without polluting
+    the console.
     """
-    _debug_log.append({
-        "ts": datetime.now().strftime("%H:%M:%S.%f")[:-3],
-        "msg": message,
-        "ctx": context,
-    })
-    if len(_debug_log) > 200:
-        _debug_log.pop(0)
+    with _debug_logs_lock:
+        _debug_log.append({
+            "ts": datetime.now().strftime("%H:%M:%S.%f")[:-3],
+            "msg": message,
+            "ctx": context,
+        })
+        if len(_debug_log) > 200:
+            _debug_log.pop(0)
 
 
 def _remember_tool_failure(failure: dict) -> None:
@@ -574,8 +567,9 @@ class _ActivityStatus:
                 if (status.detail
                         and str(get_runtime_config("stream_preview")
                                 or "one") != "off"):
-                    parts.append(Text(_crop_cells(status.detail, width - 2),
-                                      style="muted"))
+                    _clean_detail = " ".join(str(status.detail).replace("\t", " ").splitlines())
+                    parts.append(Text(_crop_cells(_clean_detail, width - 2),
+                                      style="muted", no_wrap=True))
                 return Group(*parts)
 
         return _Wrapper()
@@ -1000,11 +994,7 @@ _RUNTIME_CONFIG_DESCRIPTIONS = {
     "aux_enabled": "Allow auxiliary AI requests; off keeps local context pruning and pauses AI compaction, critic, intent, memory consolidation and progress reports",
     "aux_model": "Model for compaction / critic / memory-extraction (empty = use the main model)",
     "aux_provider": "Provider paired with aux_model",
-    "image_enabled": "Allow image generation (media.generate_image); off removes the tool from the advertised list",
-    "image_model": "Model for image generation (empty = gateway default)",
-    "video_enabled": "Allow video generation (media.generate_video); off removes the tool from the advertised list",
-    "video_model": "Model for video generation (empty = gateway default)",
-    "compact_review_effort": "Thinking level for the summary-review step of context compaction (default none = no thinking, fastest compaction; auto/low/medium/high/max re-enable it — costs output tokens)",
+                    "compact_review_effort": "Thinking level for the summary-review step of context compaction (default none = no thinking, fastest compaction; auto/low/medium/high/max re-enable it — costs output tokens)",
     "max_loops": "Maximum agent-loop iterations per task",
     "max_tokens": "Output-token cap to request (0 = whatever the model and window allow)",
     "progress_max_tokens": "Output-token cap for independent progress reports (0 = provider/window limit; default 2048)",
@@ -1426,6 +1416,20 @@ class DebugEntry:
     session_command: str = ""    # command when interactive session active
     error: bool = False
     billing: dict = field(default_factory=dict)
+    # Identity of the run that produced this entry, so /debug can group and
+    # attribute entries instead of presenting one interleaved stream.
+    agent_id: str = ""
+    session_id: str = ""
+    run_id: str = ""
+    model: str = ""
+    # Why the owning turn ended (set on the turn's newest entry at turn end)
+    # and the human-readable error text behind the `error` flag.
+    loop_exit_reason: str = ""
+    error_detail: str = ""
+    # One record per tool call in this loop: {name, call_id, ok, via,
+    # returncode, arguments, result}. exec_* above only mirrors the LAST
+    # tool call for legacy readers; this list is the complete record.
+    tool_calls_log: list = field(default_factory=list)
 
 
 @dataclass
@@ -1529,10 +1533,11 @@ def terminal_persistence_enabled() -> bool:
 def add_debug_log(entry: DebugEntry) -> None:
     """Prepend entry to debug log, cap at configured max."""
     global _debug_logs
-    _debug_logs.insert(0, entry)
-    max_entries = int(get_runtime_config("max_debug_entries"))
-    if len(_debug_logs) > max_entries:
-        del _debug_logs[max_entries:]
+    with _debug_logs_lock:
+        _debug_logs.insert(0, entry)
+        max_entries = int(get_runtime_config("max_debug_entries"))
+        if len(_debug_logs) > max_entries:
+            del _debug_logs[max_entries:]
 
 
 def _persist_warn(context: str, exc: BaseException) -> None:
@@ -1768,20 +1773,39 @@ def reattach_employees_to_terminals(root_id: str = "primary") -> list:
 def clear_debug_logs() -> None:
     """Clear all debug entries and reset counter."""
     global _debug_logs, _debug_loop_counter
-    _debug_logs = []
-    _debug_loop_counter = 0
+    with _debug_logs_lock:
+        _debug_logs = []
+        _debug_log.clear()
+        _debug_loop_counter = 0
 
 
 def next_debug_loop() -> int:
     """Increment and return the debug loop counter."""
     global _debug_loop_counter
-    _debug_loop_counter += 1
-    return _debug_loop_counter
+    with _debug_logs_lock:
+        _debug_loop_counter += 1
+        return _debug_loop_counter
 
 
 def get_debug_logs() -> list:
-    """Return the current debug logs list."""
-    return _debug_logs
+    """Return a snapshot copy of the current debug logs list.
+
+    Entries themselves are shared (callers may annotate them), but the list
+    is a copy: a concurrent add/clear must not shift indices under a reader
+    that is browsing or exporting by position.
+    """
+    with _debug_logs_lock:
+        return list(_debug_logs)
+
+
+def get_diag_logs() -> list:
+    """Return a copy of the diagnostic ring buffer written by _diag().
+
+    These events live in their own buffer (_debug_log); /debug surfaces them
+    alongside DebugEntry records instead of leaving them invisible.
+    """
+    with _debug_logs_lock:
+        return [dict(d) for d in _debug_log]
 
 
 # ── Switching order ────────────────────────────────────────────────────
@@ -4980,19 +5004,22 @@ def resolve_prompt_tier(state: dict, *, custom_template: bool = False) -> str:
     never flap mid-session.
     """
     if state.get("_lite_mode"):
+        state.pop("_prompt_tier_sig", None)
         state["_prompt_tier"] = "lite"
         return "lite"
     if custom_template:
+        state.pop("_prompt_tier_sig", None)
         state["_prompt_tier"] = "full"
         return "full"
     trees = budget_trees()
     sys_node = trees["system"]
     if sys_node.shrink == "none":
+        state.pop("_prompt_tier_sig", None)
         state["_prompt_tier"] = "full"
         return "full"
     budget = compaction_budget(state)
     allotted = prompt_budget.allot(sys_node, budget.get("reserved", 0))
-    sig = (budget.get("window", 0), budget.get("output", 0),
+    sig = (budget.get("window", 0), budget.get("output", 0), allotted,
            sys_node.share, sys_node.min_tokens, sys_node.shrink)
     if (state.get("_prompt_tier_sig") == sig
             and state.get("_prompt_tier") in ("full", "compact", "minimal")):
@@ -8797,36 +8824,6 @@ def aux_model_override() -> tuple[str, str]:
     return model, ""
 
 
-MEDIA_TOOL_BY_KIND = {
-    "image": "media.generate_image",
-    "video": "media.generate_video",
-}
-
-
-def media_generation_enabled(kind: str) -> bool:
-    """Whether one media generation kind (image/video) may run at all.
-
-    The two kinds are separate axes, mirroring /model image and /model
-    video: turning image generation off must not stop video, or the reverse.
-    """
-    if kind not in MEDIA_TOOL_BY_KIND:
-        return False
-    return bool(get_runtime_config(f"{kind}_enabled"))
-
-
-def media_model_override(kind: str) -> str:
-    """The model chosen for one media kind, or "" for the gateway default."""
-    if kind not in MEDIA_TOOL_BY_KIND:
-        return ""
-    return str(get_runtime_config(f"{kind}_model") or "").strip()
-
-
-def disabled_media_tool_names() -> set[str]:
-    """Tool names currently switched off via /model image|video."""
-    return {tool for kind, tool in MEDIA_TOOL_BY_KIND.items()
-            if not media_generation_enabled(kind)}
-
-
 def _aux_backend_reply(deps, session, *, system_prompt: str, messages: list,
                        task_kind: str, trajectory_id: str = "", cwd: str = "",
                        model: Optional[str] = None,
@@ -9615,6 +9612,9 @@ STATE_KEYS_CARRIED = frozenset({
 })
 
 STATE_KEYS_TURN_ONLY = frozenset({
+    "_lite_mode", "_prompt_tier", "_prompt_tier_sig", "_tool_search_hits",
+    # One-shot employee bindings consumed during terminal restoration.
+    "_pending_home_terminal", "_pending_station_terminal",
     # Model pins and diagnostic notes belong to the current admitted run.
     "_model_override", "_provider_override", "_effort_override",
     "_last_error", "_turn_limit_note",
@@ -9631,6 +9631,9 @@ STATE_KEYS_TURN_ONLY = frozenset({
     "_max_loops_exhausted", "_no_action_count", "_pending_history",
     "_persisted_employee", "_recent_failures", "_retry_count", "_role_name",
     "_snapshot_done", "_snapshot_pending", "_snapshot_sha", "_submitted_outputs",
+    # /retry provenance for the re-run: which run it replaces. Run-scoped —
+    # a later unrelated turn must not inherit a stale retry marker.
+    "_is_retry", "_retry_of_run_id",
     "_suppress_terminal_render", "_sys_prompt_churn", "_sys_prompt_digest",
     "_thread_mode", "_visible_reads", "_visible_reads_fp",
     "_read_visible_refusals", "_workflow_phase",
@@ -12034,7 +12037,7 @@ def _visible_tool_names_for_task(
             or plan_mode.is_plan_mode()
             or state.get("_prompt_lab_branch")
             or state.get("_evolution_lab_branch")):
-        return set(authorized_names) - disabled_media_tool_names()
+        return set(authorized_names)
     routed = context_router.stable_visible_names(
         query, tools_mod.get_registry().list(), state)
     # An open checklist means the person is mid-way through work the agent
@@ -12049,10 +12052,7 @@ def _visible_tool_names_for_task(
     # never route to by keyword.
     if state.get("_direct_commands"):
         routed |= {"terminal.read", "terminal.scroll"}
-    # A media kind switched off with /model image|video loses its tool here,
-    # on every path above: this is the one place the advertised list is
-    # decided, so filtering here is removal, not a prompt-level suggestion.
-    return (set(authorized_names) & routed) - disabled_media_tool_names()
+    return set(authorized_names) & routed
 
 
 def _prepare_tool_call(tc: dict, idx: int, loop: int) -> Optional[dict]:
@@ -12486,6 +12486,7 @@ def run_agent_loop(
     step_mode: bool = False,    # STEP mode: the cap is one iteration and reaching it is the expected pause, not exhaustion
     foreground: bool = False,   # this run is the tty-owning REPL turn (any role/depth)
     progress_cb: Optional[Callable] = None,  # detached evidence for on-demand reports
+    retry_record: Optional[dict] = None,  # foreground only, never persisted
 ) -> dict:
     """Run the autonomous agent loop (mirrors AutonomousKernel.ts).
 
@@ -12753,6 +12754,8 @@ def run_agent_loop(
     # (compaction, memory consolidation) can stamp the same trajectory on their
     # training-capture labels instead of arriving unattributed.
     state["_run_id"] = _run_id
+    if retry_record is not None:
+        retry_record["run_id"] = _run_id
     _publish_progress_state(_runtime_info, state, "preparing")
     # Training-capture label for this run's turns. Overridable so a caller that
     # spawns agents for something other than doing the user's work — a
@@ -13047,6 +13050,16 @@ def run_agent_loop(
             _supp_text = str(_supp or "").strip()
             if _supp_text == "/evolve" or _supp_text.startswith("/evolve "):
                 _idea = _supp_text[len("/evolve"):].strip()
+                _first_word = _idea.split(None, 1)[0].lower() if _idea else ""
+                if _first_word in {
+                    "status", "branches", "open", "chat", "review", "test",
+                    "activate", "disable", "candidates", "list", "profiles",
+                    "profile", "use", "rollback", "help",
+                }:
+                    deps.console.print(
+                        f"\n[yellow]Run `{_supp_text}` at the main prompt after "
+                        "the current turn finishes.[/yellow]")
+                    continue
                 if not _idea:
                     _idea = "Create a useful project extension"
                 try:
@@ -13626,14 +13639,12 @@ def run_agent_loop(
             prompt_template = _MINIMAL_PROMPT_TEMPLATE
         else:
             prompt_template = _custom_cli_prop or _default_managed_prompt
-        if _startup_prompt_append and _prompt_tier != "lite":
-            # Appended, never substituted: the product prompt carries the
-            # safety, tool and completion contracts.
-            prompt_template = (
-                prompt_template.rstrip()
-                + "\n\n<startup_instructions>\n"
-                + _startup_prompt_append
-                + "\n</startup_instructions>\n")
+        startup_section = (
+            "\n\n<startup_instructions>\n" + _startup_prompt_append
+            + "\n</startup_instructions>\n" if _startup_prompt_append else ""
+        )
+        if startup_section and not _lite_mode:
+            prompt_template = prompt_template.rstrip() + startup_section
         prompt_override = (state.get('_prompt_override') or "").strip()
         if prompt_override and _prompt_tier != "lite":
             prompt_template = (
@@ -13759,7 +13770,7 @@ def run_agent_loop(
         role_prompt = ""
         confidence_guidance = ""
         if _lite_mode:
-            system_prompt = build_lite_system_prompt(mode_section, _durable_rules_text)
+            system_prompt = build_lite_system_prompt(mode_section, _durable_rules_text) + startup_section
         else:
             # NOTE: {{planMode}}, {{children}} and {{currentPath}} are no longer in
             # the generated template — their content moved to the transient tail so
@@ -13794,7 +13805,7 @@ def run_agent_loop(
                     system_prompt.rstrip()
                     + "\n\n<mode_guidance>\n" + mode_section + "\n</mode_guidance>"
                 )
-            # An application sub-terminal (/helpwo, /app) tells its agent whom it
+            # An application sub-terminal (/app) tells its agent whom it
             # serves. Empty in every ordinary CLI process.
             try:
                 import app_host as _app_host
@@ -14535,6 +14546,10 @@ def run_agent_loop(
         debug_entry = DebugEntry(
             timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             loop=_loop_id,
+            agent_id=str(agent_id or ""),
+            session_id=str(_session_id or ""),
+            run_id=str(_run_id or ""),
+            model=str(_live_status_model() or ""),
             user_input=user_input[:2000],
             current_path=state.get("cwd") or os.getcwd(),
             context_sizes={
@@ -14774,26 +14789,34 @@ def run_agent_loop(
                     # Live lifetime. This prevents Rich from switching to
                     # append/overflow rendering as prose grows (the source of
                     # duplicated prompts and deletion flicker).
+                    def _preview_cell_line(raw_line: str, budget: int) -> str:
+                        cleaned = raw_line.replace("\t", "    ").replace("\r", "")
+                        return _crop_cells(cleaned, budget)
+
                     _cap = 0 if _preview_mode == "off" else (3 if _preview_mode == "detail" else 1)
+                    _hint = _slow_thinking_hint(
+                        stream_state["gear"], _elapsed, bool(stream_state["reply"]),
+                        width=_cw - 2)
                     if _cap:
-                        _rlines = stream_state["reply"].splitlines() if stream_state["reply"] else []
+                        _rlines = ([ln for ln in stream_state["reply"].splitlines() if ln.strip()]
+                                   if stream_state["reply"] else [])
                         _tail = _rlines[-_cap:]
-                        _rows = [_crop_cells(line, _cw - 2) for line in _tail]
-                        _rows = ([""] * (_cap - len(_rows))) + _rows
+                        _rows = [_preview_cell_line(line, _cw - 2) for line in _tail]
+                        _rows = _rows + ([""] * (_cap - len(_rows)))
                         # Until the reply starts these rows are blank, so the
-                        # long-thinking hint takes the last one — the Live
+                        # long-thinking hint takes the first one — the Live
                         # region's height stays exactly what it was.
-                        _hint = _slow_thinking_hint(
-                            stream_state["gear"], _elapsed, bool(stream_state["reply"]),
-                            width=_cw - 2)
                         if _hint:
-                            _rows[-1] = _crop_cells(_hint, _cw - 2)
-                        parts.append(Text("\n".join(_rows), style="muted"))
+                            _rows[0] = _preview_cell_line(_hint, _cw - 2)
+                        parts.append(Text("\n".join(_rows), style="muted", no_wrap=True))
+                    elif _hint:
+                        parts.append(Text(_preview_cell_line(_hint, _cw - 2),
+                                          style="muted", no_wrap=True))
                     if stream_state["command"] and _detail:
-                        cmd_preview = stream_state["command"]
-                        if len(cmd_preview) > 120:
-                            cmd_preview = cmd_preview[:117] + "..."
-                        parts.append(Text(f"→ {cmd_preview}", style="#2ea043"))
+                        cmd_preview = _preview_cell_line(
+                            " ".join(str(stream_state["command"]).splitlines()),
+                            max(10, _cw - 4))
+                        parts.append(Text(f"→ {cmd_preview}", style="#2ea043", no_wrap=True))
                     return Group(*parts)
 
                 # Wrapper that re-computes _render() on every draw so the
@@ -14910,7 +14933,10 @@ def run_agent_loop(
         tool_calls = response.get("tool_calls") or []
         debug_entry.command = ", ".join(tc.get("name", "?") for tc in tool_calls) if tool_calls else ""
         debug_entry.done = response.get("done", len(tool_calls) == 0)
-        debug_entry.error = response.get("error", False)
+        _err_val = response.get("error", False)
+        debug_entry.error = bool(_err_val)
+        if isinstance(_err_val, str) and _err_val:
+            debug_entry.error_detail = _err_val[:2000]
         debug_entry.billing = response.get("_billing", {})
         if agent_id:
             reported = response.get("_billing") or {}
@@ -15357,7 +15383,6 @@ def run_agent_loop(
 
         if (depth == 0 and tool_calls and not _snapshot_attempted
                 and get_runtime_config("auto_snapshot")):
-            _snapshot_attempted = True
             _needs_snapshot = False
             for _pending_call in tool_calls:
                 _pending_tool = tools_mod.get_registry().get(
@@ -15368,30 +15393,26 @@ def run_agent_loop(
                     _needs_snapshot = True
                     break
             if _needs_snapshot:
+                # Only a batch that can actually mutate the workspace
+                # consumes this run's one snapshot attempt. Marking the
+                # attempt before this check meant a read-only first batch
+                # (read the file, then edit it — the common shape) left
+                # the whole turn without a checkpoint to undo or retry to.
+                _snapshot_attempted = True
                 try:
                     import snapshot as _snap
                     _label = f"task: {(original_input or '').strip()[:60]}"
                     _snap_cwd = os.getcwd()
-                    # Fire the snapshot on a daemon thread so the agent loop
-                    # isn't blocked by `git add -A` on large repos. The
-                    # checkpoint lands in the git object store and becomes
-                    # available via /undo once the thread finishes. Set
-                    # _snapshot_done optimistically so we don't retry.
+                    # Git commands have their own timeouts. A late worker
+                    # could capture the writes we are about to make.
                     state["_snapshot_done"] = True
-                    state["_snapshot_pending"] = True
-                    def _async_snap():
-                        try:
-                            _created = _snap.create(_snap_cwd, _label)
-                            if _created:
-                                state["_snapshot_sha"] = _created.get("sha")
-                        except Exception as _e:
-                            _diag("snapshot_create_failed", error=str(_e))
-                        finally:
-                            state["_snapshot_pending"] = False
-                    threading.Thread(target=_async_snap, daemon=True).start()
                     if events_cb is not None:
-                        deps.console.print(
-                            "[dim]Creating undo checkpoint…[/dim]")
+                        deps.console.print("[dim]Creating undo checkpoint…[/dim]")
+                    _created = _snap.create(_snap_cwd, _label)
+                    if _created:
+                        state["_snapshot_sha"] = _created["sha"]
+                        if retry_record is not None:
+                            retry_record["snapshot_sha"] = _created["sha"]
                 except Exception as _e:
                     _diag("snapshot_create_failed", error=str(_e))
 
@@ -15785,9 +15806,13 @@ def run_agent_loop(
                                 if _ro_batch is not None and _ro_batch[idx] is not None:
                                     result = _ro_batch[idx]
                                 else:
-                                    result = tools_mod.get_registry().invoke(
-                                        name, arguments, tool_ctx
-                                    )
+                                    invoke = tools_mod.get_registry().invoke
+                                    if retry_record is None:
+                                        result = invoke(name, arguments, tool_ctx)
+                                    else:
+                                        result = retry_record["files"].invoke(
+                                            invoke, name, arguments, tool_ctx,
+                                            getattr(_tool_definition, "capabilities", ()))
 
                         if (name in {"task.create", "task.update"}
                                 and result.get("ok")
@@ -16034,11 +16059,15 @@ def run_agent_loop(
                     debug_entry.exec_stdout = json.dumps(result, ensure_ascii=False, default=str)[:2000]
                 except (TypeError, ValueError):
                     debug_entry.exec_stdout = str(result)[:2000]
-                if not hasattr(debug_entry, "tool_calls_log"):
-                    debug_entry.tool_calls_log = []
+                try:
+                    _args_preview = json.dumps(arguments, ensure_ascii=False, default=str)[:2000]
+                except (TypeError, ValueError):
+                    _args_preview = str(arguments)[:2000]
                 debug_entry.tool_calls_log.append({
                     "name": name, "call_id": call_id,
                     "ok": result.get("ok", False), "via": result.get("via", "registry"),
+                    "returncode": _rc, "arguments": _args_preview,
+                    "result": debug_entry.exec_stdout,
                 })
 
                 if events_cb is not None:
@@ -16704,9 +16733,13 @@ def run_agent_loop(
             run_id=_run_id or "", agent_id=agent_id or "")
     except Exception as _repair_error:
         repair_signals.note_failure("on_turn_end", _repair_error)
-    _last_debug_entries = get_debug_logs()
-    if _last_debug_entries:
-        _last_debug_entries[-1].loop_exit_reason = _exit_reason
+    # The list is newest-first, so this run's final entry is the FIRST one
+    # carrying this run's id — not the last element (the oldest entry in the
+    # whole buffer, which is what this used to annotate).
+    for _entry in get_debug_logs():
+        if _run_id and _entry.run_id == _run_id:
+            _entry.loop_exit_reason = _exit_reason
+            break
 
     # ── Long-term memory consolidation (write side of the memory network) ──
     # On a genuinely completed task, mine the conversation for durable,
@@ -16803,7 +16836,8 @@ def run_agent_loop(
         try:
             self_info.chat_history = chat_history
             self_info.state = state
-            agent_persistence.save_agent_state(self_info)
+            if not agent_persistence.save_agent_state(self_info):
+                _diag("agent_state_save_failed", agent_id=self_info.id)
         except Exception as e:
             _persist_warn("save_agent_state(loop exit)", e)
 

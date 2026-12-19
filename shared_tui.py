@@ -183,6 +183,14 @@ class SharedBrowserState:
         self.status_tone = "warn"
         return entry
 
+    def deletion_result(self, path: str, removed: Optional[int]) -> None:
+        self.pending_delete = None
+        if removed is None:
+            self.set_status(f"Deletion queued for {path}. Refresh to check progress.")
+        else:
+            self.remove_local_subtree(path)
+            self.set_status(f"Deleted {path} ({removed} objects).", "ok")
+
     def cancel_delete(self) -> None:
         if self.pending_delete is not None:
             self.pending_delete = None
@@ -400,8 +408,9 @@ def run_shared_tui(
             return
         try:
             removed = client.remove(target.path)
-            state.remove_local_subtree(target.path)
-            state.set_status(f"Deleted {target.path} ({removed} objects).", "ok")
+            state.deletion_result(target.path, removed)
+            if removed is None:
+                return
             try:
                 state.usage = client.usage()
             except ss.SharedStorageError:

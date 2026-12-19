@@ -14,10 +14,14 @@ const NavigationPreferences = createNavigationPreferences(NavReact);
 const NAV = {
   zh: [['下载', '/download'], ['演示', '/demo'], ['插件市场', '/plugins'], ['应用市场', '/apps'], ['文档', '/docs']],
   en: [['Download', '/download'], ['Demo', '/demo'], ['Plugins', '/plugins'], ['Apps', '/apps'], ['Docs', '/docs']],
+  es: [['Descargar', '/download'], ['Demo', '/demo'], ['Plugins', '/plugins'], ['Aplicaciones', '/apps'], ['Documentación', '/docs']],
+  ja: [['ダウンロード', '/download'], ['デモ', '/demo'], ['プラグイン', '/plugins'], ['アプリ', '/apps'], ['ドキュメント', '/docs']],
+  fr: [['Télécharger', '/download'], ['Démo', '/demo'], ['Plugins', '/plugins'], ['Applications', '/apps'], ['Documentation', '/docs']],
+  de: [['Herunterladen', '/download'], ['Demo', '/demo'], ['Plugins', '/plugins'], ['Apps', '/apps'], ['Dokumentation', '/docs']],
 };
 
 export default function Header() {
-  const { lang, toggleLang, t } = useLanguage();
+  const { lang, changeLang, t } = useLanguage();
   const { theme, toggleTheme } = useTheme();
   const auth = useAuth();
   const { data: session, isPending } = auth.useSession();
@@ -81,22 +85,22 @@ export default function Header() {
   return <header className="site-header" ref={headerRef}>
     <div className="header-inner">
       <Link to="/download" className="header-brand" aria-label="Laintas CLI"><BrandMark compact /><span translate="no">laintas_cli</span><small>{version}</small></Link>
-      <nav className="header-nav" aria-label={lang === 'zh' ? '主导航' : 'Main navigation'}>{navLinks}</nav>
+      <nav className="header-nav" aria-label={t.ui.mainNav}>{navLinks}</nav>
       <div className="header-actions">
-        <NavigationPreferences language={lang} theme={theme} onLanguageChange={next => { if (next !== lang) toggleLang(); }} onThemeChange={toggleTheme} />
+        <NavigationPreferences language={lang} theme={theme} onLanguageChange={next => { if (next !== lang) changeLang(next); }} onThemeChange={toggleTheme} />
         <DropdownMenu open={userOpen} onOpenChange={open => { setUserOpen(open); if (open) setMobileOpen(false); }}>
           <DropdownMenuTrigger asChild>
-            <button type="button" className="user-trigger" aria-label={lang === 'zh' ? '账户菜单' : 'Account menu'}>
+            <button type="button" className="user-trigger" aria-label={t.ui.accountMenu}>
               {isPending ? <span className="loading-dot" /> : loggedIn ? <span className="user-initial">{(session.user?.name || session.user?.email || '?').charAt(0).toUpperCase()}</span> : <UserRound aria-hidden="true" size={16} />}
               <ChevronDown aria-hidden="true" size={12} />
             </button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" sideOffset={12}>
-            <DropdownMenuLabel><div className="account-meta"><strong>{loggedIn ? session.user?.name || t.user.guest : t.user.guest}</strong><span>{loggedIn ? session.user?.email : lang === 'zh' ? '登录后查看账户与用量' : 'Sign in to view your account'}</span>{balance != null && <code>{new Intl.NumberFormat(lang === 'zh' ? 'zh-CN' : 'en-US', { style: 'currency', currency: 'USD' }).format(balance / 100)}</code>}</div></DropdownMenuLabel>
+            <DropdownMenuLabel><div className="account-meta"><strong>{loggedIn ? session.user?.name || t.user.guest : t.user.guest}</strong><span>{loggedIn ? session.user?.email : t.ui.signInHint}</span>{balance != null && <code>{new Intl.NumberFormat({ zh: 'zh-CN', en: 'en-US', es: 'es-ES', ja: 'ja-JP', fr: 'fr-FR', de: 'de-DE' }[lang] || 'en-US', { style: 'currency', currency: 'USD' }).format(balance / 100)}</code>}</div></DropdownMenuLabel>
             <DropdownMenuGroup>
               {loggedIn ? <>
                 <DropdownMenuItem asChild><a href="https://laintas.com/settings"><Settings aria-hidden="true" />{t.user.settings}</a></DropdownMenuItem>
-                <DropdownMenuItem disabled={signingOut} onSelect={event => { event.preventDefault(); void signOut(); }}><LogOut aria-hidden="true" />{signingOut ? (lang === 'zh' ? '正在退出…' : 'Signing out…') : t.user.logout}</DropdownMenuItem>
+                <DropdownMenuItem disabled={signingOut} onSelect={event => { event.preventDefault(); void signOut(); }}><LogOut aria-hidden="true" />{signingOut ? t.ui.signingOut : t.user.logout}</DropdownMenuItem>
               </> : <>
                 <DropdownMenuItem asChild><a href={`/api/sso/login?return_to=${returnTo}`}><LogIn aria-hidden="true" />{t.user.login}</a></DropdownMenuItem>
                 <DropdownMenuItem asChild><a href={`/api/sso/login?mode=register&return_to=${returnTo}`}><UserRound aria-hidden="true" />{t.user.register}</a></DropdownMenuItem>
@@ -104,9 +108,9 @@ export default function Header() {
             </DropdownMenuGroup>
           </DropdownMenuContent>
         </DropdownMenu>
-        <button type="button" ref={mobileTrigger} className="mobile-nav-trigger" aria-expanded={mobileOpen} aria-controls="mobile-navigation" aria-label={lang === 'zh' ? (mobileOpen ? '关闭导航' : '打开导航') : (mobileOpen ? 'Close navigation' : 'Open navigation')} onClick={() => { setMobileOpen(open => !open); setUserOpen(false); }}>{mobileOpen ? <X size={20} /> : <Menu size={20} />}</button>
+        <button type="button" ref={mobileTrigger} className="mobile-nav-trigger" aria-expanded={mobileOpen} aria-controls="mobile-navigation" aria-label={mobileOpen ? t.ui.closeNav : t.ui.openNav} onClick={() => { setMobileOpen(open => !open); setUserOpen(false); }}>{mobileOpen ? <X size={20} /> : <Menu size={20} />}</button>
       </div>
     </div>
-    <nav id="mobile-navigation" className="mobile-navigation" hidden={!mobileOpen} aria-label={lang === 'zh' ? '移动端导航' : 'Mobile navigation'}>{navLinks}</nav>
+    <nav id="mobile-navigation" className="mobile-navigation" hidden={!mobileOpen} aria-label={t.ui.mobileNav}>{navLinks}</nav>
   </header>;
 }

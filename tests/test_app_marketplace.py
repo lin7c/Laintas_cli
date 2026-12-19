@@ -41,9 +41,9 @@ class AppMarketplaceTests(unittest.TestCase):
         self.work = Path(self.tmp.name) / "work"
         self.home.mkdir()
         self.work.mkdir()
-        os.environ["LAINTAS_HOME"] = str(self.home)
-        import paths
-        paths.configure_account = getattr(paths, "configure_account", lambda *_a, **_k: None)
+        home_env = mock.patch.dict(os.environ, LAINTAS_HOME=str(self.home))
+        home_env.start()
+        self.addCleanup(home_env.stop)
         # app_host reads paths.LAINTAS_HOME at call time via _home().
         self._home_patch = mock.patch.object(app_host, "_home", return_value=self.home)
         self._home_patch.start()

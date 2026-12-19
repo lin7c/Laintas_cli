@@ -8,12 +8,14 @@ import agent_loop as runtime
 import agent_persistence
 import app_host
 import laintas_cli
+import startup_mail
 
 
 class TopologyTests(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        self.app_dir = Path(directory.name)
         for target, attr, value in (
             (runtime, "_agent_registry", {}),
             (runtime, "_terminal_registry", {}),
@@ -153,3 +155,27 @@ class TopologyTests(unittest.TestCase):
                 laintas_cli._app_terminal_factory({"name": "x", "cwd": "/tmp/path with spaces", "command": "bash"})
         terminal.assert_called_once_with("cd '/tmp/path with spaces' && bash", timeout=0, use_tmux=False)
         terminal.return_value.close.assert_called_once()
+
+    def test_restored_app_posts_its_project_url_on_ready(self):
+        app_dir = self.app_dir
+        manifest = self.manifest(dict(self.data, description="Restored project"))
+        app_url = "http://127.0.0.1:54321"
+        status = {"status": "ready", "mode": "app", "app_url": app_url}
+        with mock.patch.object(laintas_cli, "_APP_LAUNCHES", {}), \
+                mock.patch.object(app_host, "discover_manifests", return_value=({"demo": manifest}, {})) as discover, \
+                mock.patch.object(app_host, "is_trusted", return_value=True), \
+                mock.patch.object(app_host, "ensure_state", return_value=(app_dir, {})), \
+                mock.patch.object(laintas_cli, "_spawn_app_terminal", return_value=(self.shell, "restored")), \
+                mock.patch.object(app_host, "wait_runtime", return_value=status) as wait, \
+                mock.patch.object(laintas_cli.threading, "Thread") as thread, \
+                mock.patch.object(startup_mail, "post") as post:
+            self.assertIs(laintas_cli._create_restored_terminal_session({
+                "kind": "app", "app_name": "demo", "last_cwd": str(app_dir),
+            }), self.shell)
+            post.assert_not_called()
+            thread.call_args.kwargs["target"]()
+        wait.assert_called_once_with(app_dir, "restored", timeout=90.0, alive=self.shell.is_alive)
+        discover.assert_called_with(str(app_dir))
+        self.assertEqual(post.call_args.args[0], "app:demo")
+        self.assertIn(app_url, post.call_args.args[1])
+        self.assertIn("Restored project", post.call_args.args[2])

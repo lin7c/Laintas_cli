@@ -11,7 +11,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MODULES = ("ai_pow.py", "ai_pow_scoring.py", "ai_pow_report.py")
+MODULES = ("ai_pow.py", "ai_pow_scoring.py", "ai_pow_report.py", "ai_pow_portfolio.py")
 
 
 def main(argv: list) -> int:

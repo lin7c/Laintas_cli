@@ -440,7 +440,9 @@ class ComHttpTests(unittest.TestCase):
         self.com = _load_com_server()
         self.home = tempfile.TemporaryDirectory()
         self.addCleanup(self.home.cleanup)
-        os.environ["LAINTAS_HOME"] = self.home.name
+        bridge_env = mock.patch.dict(os.environ, LAINTAS_HOME=self.home.name)
+        bridge_env.start()
+        self.addCleanup(bridge_env.stop)
         self.host = app_host_bridge.start(token="host-tok", port=0)
         self.addCleanup(app_host_bridge.stop)
         os.environ["LAINTAS_HOST_BRIDGE_URL"] = self.host["url"]
@@ -474,6 +476,7 @@ class ComHttpTests(unittest.TestCase):
         self.httpd = self.com.ThreadingHTTPServer(("127.0.0.1", self.port), self.com.Handler)
         thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         thread.start()
+        self.addCleanup(self.httpd.server_close)
         self.addCleanup(self.httpd.shutdown)
         self.base = f"http://127.0.0.1:{self.port}"
 
@@ -704,7 +707,7 @@ class HostBridgeHireTests(unittest.TestCase):
                 else:
                     os.environ["LAINTAS_HOME"] = prev_home
 
-    def test_local_echo_for_noecho_shell_pty_shows_typing_backspace_and_enter(self):
+    def test_noecho_pty_keeps_password_out_of_snapshots_and_shared_output(self):
         import pty as _pty
         import termios as _termios
 
@@ -714,7 +717,7 @@ class HostBridgeHireTests(unittest.TestCase):
             attrs[3] &= ~_termios.ECHO
             _termios.tcsetattr(slave_fd, _termios.TCSANOW, attrs)
 
-            chunks = []
+            chunks = ["Password: "]
 
             class FakeNoEchoShell:
                 def __init__(self, fd):
@@ -741,18 +744,13 @@ class HostBridgeHireTests(unittest.TestCase):
             sess = FakeNoEchoShell(master_fd)
             term = SimpleNamespace(name="sh-echo", kind="shell", session=sess)
             with mock.patch("agent_loop.get_terminal", return_value=term):
-                status, res = app_host_bridge.send_host_terminal_input({"name": "sh-echo", "keys": "lsx"})
-                self.assertEqual(status, 200)
-                self.assertEqual(res.get("output"), "$ lsx")
-
-                status, res = app_host_bridge.send_host_terminal_input({"name": "sh-echo", "keys": "\x7f"})
-                self.assertEqual(status, 200)
-                self.assertEqual(res.get("output"), "$ ls")
-
-                status, res = app_host_bridge.send_host_terminal_input({"name": "sh-echo", "keys": "\n"})
-                self.assertEqual(status, 200)
-                self.assertEqual(res.get("output"), "$ ls\n")
-                self.assertEqual(sess.full_output, "$ ls\n")
+                for keys in ("secretx", "\x7f", "\n"):
+                    status, res = app_host_bridge.send_host_terminal_input(
+                        {"name": "sh-echo", "keys": keys})
+                    self.assertEqual(status, 200)
+                    self.assertEqual(res.get("output"), "Password: ")
+                self.assertEqual(sess.full_output, "Password: ")
+                self.assertEqual(os.read(slave_fd, 64), b"secret\n")
         finally:
             os.close(master_fd)
             os.close(slave_fd)

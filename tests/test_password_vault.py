@@ -582,7 +582,8 @@ class TestModelFacingTools(unittest.TestCase):
         shutil.rmtree(self.home, ignore_errors=True)
 
     def test_list_without_vault_reports_no_vault(self):
-        with mock.patch.dict(os.environ, {"HOME": self.home}):
+        with mock.patch.dict(os.environ, HOME=self.home,
+                             LAINTAS_HOME=os.path.join(self.home, ".laintas")):
             result = self.list_tool.invoke({}, tools.ToolCtx())
         self.assertFalse(result["ok"])
         self.assertEqual(result["status"], "no_vault")
@@ -594,7 +595,8 @@ class TestModelFacingTools(unittest.TestCase):
         vault.add_entry("Work account", ["https://example.com"],
                         "secret-user", "secret-password")
         vault.lock()
-        with mock.patch.dict(os.environ, {"HOME": self.home}):
+        with mock.patch.dict(os.environ, HOME=self.home,
+                             LAINTAS_HOME=os.path.join(self.home, ".laintas")):
             result = self.list_tool.invoke({}, tools.ToolCtx())
         self.assertTrue(result["ok"])
         self.assertEqual(len(result["entries"]), 1)
@@ -879,6 +881,97 @@ class TestVaultWorkflow(VaultDirTest):
             self.assertEqual(outcome.item.key, eid)
             self.assertEqual(browser._list_query, "qq")
 
+    def test_import_csv_ignores_extra_unkeyed_columns(self):
+        csv_text = (
+            "name,url,username,password,note\n"
+            "DirtyRow,https://dirty.example.com/login,alice,pw123,note,extra1,extra2\n"
+        )
+        stats = self.vault.import_csv(csv_text)
+        self.assertEqual(stats["imported"], 1)
+        entries = self.vault.list_entries()
+        self.assertEqual(entries[0]["description"], "DirtyRow")
+        self.assertEqual(entries[0]["origins"], ["https://dirty.example.com"])
+
+    def test_closing_vault_ui_preserves_clipboard_until_lock_or_expiry(self):
+        import password_vault_ui as ui
+        clip = {"value": b""}
+
+        def fake_run(cmd, input=None, **kwargs):
+            res = mock.Mock(returncode=0, stdout=b"")
+            if cmd == ["fake-copy"]:
+                clip["value"] = input or b""
+            elif cmd == ["fake-paste"]:
+                res.stdout = clip["value"]
+            return res
+
+        eid = self.vault.add_entry("GitHub", ["https://github.com"], "octocat", "top-secret-pw")
+        browser = mock.Mock()
+        browser.detail_cache = {}
+        browser.run.side_effect = [
+            ui.resource_ui.UIOutcome("copy_secret", ui.resource_ui.UIItem(eid, "GitHub")),
+            ui.resource_ui.UIOutcome("cancel"),
+        ]
+        with mock.patch.object(ui, "_clipboard_commands", return_value=(["fake-copy"], ["fake-paste"])), \
+                mock.patch.object(ui.subprocess, "run", side_effect=fake_run), \
+                mock.patch.object(ui, "_make_browser", return_value=browser):
+            ui._run_session(self.vault)
+            # Closing the /password browser must NOT immediately wipe the copied secret.
+            self.assertEqual(clip["value"], b"top-secret-pw")
+            # Explicit lock immediately flushes the clipboard.
+            ui._lock_flow(self.vault)
+            self.assertEqual(clip["value"], b"")
+
+    def test_vault_browser_has_no_key_collisions_and_skips_idle_reloads(self):
+        import password_vault_ui as ui
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        self.vault.add_entry("Site [prod]", ["https://prod.example.com"], "u", "p")
+        with create_pipe_input() as pipe:
+            browser = ui._make_browser(self.vault, input=pipe, output=DummyOutput())
+            browser._build_application()
+            action_keys = {a.key for a in browser.actions}
+            # Must not collide with ResourceBrowser navigation/search bindings.
+            self.assertTrue(action_keys.isdisjoint({"g", "G", "x", "n", "N", "j", "k"}))
+            # Contextual footer shows Lock while unlocked (when wide) and
+            # prioritizes Unlock first while locked (even on narrow screens).
+            with mock.patch("shutil.get_terminal_size", return_value=mock.Mock(columns=160, lines=30)):
+                unlocked_footer = "".join(t for _, t in browser._footer_fragments())
+            self.assertIn("Lock", unlocked_footer)
+            self.assertNotIn("Unlock", unlocked_footer)
+
+            browser.reload()
+            browser._last_unlocked = self.vault.is_unlocked()
+            with mock.patch.object(self.vault, "list_entries", wraps=self.vault.list_entries) as spy:
+                browser._refresh_live()
+                self.assertEqual(spy.call_count, 0)
+                self.vault.lock()
+                with mock.patch("shutil.get_terminal_size", return_value=mock.Mock(columns=80, lines=24)):
+                    locked_footer = "".join(t for _, t in browser._footer_fragments())
+                self.assertIn("Unlock", locked_footer)
+                self.assertNotIn("Lock", locked_footer)
+                browser._refresh_live()
+                self.assertEqual(spy.call_count, 1)
+
+    def test_choose_entry_and_edit_escape_rich_markup(self):
+        import password_vault_ui as ui
+        eid = self.vault.add_entry("Prod [us-east] [/bold]", ["https://prod.example.com"], "u", "p")
+        seen = {}
+
+        def fake_select(rows, **kwargs):
+            seen["rows"] = rows
+            seen["title"] = kwargs.get("title", "")
+            return None
+
+        with mock.patch.object(ui, "_select_dialog", side_effect=fake_select):
+            ui._choose_entry(self.vault, "Pick")
+        self.assertIn(r"\[us-east]", seen["rows"][0][0])
+        self.assertIn(r"\[/bold]", seen["rows"][0][0])
+
+        with mock.patch.object(ui, "_select_dialog", side_effect=fake_select):
+            ui._edit_flow(self.vault, eid)
+        self.assertIn(r"\[us-east]", seen["title"])
+
 
 class TestInteractiveUiPty(unittest.TestCase):
     """Drives the real UI through a PTY and asserts the core promise:
@@ -909,7 +1002,7 @@ class TestInteractiveUiPty(unittest.TestCase):
         proc = subprocess.Popen(
             [sys.executable, "-c", driver], stdin=slave, stdout=slave,
             stderr=slave, cwd=root,
-            env=dict(os.environ, HOME=home), preexec_fn=preexec)
+            env=dict(os.environ, HOME=home, LAINTAS_HOME=os.path.join(home, ".laintas")), preexec_fn=preexec)
         os.close(slave)
         def cleanup():
             if proc.poll() is None:

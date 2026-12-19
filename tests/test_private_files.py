@@ -119,7 +119,9 @@ def test_transfer_evidence_and_memory_mutation_checks(workspace, monkeypatch):
     import skills
     root, folder, file, ctx = workspace
     pf.set_rule(folder, noRead=True, noWrite=True)
-    assert not tools._bi_storage_put({'local_path': str(file), 'path': 'remote.txt'}, ctx)['ok']
+    import storage_mcp_bridge
+    _bridge_put = {t.name: t for t in storage_mcp_bridge.build_tools()}['mcp.storage.put']
+    assert not _bridge_put.invoke({'local_path': str(file), 'path': 'remote.txt'}, ctx)['ok']
     assert tools._resolve_evidence([str(file)], ctx)[1]
     assert tools._check_file_write_policy(str(file), ctx, '')['status'] == 'private_file_denied'
     monkeypatch.setattr(memory_system, 'MEMORY_DIR', root / 'test-memory')
@@ -237,7 +239,9 @@ def test_retask_and_storage_get_enforce_write_protection(workspace):
         pf.check_tool('retask.update', {'path': str(folder / 'plan.retask.md')}, str(root))
     with pytest.raises(pf.PrivateFileError):
         pf.check_tool('storage.get', {'path': 'remote.txt', 'local_path': str(folder / 'out.txt')}, str(root))
-    assert not tools._bi_storage_get({'path': 'remote.txt', 'local_path': str(folder / 'out.txt')}, ctx)['ok']
+    import storage_mcp_bridge
+    _bridge_get = {t.name: t for t in storage_mcp_bridge.build_tools()}['mcp.storage.get']
+    assert not _bridge_get.invoke({'path': 'remote.txt', 'local_path': str(folder / 'out.txt')}, ctx)['ok']
 
 
 def test_explain_scan_sensitive_and_prune_stale(workspace):

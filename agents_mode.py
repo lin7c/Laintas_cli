@@ -284,35 +284,39 @@ _STYLE_BASE = {
     **_panel_md_styles(),
 }
 
-#: dark hex → light hex. Every hex in _STYLE_BASE (including the md.*
-#: defaults injected by _panel_md_styles) must have an entry or keep its dark
-#: value; the set below covers them all so light mode has no dark leftovers.
-_LIGHT_HEX = {
-    # surfaces / lines
-    "#0d1117": "#ffffff", "#0a0e13": "#f6f8fa", "#161b22": "#eaeef2",
-    "#10151c": "#eef1f5", "#11161d": "#eaeef2", "#21262d": "#d0d7de",
-    "#1c2128": "#eaeef2", "#262c36": "#d0d7de", "#30363d": "#d0d7de",
-    "#3d444d": "#8c959f",
-    # foreground greys
-    "#f0f6fc": "#1f2328", "#e6edf3": "#24292f", "#c9d1d9": "#24292f",
-    "#b1bac4": "#57606a", "#8b949e": "#57606a", "#6e7681": "#6e7781",
-    "#484f58": "#818b98",
-    # greens
-    "#3fb950": "#116329", "#4ade80": "#116329", "#2ea043": "#176f2c",
-    "#238636": "#1a7f37", "#10261a": "#dafbe1",
-    # reds
-    "#f85149": "#cf222e", "#ffa198": "#a40e26", "#da3633": "#cf222e",
-    # yellows
-    "#e3b341": "#9a6700", "#d29922": "#9a6700", "#2d2213": "#fff8c5",
-    "#5c4813": "#4d2d00",
-    # blues
-    "#58a6ff": "#0969da", "#1f6feb": "#0969da", "#264f78": "#0969da",
-    # purples
-    "#a78bfa": "#8250df", "#d2a8ff": "#8250df", "#a371f7": "#8250df",
-    "#2a1f3d": "#fbefff",
-    # markdown extras
-    "#ffa657": "#953800",
+#: Surface/tint hexes in _STYLE_BASE that are NOT role colors (root and
+#: panel backgrounds, hover tints, badge/chip tints). Their light values
+#: stay a hand table; every other hex is translated through the role
+#: palettes by _role_hex_table, so this view follows terminal_theme (and
+#: the user's /theme overrides) instead of restating the palette.
+_LIGHT_HEX_EXTRA = {
+    "#0d1117": "#ffffff", "#0a0e13": "#f6f8fa", "#10151c": "#eef1f5",
+    "#11161d": "#eaeef2", "#1c2128": "#eaeef2", "#262c36": "#d0d7de",
+    "#30363d": "#d0d7de", "#3d444d": "#8c959f", "#b1bac4": "#57606a",
+    "#10261a": "#dafbe1", "#ffa198": "#a40e26", "#da3633": "#cf222e",
+    "#2d2213": "#fff8c5", "#5c4813": "#4d2d00", "#1f6feb": "#0969da",
+    "#264f78": "#0969da", "#2a1f3d": "#fbefff",
 }
+
+
+def _role_hex_table(target_mode: str) -> dict[str, str]:
+    """dark base hex -> target-mode hex, for every role color.
+
+    Built from terminal_theme: the dark column of PALETTES supplies the
+    keys, palette(target_mode) (user overrides included) the values, so
+    both light translation and dark-mode user overrides reach this view
+    through the one role table. ``track`` is skipped: its dark value is
+    shared with ``faint``, and the faint (text-side) mapping is the safe
+    one for the keys that use it here.
+    """
+    table: dict[str, str] = {}
+    target = terminal_theme.palette(target_mode)
+    for role, dark_hex in terminal_theme.PALETTES["dark"].items():
+        if dark_hex and role != "track":
+            table[dark_hex.lower()] = target[role]
+    if target_mode == "light":
+        table.update(_LIGHT_HEX_EXTRA)
+    return table
 
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}")
 
@@ -360,11 +364,16 @@ def _theme_signature():
     """Cheap fingerprint of every input the Agents palette depends on.
 
     Called on every animation tick (≤30/s): three stat-free config reads plus
-    two os.stat calls, so following the outside world costs nothing.
+    three os.stat calls, so following the outside world costs nothing.
     """
     md_name = ""
     custom_mtime = None
     pref_mtime = None
+    theme_mtime = None
+    try:
+        theme_mtime = terminal_theme.custom_path().stat().st_mtime
+    except OSError:
+        theme_mtime = None
     try:
         md_name = str(agent_loop.get_runtime_config("markdown_theme")
                       or "default")
@@ -384,7 +393,7 @@ def _theme_signature():
             pref_mtime = None
     except Exception:
         pass
-    return (_current_theme_name(), md_name, custom_mtime, pref_mtime)
+    return (_current_theme_name(), md_name, custom_mtime, pref_mtime, theme_mtime)
 
 
 _STYLE_CACHE: dict = {}
@@ -394,8 +403,9 @@ _PREF_MTIME_SEEN: list = [None]
 def _build_agents_style(theme: str) -> Style:
     rules = dict(_STYLE_BASE)
     rules.update(_panel_md_styles())  # re-derived for the active markdown_theme
-    if theme == "light":
-        rules = {k: _translate_hex(v, _LIGHT_HEX) for k, v in rules.items()}
+    if theme in ("dark", "light"):
+        table = _role_hex_table(theme)
+        rules = {k: _translate_hex(v, table) for k, v in rules.items()}
     elif theme == "mono":
         rules = {k: _strip_hex(v) for k, v in rules.items()}
     return Style.from_dict(rules)

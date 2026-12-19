@@ -27,7 +27,7 @@
     approvals: [],
     editingAgentId: null,
     lastSnapshotAt: 0,
-    snapshotByName: {},
+    snapshotByName: Object.create(null),
     approvalHistory: [],
     workspaceView: "grid",
     workspaceAnimating: false,
@@ -562,20 +562,49 @@
     return raw.replace(/^\n+/, "");
   }
 
+  let snapshotGen = 0;
+  const snapshotRequests = new Map();
+
+  function setCurrentSession(id) {
+    if (!id || id === state.currentSession) return;
+    state.currentSession = id;
+    state.snapshotByName = Object.create(null);
+    snapshotRequests.clear();
+    snapshotGen++;
+    state.lastSnapshotAt = 0;
+    state.activeTerminal = null;
+    state.workspaceView = "grid";
+    state.terminals = [];
+    if (els.termOutput) els.termOutput.textContent = "";
+    if (els.termGrid) els.termGrid.replaceChildren();
+    window.clearTimeout(termKeyFlush);
+    termKeyFlush = 0;
+    termKeyQueue = "";
+    termKeyTarget = null;
+  }
+
+  function beginSnapshot(name) {
+    const request = { session: state.currentSession };
+    snapshotRequests.set(name, request);
+    return request;
+  }
+
+  function currentSnapshot(name, request) {
+    return request.session === state.currentSession && snapshotRequests.get(name) === request;
+  }
+
   async function fetchSnapshot(name) {
+    const request = beginSnapshot(name);
     try {
-      const data = await json(`/api/terminals/${encodeURIComponent(name)}/snapshot`);
-      const normalized = normalizeSnapshotText(snapshotText(data));
-      if (normalized) state.snapshotByName[name] = normalized;
-      else if (!state.snapshotByName[name]) state.snapshotByName[name] = "(no recent output)";
+      const data = await json(`/api/terminals/${encodeURIComponent(name)}/snapshot?session=${encodeURIComponent(request.session)}`);
+      if (!currentSnapshot(name, request)) return;
+      state.snapshotByName[name] = normalizeSnapshotText(snapshotText(data)) || "(no recent output)";
     } catch (error) {
-      if (!state.snapshotByName[name]) {
+      if (currentSnapshot(name, request) && !state.snapshotByName[name]) {
         state.snapshotByName[name] = error.message || "Could not read this workplace.";
       }
     }
   }
-
-  let snapshotGen = 0;
 
   async function refreshSnapshot() {
     if (state.open !== "workspace") return;
@@ -835,10 +864,15 @@
   }
 
   let termKeyQueue = "";
+  let termKeyTarget = null;
   let termKeyFlush = 0;
 
   function queueTermKeys(keys) {
     if (!keys || state.workspaceView !== "expanded" || !state.activeTerminal) return;
+    if (termKeyTarget !== state.activeTerminal) {
+      termKeyQueue = "";
+      termKeyTarget = state.activeTerminal;
+    }
     termKeyQueue += keys;
     if (!termKeyFlush) termKeyFlush = window.setTimeout(flushTermKeys, 16);
   }
@@ -847,20 +881,20 @@
     termKeyFlush = 0;
     const keys = termKeyQueue;
     termKeyQueue = "";
-    const name = state.activeTerminal;
-    if (!keys || !name) return;
+    const name = termKeyTarget;
+    termKeyTarget = null;
+    if (!keys || !name || name !== state.activeTerminal) return;
+    const request = beginSnapshot(name);
     try {
       const result = await json("/api/terminals/input", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, keys }),
+        body: JSON.stringify({ name, keys, session: request.session }),
       });
-      if (result && typeof result.output === "string") {
-        const normalized = normalizeSnapshotText(result.output);
-        if (normalized) {
-          state.snapshotByName[name] = normalized;
-          paintSnapshots();
-        }
+      if (request.session !== state.currentSession) return;
+      if (currentSnapshot(name, request) && result && typeof result.output === "string") {
+        state.snapshotByName[name] = normalizeSnapshotText(result.output) || "(no recent output)";
+        paintSnapshots();
       }
       [60, 220, 520].forEach((ms) => {
         window.setTimeout(() => {
@@ -868,6 +902,7 @@
         }, ms);
       });
     } catch (error) {
+      if (!currentSnapshot(name, request)) return;
       if (error && error.status === 404 && String(error.message || "").toLowerCase() === "not found") {
         appendSystem("Terminal input is unavailable on this com server or host CLI. Restart com and update laintas-cli to v2.4.0+.");
       } else {
@@ -1137,19 +1172,23 @@
   }
 
   async function loadRoster() {
+    const cache = state.snapshotByName;
     const roster = await json("/api/roster");
+    if (cache !== state.snapshotByName) return;
+    setCurrentSession(roster.session);
     state.agents = roster.agents || [];
     state.terminals = roster.terminals || [];
     if (roster.presets) state.presets = roster.presets;
-    if (roster.session) state.currentSession = roster.session;
     if (roster.chat_agent_id) state.chatAgentId = roster.chat_agent_id;
     syncTalkUi();
   }
 
   async function loadSessions() {
+    const cache = state.snapshotByName;
     const data = await json("/api/sessions");
+    if (cache !== state.snapshotByName) return data;
     state.sessions = data.sessions || [];
-    state.currentSession = data.current || state.currentSession;
+    setCurrentSession(data.current);
     state.hostConfigured = Boolean(data.host_configured);
     state.appConfigured = Boolean(data.app_configured);
     if (Array.isArray(data.available_agents)) state.availableAgents = data.available_agents;
@@ -1273,6 +1312,7 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id }),
       });
+      setCurrentSession(id);
       clearThread();
       state.activeTerminal = null;
       await loadSessions();
@@ -1286,12 +1326,13 @@
 
   async function closeSession(id) {
     try {
-      await json("/api/sessions/close", {
+      const closed = await json("/api/sessions/close", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id }),
       });
       const stayed = state.currentSession === id;
+      setCurrentSession(closed.current);
       await loadSessions();
       if (stayed || state.currentSession === "host") {
         clearThread();
@@ -1950,11 +1991,12 @@
       return;
     }
     try {
-      await json("/api/sessions", {
+      const created = await json("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: user, title: user, agent_ids: agentIds }),
       });
+      setCurrentSession(created.current || created.session);
       els.sessionUser.value = "";
       state.memberIds = ["primary"];
       if (els.sessionMembers) els.sessionMembers.hidden = true;
@@ -2003,7 +2045,7 @@
     try {
       const boot = await json("/api/bootstrap");
       if (boot.presets) state.presets = boot.presets;
-      if (boot.session) state.currentSession = boot.session;
+      setCurrentSession(boot.session);
       state.hostConfigured = Boolean(boot.host_bridge_configured);
       state.appConfigured = Boolean(boot.app_bridge_configured);
       if (boot.appearance && boot.appearance.theme) applyTheme(boot.appearance.theme);
@@ -2500,7 +2542,7 @@
     if (!session) return;
     const ids = state.memberIds.length ? state.memberIds : ["primary"];
     try {
-      await json("/api/sessions", {
+      const created = await json("/api/sessions", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ id: session.id, title: session.title, agent_ids: ids }),

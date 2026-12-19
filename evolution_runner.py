@@ -80,13 +80,46 @@ kind, root = sys.argv[1], pathlib.Path(sys.argv[2])
 class Reg:
     def __init__(self, fn): self.fn=fn
     def register(self, *args, **kwargs): return self.fn(*args, **kwargs)
+class FakeBackend:
+    def chat(self, *args, **kwargs):
+        raise RuntimeError("backend.chat is unavailable during setup()")
+class FakeTasks:
+    def run(self, *args, **kwargs):
+        raise RuntimeError("tasks.run is unavailable during setup()")
+class FakeAccount:
+    signed_in = False
 class Fake:
-    def __init__(self):
-        self.registered_commands=[]; self.registered_tools=[]; self.registered_loops=[]
+    def __init__(self, name, directory):
+        self.name = name
+        self.directory = directory
+        self.cwd = str(directory)
+        self.console = None
+        self.backend = FakeBackend()
+        self.tasks = FakeTasks()
+        self.laintas = FakeAccount()
+        self.registered_commands=[]; self.registered_tools=[]; self.registered_loops=[]; self.registered_observers=[]; self.registered_skills=[]
         self.commands=Reg(self.register_command); self.tools=Reg(self.register_tool); self.loop=Reg(self.register_loop)
-    def register_command(self, name, fn): self.registered_commands.append(name)
-    def register_tool(self, tool): self.registered_tools.append(getattr(tool, "name", "?"))
-    def register_loop(self, fn): self.registered_loops.append(getattr(fn, "__name__", "handler"))
+    def register_command(self, name, fn, **kwargs):
+        if not callable(fn): raise TypeError("register_command handler must be callable")
+        self.registered_commands.append(name)
+    def register_tool(self, tool, handler=None, spec=None):
+        if handler is None and spec is None and hasattr(tool, "name") and callable(getattr(tool, "invoke", None)):
+            self.registered_tools.append(str(getattr(tool, "name", "?")))
+            return
+        if not callable(handler):
+            raise TypeError("register_tool(name, handler, spec) needs a callable handler")
+        self.registered_tools.append(str(tool))
+    def register_loop(self, fn):
+        if not callable(fn): raise TypeError("register_loop handler must be callable")
+        self.registered_loops.append(getattr(fn, "__name__", "handler"))
+    def on(self, event, handler):
+        if not callable(handler): raise TypeError("on() handler must be callable")
+        self.registered_observers.append(str(event))
+    def register_skills(self, subdirectory="skills"):
+        target = (self.directory / str(subdirectory)).resolve()
+        if not str(target).startswith(str(self.directory.resolve())) or not target.is_dir():
+            raise ValueError("no skills directory at " + repr(subdirectory))
+        self.registered_skills.append(str(subdirectory))
 if kind == "extension":
     target=root/"main.py"; required="setup"
 else:
@@ -98,8 +131,9 @@ fn=getattr(module, required, None)
 if not callable(fn): raise RuntimeError("missing callable "+required)
 result={"callable": required}
 if kind == "extension":
-    fake=Fake(); fake.console=None; fake.backend=None; fake.cwd=str(root)
-    fn(fake); result.update(commands=fake.registered_commands, tools=fake.registered_tools, loops=fake.registered_loops)
+    fake=Fake(root.name, root)
+    fn(fake)
+    result.update(commands=fake.registered_commands, tools=fake.registered_tools, loops=fake.registered_loops, observers=fake.registered_observers, skills=fake.registered_skills)
 print(json.dumps(result))
 '''
 

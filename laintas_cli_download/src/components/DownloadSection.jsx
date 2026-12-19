@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import {
   ArrowRight, ArrowUpRight, BookOpen, Check, Play,
 } from 'lucide-react';
-import { useLanguage } from '@/contexts/LanguageContext';
+import { useLanguage, LOCALES } from '@/contexts/LanguageContext';
 import SiteFooter from './SiteFooter';
 import DemoVideo from './DemoVideo';
 import { InstallBar, PackageGrid, RELEASE_BASE, useInstallState } from './InstallPanel';
@@ -12,9 +12,9 @@ import { InstallBar, PackageGrid, RELEASE_BASE, useInstallState } from './Instal
 // are kept in sync with the main site's plan cards; the full
 // tier table and allowance comparison live on the pricing page itself.
 const PLANS = [
-  { id: 'free', price: '$0', period: '/ mo', title: { zh: '按量使用', en: 'Pay as you go' }, badge: null, highlight: false },
+  { id: 'free', price: '$0', period: '/ mo', title: { zh: '按量使用', en: 'Pay as you go', es: 'Pago por uso', ja: '従量課金', fr: 'Paiement à l’usage', de: 'Pay-as-you-go' }, badge: null, highlight: false },
   { id: 'go', price: '$5', period: '/ mo', title: { zh: 'Go', en: 'Go' }, badge: null, highlight: false },
-  { id: 'pro', price: '$19.9', period: '/ mo', title: { zh: 'Pro', en: 'Pro' }, badge: { zh: '最受欢迎', en: 'Most popular' }, highlight: true },
+  { id: 'pro', price: '$19.9', period: '/ mo', title: { zh: 'Pro', en: 'Pro' }, badge: { zh: '最受欢迎', en: 'Most popular', es: 'El más popular', ja: '最も人気', fr: 'Le plus populaire', de: 'Am beliebtesten' }, highlight: true },
   { id: 'gen', price: '$49.9', period: '/ mo', title: { zh: 'Gen', en: 'Gen' }, badge: null, highlight: false },
 ];
 
@@ -42,7 +42,7 @@ const COPY = {
       ['拒绝', 'deny', ['把凭据发往外部', '策略禁用的工具', '越权的子 agent 调用']],
     ],
     priceTitle: ['先装上，', '再决定用多少。'],
-    priceIntro: '额度全产品共用，按会员价扣，超了转按量。',
+    priceIntro: '会员额度在支持的产品间共用一池，按方案规则扣减，超了可转按量付费。',
     perMonth: '/ 月', pricing: '查看完整定价与模型分档',
     ecoTitle: '同一个账号，也通向这些',
     eco: [
@@ -83,7 +83,7 @@ const COPY = {
       ['Deny', 'deny', ['Send credentials off the machine', 'Tools the policy disables', 'Sub-agent calls beyond their role']],
     ],
     priceTitle: ['Install first.', 'Decide how much later.'],
-    priceIntro: 'One allowance shared across every product, drawn at member prices; anything beyond it is pay-as-you-go.',
+    priceIntro: 'One membership allowance pooled across the products that support it; overage can fall back to pay-as-you-go.',
     perMonth: '/ mo', pricing: 'Full pricing and model tiers',
     ecoTitle: 'The same account also opens',
     eco: [
@@ -101,15 +101,167 @@ const COPY = {
     packages: 'Packages', download: 'Download', checksums: 'SHA256',
     requirementsLink: 'System requirements',
   },
+  es: {
+    title: ['Tus comandos, como siempre.', 'El resto, al agent.'],
+    lead: 'Lee código, edita archivos y ejecuta pruebas en tu propia terminal: cada paso visible y los permisos bajo tu control.',
+    install: 'Instalar Laintas CLI', seeHow: 'Ver cómo funciona',
+    whyTitle: ['El agent más cercano', 'a tus archivos.'],
+    compareHead: ['', 'Ventana de chat', 'Laintas CLI'],
+    compare: [
+      ['Contexto', 'El código que pegas', 'Espacio de trabajo, terminal, memoria'],
+      ['Ejecución', 'Te da un comando para ejecutar', 'Lo ejecuta y decide el siguiente paso'],
+      ['Ante un error', 'Tú le transmites el error', 'Ve la misma pantalla de error'],
+      ['Tareas largas', 'Mueren al cerrar la pestaña', 'Persistidas; /resume continúa'],
+    ],
+    howTitle: ['Una instrucción entra.', 'Cada paso es visible.'],
+    steps: ['Enrutar', 'Reunir contexto', 'Llamar herramientas', 'Pasar la puerta', 'Ejecutar y registrar'],
+    gateTitle: ['En paralelo,', 'pero nunca sin control.'],
+    gates: [
+      ['Permitir', 'allow', ['Leer archivos del proyecto', 'Ejecutar las pruebas', 'git status / diff']],
+      ['Preguntar', 'ask', ['Escribir o borrar archivos', 'git push', 'Leer ~/.ssh y otras credenciales']],
+      ['Denegar', 'deny', ['Enviar credenciales fuera de la máquina', 'Herramientas desactivadas por la política', 'Llamadas de subagentes fuera de su rol']],
+    ],
+    priceTitle: ['Instálalo primero.', 'Decide cuánto después.'],
+    priceIntro: 'Una asignación de membresía compartida entre los productos compatibles; el exceso puede pasar a pago por uso.',
+    perMonth: '/ mes', pricing: 'Precios completos y niveles de modelos',
+    ecoTitle: 'La misma cuenta también abre',
+    eco: [
+      ['Helpwow', 'https://helpwow.laintas.com/'],
+      ['Mercado de plugins', '/plugins'],
+      ['Mercado de aplicaciones', '/apps'],
+      ['Cuenta Laintas', 'https://laintas.com/dashboard'],
+    ],
+    downloadHeading: 'Descargar',
+    platformLabel: 'Seleccionar plataforma de instalación', linux: 'Linux', mac: 'macOS', windows: 'Windows', copied: 'Copiado', copy: 'Copiar',
+    windowsAlt: 'O descargar el instalador',
+    afterInstall: 'Ejecuta laintas-cli una vez instalado e inicia sesión.',
+    afterInstallWindows: 'Luego abre laintas-cli-windows desde Inicio e inicia sesión.',
+    packages: 'Paquetes', download: 'Descargar', checksums: 'SHA256',
+    requirementsLink: 'Requisitos del sistema',
+  },
+  ja: {
+    title: ['コマンドはいつも通り。', 'あとはagentへ。'],
+    lead: '自分のターミナルでコードを読み、ファイルを編集し、テストを実行：すべてのステップが見え、権限はあなたの管理下にあります。',
+    install: 'Laintas CLIをインストール', seeHow: '仕組みを見る',
+    whyTitle: ['あなたのファイルに', '最も近いagent。'],
+    compareHead: ['', 'チャットウィンドウ', 'Laintas CLI'],
+    compare: [
+      ['コンテキスト', '貼り付けたコード', 'ワークスペース、ターミナル、メモリ'],
+      ['実行', '実行するコマンドを渡す', '実行して次を決める'],
+      ['失敗時', 'あなたがエラーを伝える', '同じエラー画面を見る'],
+      ['長時間タスク', 'タブを閉じると終了', '永続化され、/resumeで再開'],
+    ],
+    howTitle: ['リクエストが1つ入る。', 'すべてのステップが見える。'],
+    steps: ['振り分け', 'コンテキスト収集', 'ツール呼び出し', 'ゲート通過', '実行と記録'],
+    gateTitle: ['並列でも、', '決して制御不能にはならない。'],
+    gates: [
+      ['許可', 'allow', ['プロジェクトファイルを読む', 'テストを実行', 'git status / diff']],
+      ['確認', 'ask', ['ファイルの書き込みや削除', 'git push', '~/.sshなどの認証情報を読む']],
+      ['拒否', 'deny', ['認証情報をマシン外へ送信', 'ポリシーで無効化されたツール', '役割を超えたサブエージェント呼び出し']],
+    ],
+    priceTitle: ['まずインストール。', '量は後で決める。'],
+    priceIntro: 'メンバーシップの枠は対応製品間で共有され、超過分は従量課金にフォールバックできます。',
+    perMonth: '/ 月', pricing: '全価格とモデルティア',
+    ecoTitle: '同じアカウントで開けるもの',
+    eco: [
+      ['Helpwow', 'https://helpwow.laintas.com/'],
+      ['プラグインマーケット', '/plugins'],
+      ['アプリマーケット', '/apps'],
+      ['Laintasアカウント', 'https://laintas.com/dashboard'],
+    ],
+    downloadHeading: 'ダウンロード',
+    platformLabel: 'インストールプラットフォームを選択', linux: 'Linux', mac: 'macOS', windows: 'Windows', copied: 'コピーしました', copy: 'コピー',
+    windowsAlt: 'またはインストーラーをダウンロード',
+    afterInstall: 'インストールしたら laintas-cli を実行し、ログインしてください。',
+    afterInstallWindows: 'その後、スタートから laintas-cli-windows を開いてログインしてください。',
+    packages: 'パッケージ', download: 'ダウンロード', checksums: 'SHA256',
+    requirementsLink: 'システム要件',
+  },
+  fr: {
+    title: ['Vos commandes, comme d’habitude.', 'Le reste, à l’agent.'],
+    lead: 'Lisez du code, modifiez des fichiers et lancez des tests dans votre propre terminal — chaque étape visible, les autorisations sous votre contrôle.',
+    install: 'Installer Laintas CLI', seeHow: 'Voir comment ça marche',
+    whyTitle: ['L’agent le plus proche', 'de vos fichiers.'],
+    compareHead: ['', 'Fenêtre de chat', 'Laintas CLI'],
+    compare: [
+      ['Contexte', 'Le code que vous collez', 'Espace de travail, terminal, mémoire'],
+      ['Exécution', 'Vous donne une commande à lancer', 'L’exécute, puis décide'],
+      ['En cas d’échec', 'Vous relayez l’erreur', 'Voit le même écran d’erreur'],
+      ['Tâches longues', 'Meurent avec l’onglet', 'Persistées ; /resume reprend'],
+    ],
+    howTitle: ['Une demande entre.', 'Chaque étape visible.'],
+    steps: ['Router', 'Assembler le contexte', 'Appeler les outils', 'Passer la porte', 'Exécuter et enregistrer'],
+    gateTitle: ['En parallèle,', 'jamais hors de contrôle.'],
+    gates: [
+      ['Autoriser', 'allow', ['Lire les fichiers du projet', 'Lancer les tests', 'git status / diff']],
+      ['Demander', 'ask', ['Écrire ou supprimer des fichiers', 'git push', 'Lire ~/.ssh et autres identifiants']],
+      ['Refuser', 'deny', ['Envoyer des identifiants hors de la machine', 'Outils désactivés par la politique', 'Appels de sous-agents hors de leur rôle']],
+    ],
+    priceTitle: ['Installez d’abord.', 'Décidez de la quantité ensuite.'],
+    priceIntro: 'Une allocation d’abonnement partagée entre les produits compatibles ; le dépassement peut basculer en paiement à l’usage.',
+    perMonth: '/ mois', pricing: 'Tarifs complets et niveaux de modèles',
+    ecoTitle: 'Le même compte ouvre aussi',
+    eco: [
+      ['Helpwow', 'https://helpwow.laintas.com/'],
+      ['Marché de plugins', '/plugins'],
+      ['Marché d’applications', '/apps'],
+      ['Compte Laintas', 'https://laintas.com/dashboard'],
+    ],
+    downloadHeading: 'Télécharger',
+    platformLabel: 'Choisir la plateforme d’installation', linux: 'Linux', mac: 'macOS', windows: 'Windows', copied: 'Copié', copy: 'Copier',
+    windowsAlt: 'Ou télécharger l’installeur',
+    afterInstall: 'Lancez laintas-cli une fois installé, et connectez-vous.',
+    afterInstallWindows: 'Ouvrez ensuite laintas-cli-windows depuis Démarrer et connectez-vous.',
+    packages: 'Paquets', download: 'Télécharger', checksums: 'SHA256',
+    requirementsLink: 'Configuration requise',
+  },
+  de: {
+    title: ['Ihre Befehle wie gewohnt.', 'Der Rest geht an den Agent.'],
+    lead: 'Lesen Sie Code, bearbeiten Sie Dateien und führen Sie Tests in Ihrem eigenen Terminal aus — jeder Schritt sichtbar, Berechtigungen unter Ihrer Kontrolle.',
+    install: 'Laintas CLI installieren', seeHow: 'Sehen, wie es funktioniert',
+    whyTitle: ['Der Agent, der Ihren Dateien', 'am nächsten ist.'],
+    compareHead: ['', 'Chatfenster', 'Laintas CLI'],
+    compare: [
+      ['Kontext', 'Code, den Sie einfügen', 'Arbeitsbereich, Terminal, Speicher'],
+      ['Ausführung', 'Gibt Ihnen einen Befehl zum Ausführen', 'Führt ihn aus und entscheidet dann'],
+      ['Bei Fehlern', 'Sie übermitteln den Fehler', 'Sieht denselben Fehlerbildschirm'],
+      ['Lange Aufgaben', 'Sterben mit dem Tab', 'Persistiert; /resume macht weiter'],
+    ],
+    howTitle: ['Eine Anfrage kommt rein.', 'Jeder Schritt sichtbar.'],
+    steps: ['Routen', 'Kontext sammeln', 'Tools aufrufen', 'Gate passieren', 'Ausführen und aufzeichnen'],
+    gateTitle: ['Parallel,', 'aber nie außer Kontrolle.'],
+    gates: [
+      ['Erlauben', 'allow', ['Projektdateien lesen', 'Tests ausführen', 'git status / diff']],
+      ['Fragen', 'ask', ['Dateien schreiben oder löschen', 'git push', '~/.ssh und andere Zugangsdaten lesen']],
+      ['Ablehnen', 'deny', ['Zugangsdaten von der Maschine senden', 'Durch Richtlinie deaktivierte Tools', 'Sub-Agent-Aufrufe jenseits ihrer Rolle']],
+    ],
+    priceTitle: ['Erst installieren.', 'Menge später entscheiden.'],
+    priceIntro: 'Ein Mitgliedschaftskontingent, das sich die unterstützenden Produkte teilen; Mehrverbrauch kann auf Pay-as-you-go zurückfallen.',
+    perMonth: '/ Monat', pricing: 'Vollständige Preise und Modellstufen',
+    ecoTitle: 'Dasselbe Konto öffnet auch',
+    eco: [
+      ['Helpwow', 'https://helpwow.laintas.com/'],
+      ['Plugin-Markt', '/plugins'],
+      ['App-Markt', '/apps'],
+      ['Laintas-Konto', 'https://laintas.com/dashboard'],
+    ],
+    downloadHeading: 'Herunterladen',
+    platformLabel: 'Installationsplattform wählen', linux: 'Linux', mac: 'macOS', windows: 'Windows', copied: 'Kopiert', copy: 'Kopieren',
+    windowsAlt: 'Oder den Installer herunterladen',
+    afterInstall: 'Führen Sie laintas-cli nach der Installation aus und melden Sie sich an.',
+    afterInstallWindows: 'Öffnen Sie dann laintas-cli-windows über Start und melden Sie sich an.',
+    packages: 'Pakete', download: 'Herunterladen', checksums: 'SHA256',
+    requirementsLink: 'Systemanforderungen',
+  },
 };
 
 export default function DownloadSection() {
-  const { lang } = useLanguage();
+  const { lang, t: lt } = useLanguage();
   const c = COPY[lang] || COPY.en;
   const { platform: installPlatform, setPlatform: setInstallPlatform, windowsRelease, release } = useInstallState();
 
   return (
-    <main id="main-content" tabIndex={-1} className="product-page" lang={lang === 'zh' ? 'zh-CN' : 'en'}>
+    <main id="main-content" tabIndex={-1} className="product-page" lang={LOCALES[lang] || 'en-US'}>
       <div className="page-shell">
         {/* ── Hero: one line, one command, one real session ─────────────── */}
         <section id="top" className="hp-hero">
@@ -117,11 +269,11 @@ export default function DownloadSection() {
             <div className="hp-intro">
               <h1 className="st-display hp-display"><Title parts={c.title} /></h1>
               <p className="st-lead">{c.lead}</p>
-              <div className="hp-hero-links"><a href="#demo"><Play size={15} aria-hidden="true" />{c.seeHow}</a><Link to="/docs#install"><BookOpen size={15} aria-hidden="true" />{lang === 'zh' ? '安装指南' : 'Installation guide'}</Link></div>
+              <div className="hp-hero-links"><a href="#demo"><Play size={15} aria-hidden="true" />{c.seeHow}</a><Link to="/docs#install"><BookOpen size={15} aria-hidden="true" />{lt.ui.installGuide}</Link></div>
             </div>
             <div className="hp-quickstart">
               <InstallBar platform={installPlatform} setPlatform={setInstallPlatform} c={c} windowsRelease={windowsRelease} lang={lang} />
-              <Link className="hp-download-link" to={`/download?platform=${installPlatform}`}>{lang === 'zh' ? '查看安装步骤与全部安装包' : 'Install steps & all packages'}<ArrowRight size={15} aria-hidden="true" /></Link>
+              <Link className="hp-download-link" to={`/download?platform=${installPlatform}`}>{lt.ui.installSteps}<ArrowRight size={15} aria-hidden="true" /></Link>
             </div>
           </div>
 

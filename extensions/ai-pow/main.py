@@ -34,9 +34,11 @@ from typing import Optional
 # before `ai_pow` is imported so the files stay byte-identical to upstream.
 from . import ai_pow_scoring as _scoring
 from . import ai_pow_report as _report
+from . import ai_pow_portfolio as _portfolio
 
 sys.modules["ai_pow_scoring"] = _scoring
 sys.modules["ai_pow_report"] = _report
+sys.modules["ai_pow_portfolio"] = _portfolio
 
 from . import ai_pow  # noqa: E402
 from . import router as _router_mod  # noqa: E402

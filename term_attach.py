@@ -103,9 +103,8 @@ def integration_line(kind: str, nonce: str, cmdfile: str) -> str:
     runs so their view of it is unchanged. That hook is only the fallback for
     a line Ctrl+C abandoned: the trigger line reports completion itself, so a
     user who later overwrites PROMPT_COMMAND or PS0 cannot make a command
-    hang. ``stty echo`` gives programs a terminal that echoes what the user
-    types (term0 was spawned with echo off for programmatic input; the line
-    editor echoes on its own either way).
+    hang. ``stty echo`` ensures the shell still echoes typed characters in
+    case an earlier program left ECHO disabled.
     """
     osc = "\\033]777;laintas;" + nonce + ";"
     file_q = shlex.quote(cmdfile)

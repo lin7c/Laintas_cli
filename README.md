@@ -696,6 +696,34 @@ Descriptions and sites are public metadata. Secret values appear only in a
 private local full-screen view, bypassing terminal mirroring; Enter or Esc
 closes that view. Protected browser autofill remains unavailable.
 
+### Local HWO and HWG services
+
+Use `/hwo` for one portable agent loop and `/hwg` for a graph. Both commands
+can start directly from source, a folder with workflow.json, or a bundle
+exported from Helpwo. Quote paths containing spaces.
+
+```text
+/hwg build main.hwg
+/hwg start build/workflow.bundle.json --port 8787
+/hwg list
+/hwg stop 8787
+/hwo start hello.hwo
+/hwo list
+/hwo stop
+```
+
+The server binds to 127.0.0.1. Omitting the port selects a free one. The
+current CLI session owns these services and closes them at exit. If multiple
+services of one kind are running, select a port when stopping. The terminal
+shows a generated token once unless WORKFLOW_SERVE_TOKEN is set. Send it as
+a Bearer token to POST /v1/runs with `{"inputs":{"name":"Ada"}}`, then GET
+/v1/runs/<id>. Keep tokens out of project files and shared terminal logs.
+
+Portable model steps use WORKFLOW_MODEL_URL, WORKFLOW_MODEL and an optional
+WORKFLOW_MODEL_KEY. Configure these before starting the CLI. The service
+runs a fixed snapshot of the project. Restart after editing. Use the
+existing `run` command for workflows that require CLI agents and tools.
+
 ### Hosted applications: `/helpwo` and `/app`
 
 The CLI no longer installs, starts or communicates with Helpwow Kernel.

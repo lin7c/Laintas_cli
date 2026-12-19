@@ -5,6 +5,7 @@ import {
 } from 'lucide-react';
 import { Tabs, TabsList, TabsTrigger, TabsContent } from './ui/tabs';
 import { useClipboard } from '../hooks/useClipboard';
+import { useLanguage } from '../contexts/LanguageContext';
 import { useRelease } from '../hooks/useRelease';
 
 // Shared install plumbing for the home page download section and the
@@ -38,8 +39,8 @@ export const PACKAGES = [
   { id: 'linux-arm64', icon: Package, file: 'laintas-cli_linux_arm64.tar.gz', names: { zh: 'Linux · arm64', en: 'Linux · arm64' } },
   { id: 'mac-arm', icon: Laptop, file: 'laintas-cli_darwin_arm64.tar.gz', names: { zh: 'macOS · Apple Silicon', en: 'macOS · Apple Silicon' } },
   { id: 'mac-intel', icon: Laptop, file: 'laintas-cli_darwin_amd64.tar.gz', names: { zh: 'macOS · Intel', en: 'macOS · Intel' } },
-  { id: 'windows', icon: Monitor, href: WINDOWS_DOWNLOAD, names: { zh: 'Windows 桌面版', en: 'Windows desktop' }, tag: { zh: '无需 WSL', en: 'No WSL' } },
-  { id: 'source', icon: Code2, file: 'laintas-cli_source.zip', names: { zh: '源码包', en: 'Source package' } },
+  { id: 'windows', icon: Monitor, href: WINDOWS_DOWNLOAD, names: { zh: 'Windows 桌面版', en: 'Windows desktop', es: 'Windows de escritorio', ja: 'Windowsデスクトップ版', fr: 'Windows bureau', de: 'Windows Desktop' }, tag: { zh: '无需 WSL', en: 'No WSL', es: 'Sin WSL', ja: 'WSL不要', fr: 'Sans WSL', de: 'Kein WSL nötig' } },
+  { id: 'source', icon: Code2, file: 'laintas-cli_source.zip', names: { zh: '源码包', en: 'Source package', es: 'Paquete de código', ja: 'ソースパッケージ', fr: 'Paquet source', de: 'Quellpaket' } },
 ];
 
 export function packageHref(pkg, windowsRelease) {
@@ -84,7 +85,8 @@ export function useInstallState() {
 /* The two install entry points share platform state through the URL. */
 export function InstallBar({ platform, setPlatform, c, windowsRelease, lang, minimal = false }) {
   const { state, copy } = useClipboard(INSTALL_COMMANDS[platform]);
-  const zh = lang === 'zh';
+  const { t: lt } = useLanguage();
+  const u = lt.ui;
   return <div className="hp-install">
     <Tabs className="st-install" value={platform} onValueChange={setPlatform}>
       <TabsList variant="install" className="st-install-tabs" aria-label={c.platformLabel} style={{ '--tab-index': PLATFORM_INDEX[platform] ?? 0 }}>
@@ -96,19 +98,19 @@ export function InstallBar({ platform, setPlatform, c, windowsRelease, lang, min
       {['linux', 'mac', 'windows'].map(p => <TabsContent variant="install" value={p} key={p}>
         <div className="st-install-line">
           <code translate="no"><span aria-hidden="true">{p === 'windows' ? 'PS>' : '$'}</span>{INSTALL_COMMANDS[p]}</code>
-          <button type="button" className="st-copy" onClick={copy} disabled={state === 'pending'} data-state={state} aria-label={zh ? '复制安装命令' : 'Copy install command'}>
+          <button type="button" className="st-copy" onClick={copy} disabled={state === 'pending'} data-state={state} aria-label={u.copyInstall}>
             {state === 'copied' ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
-            {state === 'copied' ? c.copied : state === 'pending' ? (zh ? '复制中…' : 'Copying…') : c.copy}
+            {state === 'copied' ? c.copied : state === 'pending' ? u.copying : c.copy}
           </button>
         </div>
       </TabsContent>)}
       {minimal ? (state === 'failed' && <p className="install-feedback" role="status" data-state={state}>
-        {zh ? '无法自动复制，请选中上方命令后手动复制。' : 'Copy unavailable. Select the command above and copy it manually.'}
+        {u.copyFailed}
       </p>) : <p className="install-feedback" role="status" data-state={state}>
-        {state === 'failed' ? (zh ? '无法自动复制，请选中上方命令后手动复制。' : 'Copy unavailable. Select the command above and copy it manually.')
-          : state === 'copied' ? (zh ? '已复制。粘贴到终端运行，然后按下方步骤启动。' : 'Copied. Paste into your terminal, then follow the launch steps below.')
-          : platform === 'windows' ? (zh ? '在 PowerShell 中运行 · 无需 WSL' : 'Run in PowerShell · No WSL needed')
-          : (zh ? '在终端中运行 · 自动识别 CPU 架构' : 'Run in your terminal · Detects your CPU architecture')}
+        {state === 'failed' ? u.copyFailed
+          : state === 'copied' ? u.copiedHint
+          : platform === 'windows' ? u.winHint
+          : u.shellHint}
       </p>}
     </Tabs>
     {!minimal && <a className={`st-link install-alt-link${platform === 'windows' ? '' : ' is-off'}`} href={windowsRelease.installer} aria-hidden={platform !== 'windows'} tabIndex={platform === 'windows' ? undefined : -1}><ArrowDownToLine size={16} aria-hidden="true" />{c.windowsAlt} · {windowsRelease.version}</a>}

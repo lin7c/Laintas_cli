@@ -82,6 +82,9 @@ def _gen_src_out(dst: str) -> dict:
         for fn in files:
             path = os.path.join(root, fn)
             rel = os.path.relpath(path, dst)
+            # Rebuilding in place must not hash the previous manifest itself.
+            if rel == "manifest.json":
+                continue
             data = open(path, "rb").read()
             manifest["files"][rel] = {
                 "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}

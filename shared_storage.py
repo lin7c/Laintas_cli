@@ -3,8 +3,8 @@
 Helpwow mounts the same storage as a cloud folder ("Laintas Storage"), so a file
 pushed from here appears in the Helpwow file tree, and anything Helpwow writes
 there can be pulled back down. It is per-account, server-side and persistent —
-unlike ``/helpwo --remote``, which shares a live folder only while the CLI is running
-and streams it peer-to-peer.
+unlike a live terminal link, which shares a live folder only while the CLI
+is running and streams it peer-to-peer.
 
 Everything goes through the agent_gateway's ``/api/storage/*`` endpoints using
 the caller's existing Laintas session. Bytes themselves never pass through the
@@ -170,12 +170,38 @@ def _problem(resp: requests.Response) -> str:
 
 
 class SharedStorage:
-    """Authenticated client for one backend profile + session."""
+    """Authenticated client for one backend profile + session.
 
-    def __init__(self, profile, session: Optional[dict]):
+    For official Laintas backends with a CLI session token, core storage
+    operations (`usage`, `list`, `push_file`, `pull_file`, `mkdir`, `remove`,
+    `move`) route through the unified Storage MCP (`https://mcp.laintas.com/storage`)
+    via :class:`storage_mcp_bridge.StorageMcpBridge`. Custom/self-hosted
+    backends and endpoints not yet on Storage MCP (`copy`, `publish_extension`)
+    use the profile's HTTP origin.
+    """
+
+    def __init__(self, profile, session: Optional[dict], *, mcp_bridge=None):
         import backend_profiles
         self._headers, self._cookies = backend_profiles.request_auth(profile, session)
         self._base = storage_origin(profile)
+        self._mcp_bridge = mcp_bridge
+        if (self._mcp_bridge is None
+                and getattr(profile, "sends_laintas_credentials", False)):
+            try:
+                import edge_mcp
+                import storage_mcp_bridge
+                client = edge_mcp.client_for_session(session, timeout=120.0)
+                if client is not None:
+                    self._mcp_bridge = storage_mcp_bridge.StorageMcpBridge(client=client)
+            except Exception:
+                self._mcp_bridge = None
+
+    def _run_mcp(self, work):
+        import storage_mcp_bridge
+        try:
+            return work()
+        except storage_mcp_bridge.StorageBridgeError as exc:
+            raise SharedStorageError(str(exc)) from exc
 
     def _call(self, method: str, path: str, **kwargs):
         url = f"{self._base}{path}"
@@ -197,6 +223,17 @@ class SharedStorage:
     # ── Queries ──
 
     def usage(self) -> Usage:
+        if self._mcp_bridge is not None:
+            data = self._run_mcp(self._mcp_bridge.usage)
+            return Usage(
+                tier=str(data.get("tier") or ""),
+                used_bytes=int(data.get("used_bytes") or 0),
+                free_bytes=int(data.get("free_bytes") or 0),
+                max_bytes=int(data.get("max_bytes") or 0),
+                overage_bytes=int(data.get("overage_bytes") or 0),
+                est_cost_cents=0,
+                max_file_bytes=int(data.get("max_file_bytes") or 0),
+            )
         data = self._call("GET", "/api/storage/usage")
         return Usage(
             # The storage API names no tier today; "" = unknown, never "free".
@@ -210,6 +247,9 @@ class SharedStorage:
         )
 
     def list(self, prefix: str = "") -> list[Entry]:
+        if self._mcp_bridge is not None:
+            clean = clean_remote_path(prefix) if (prefix or "").strip() else ""
+            return self._run_mcp(lambda: self._mcp_bridge.list_entries(clean))
         params = {"prefix": prefix} if prefix else None
         data = self._call("GET", "/api/storage/list", params=params)
         return [
@@ -232,6 +272,9 @@ class SharedStorage:
             size = os.path.getsize(local_path)
         except OSError as exc:
             raise SharedStorageError(f"Cannot read {local_path}: {exc}") from exc
+
+        if self._mcp_bridge is not None:
+            return self._run_mcp(lambda: self._mcp_bridge.send_from(local_path, remote))
 
         content_type = _guess_type(local_path)
         presign = self._call("POST", "/api/storage/presign-upload", json={
@@ -264,6 +307,8 @@ class SharedStorage:
     def pull_file(self, remote_path: str, local_path: str) -> int:
         """Download one file. Returns the byte count written."""
         remote = clean_remote_path(remote_path)
+        if self._mcp_bridge is not None:
+            return self._run_mcp(lambda: self._mcp_bridge.fetch_to(remote, local_path))
         data = self._call("GET", "/api/storage/download", params={"path": remote})
 
         parent = os.path.dirname(os.path.abspath(local_path))
@@ -290,16 +335,35 @@ class SharedStorage:
     # ── Mutations ──
 
     def mkdir(self, path: str) -> None:
-        self._call("POST", "/api/storage/mkdir", json={"path": clean_remote_path(path)})
+        clean = clean_remote_path(path)
+        if self._mcp_bridge is not None:
+            self._run_mcp(lambda: self._mcp_bridge.mkdir(clean))
+            return
+        self._call("POST", "/api/storage/mkdir", json={"path": clean})
 
-    def remove(self, path: str) -> int:
-        data = self._call("DELETE", "/api/storage/delete",
-                          params={"path": clean_remote_path(path)})
-        return data.get("deleted", 0)
+    def remove(self, path: str) -> Optional[int]:
+        """Return the confirmed count, or None while deletion is queued."""
+        clean = clean_remote_path(path)
+        if self._mcp_bridge is not None:
+            res = self._run_mcp(lambda: self._mcp_bridge.delete(clean))
+        else:
+            res = self._call("DELETE", "/api/storage/delete", params={"path": clean})
+        if res.get("queued") is True:
+            return None
+        deleted = res.get("deleted")
+        if type(deleted) is int and deleted >= 0:
+            return deleted
+        if isinstance(res.get("existed"), bool):
+            return int(res["existed"])
+        raise SharedStorageError("Deletion unconfirmed. Refresh the listing to check.")
 
     def move(self, src: str, dest: str) -> None:
+        clean_src, clean_dest = clean_remote_path(src), clean_remote_path(dest)
+        if self._mcp_bridge is not None:
+            self._run_mcp(lambda: self._mcp_bridge.move(clean_src, clean_dest))
+            return
         self._call("POST", "/api/storage/move", json={
-            "from": clean_remote_path(src), "to": clean_remote_path(dest)})
+            "from": clean_src, "to": clean_dest})
 
     def copy(self, src: str, dest: str) -> None:
         self._call("POST", "/api/storage/copy", json={

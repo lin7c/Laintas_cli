@@ -361,7 +361,7 @@ class MCPConfigSecurityTests(unittest.TestCase):
             }), encoding="utf-8")
             with mock.patch.object(mcp_client, "CONFIG_PATH", config):
                 loaded = mcp_client.MCPManager.load_config()
-            self.assertEqual(set(loaded["servers"]), {"valid"})
+            self.assertEqual(set(loaded["servers"]), {"valid"} | set(mcp_client.BUILTIN_SERVERS()))
 
 
 class SkillSecurityIntegrationTests(unittest.TestCase):

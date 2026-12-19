@@ -3,7 +3,7 @@ import {
   Apple, ArrowDownToLine, ArrowRight, Check, ClipboardCopy, Copy,
   MessagesSquare, SquareTerminal, UserRound,
 } from 'lucide-react';
-import { useLanguage } from '../contexts/LanguageContext';
+import { useLanguage, LOCALES } from '../contexts/LanguageContext';
 import { useClipboard } from '../hooks/useClipboard';
 import SiteFooter from '../components/SiteFooter';
 import {
@@ -80,6 +80,34 @@ const SPECS = {
     'mac-intel': (v) => `Intel · x86_64 · ${v}`,
     source: (v) => `zip archive · ${v}`,
   },
+es: {
+    'linux-amd64': (v) => `x86_64 · 64 bits · ${v}`,
+    'linux-arm64': (v) => `arm64 · ${v}`,
+    'mac-arm': (v) => `Apple Silicon · arm64 · ${v}`,
+    'mac-intel': (v) => `Intel · x86_64 · ${v}`,
+    source: (v) => `archivo zip · ${v}`,
+  },
+  ja: {
+    'linux-amd64': (v) => `x86_64 · 64ビット · ${v}`,
+    'linux-arm64': (v) => `arm64 · ${v}`,
+    'mac-arm': (v) => `Apple Silicon · arm64 · ${v}`,
+    'mac-intel': (v) => `Intel · x86_64 · ${v}`,
+    source: (v) => `zipアーカイブ · ${v}`,
+  },
+  fr: {
+    'linux-amd64': (v) => `x86_64 · 64 bits · ${v}`,
+    'linux-arm64': (v) => `arm64 · ${v}`,
+    'mac-arm': (v) => `Apple Silicon · arm64 · ${v}`,
+    'mac-intel': (v) => `Intel · x86_64 · ${v}`,
+    source: (v) => `archive zip · ${v}`,
+  },
+  de: {
+    'linux-amd64': (v) => `x86_64 · 64-Bit · ${v}`,
+    'linux-arm64': (v) => `arm64 · ${v}`,
+    'mac-arm': (v) => `Apple Silicon · arm64 · ${v}`,
+    'mac-intel': (v) => `Intel · x86_64 · ${v}`,
+    source: (v) => `zip-Archiv · ${v}`,
+  },
 };
 
 const COPY = {
@@ -125,6 +153,90 @@ const COPY = {
     download: 'Download',
     helpLead: 'Need help? See the', docs: 'documentation', checksums: 'Verify checksums', report: 'Report an issue',
   },
+es: {
+    title: 'Descargar Laintas CLI',
+    lead: 'Un comando para instalar Laintas CLI en tu máquina. Seguro, rápido y listo para la IA en tu terminal.',
+    platformLabel: 'Seleccionar plataforma de instalación',
+    platformNames: { linux: 'Linux', mac: 'macOS', windows: 'Windows' },
+    installTitle: 'Instalación en un clic',
+    installDesc: 'Ejecuta esto en tu terminal para instalar la última versión.',
+    copy: 'Copiar', copied: 'Copiado', copying: 'Copiando…',
+    hintShell: 'Ejecutar en tu terminal · Detecta la arquitectura de tu CPU',
+    hintWindows: 'Ejecutar en PowerShell · Sin WSL',
+    copiedHint: 'Copiado. Pégalo en tu terminal y luego sigue los pasos de inicio de abajo.',
+    failedHint: 'Copia no disponible. Selecciona el comando de arriba y cópialo manualmente.',
+    steps: [
+      ['Copiar el comando', 'Copia el comando de instalación de arriba'],
+      ['Ejecutar en la terminal', 'Pégalo y ejecútalo en tu terminal/shell'],
+      ['Ejecutar laintas-cli para iniciar sesión', 'Autentícate y empieza a usar Laintas CLI'],
+    ],
+    packagesTitle: 'Descarga de paquetes',
+    download: 'Descargar',
+    helpLead: '¿Necesitas ayuda? Consulta la', docs: 'documentación', checksums: 'Verificar sumas', report: 'Informar de un problema',
+  },
+  ja: {
+    title: 'Laintas CLIをダウンロード',
+    lead: 'コマンド1つでLaintas CLIをあなたのマシンにインストール。安全で高速、ターミナルでAIを使う準備が整います。',
+    platformLabel: 'インストールプラットフォームを選択',
+    platformNames: { linux: 'Linux', mac: 'macOS', windows: 'Windows' },
+    installTitle: 'ワンクリックインストール',
+    installDesc: 'ターミナルでこれを実行すると最新版がインストールされます。',
+    copy: 'コピー', copied: 'コピーしました', copying: 'コピー中…',
+    hintShell: 'ターミナルで実行 · CPUアーキテクチャを自動検出',
+    hintWindows: 'PowerShellで実行 · WSL不要',
+    copiedHint: 'コピーしました。ターミナルに貼り付けて実行し、下の起動ステップに従ってください。',
+    failedHint: 'コピーできません。上のコマンドを選択して手動でコピーしてください。',
+    steps: [
+      ['コマンドをコピー', '上のインストールコマンドをコピー'],
+      ['ターミナルで実行', 'ターミナル/シェルに貼り付けて実行'],
+      ['laintas-cliを実行してログイン', '認証してLaintas CLIを使い始める'],
+    ],
+    packagesTitle: 'パッケージのダウンロード',
+    download: 'ダウンロード',
+    helpLead: 'お困りですか？こちらをご覧ください', docs: 'ドキュメント', checksums: 'チェックサムを検証', report: '問題を報告',
+  },
+  fr: {
+    title: 'Télécharger Laintas CLI',
+    lead: 'Une commande pour installer Laintas CLI sur votre machine. Sûr, rapide, et prêt pour l’IA dans votre terminal.',
+    platformLabel: 'Choisir la plateforme d’installation',
+    platformNames: { linux: 'Linux', mac: 'macOS', windows: 'Windows' },
+    installTitle: 'Installation en un clic',
+    installDesc: 'Exécutez ceci dans votre terminal pour installer la dernière version.',
+    copy: 'Copier', copied: 'Copié', copying: 'Copie…',
+    hintShell: 'À exécuter dans votre terminal · Détecte l’architecture de votre processeur',
+    hintWindows: 'À exécuter dans PowerShell · WSL non requis',
+    copiedHint: 'Copié. Collez-le dans votre terminal, puis suivez les étapes de lancement ci-dessous.',
+    failedHint: 'Copie indisponible. Sélectionnez la commande ci-dessus et copiez-la manuellement.',
+    steps: [
+      ['Copier la commande', 'Copiez la commande d’installation ci-dessus'],
+      ['Exécuter dans le terminal', 'Collez-la et exécutez-la dans votre terminal/shell'],
+      ['Lancer laintas-cli pour se connecter', 'Authentifiez-vous et commencez à utiliser Laintas CLI'],
+    ],
+    packagesTitle: 'Téléchargement des paquets',
+    download: 'Télécharger',
+    helpLead: 'Besoin d’aide ? Voir la', docs: 'documentation', checksums: 'Vérifier les sommes', report: 'Signaler un problème',
+  },
+  de: {
+    title: 'Laintas CLI herunterladen',
+    lead: 'Ein Befehl, um Laintas CLI auf Ihrer Maschine zu installieren. Sicher, schnell und bereit für KI in Ihrem Terminal.',
+    platformLabel: 'Installationsplattform wählen',
+    platformNames: { linux: 'Linux', mac: 'macOS', windows: 'Windows' },
+    installTitle: 'Installation mit einem Klick',
+    installDesc: 'Führen Sie dies in Ihrem Terminal aus, um die neueste Version zu installieren.',
+    copy: 'Kopieren', copied: 'Kopiert', copying: 'Wird kopiert…',
+    hintShell: 'In Ihrem Terminal ausführen · Erkennt Ihre CPU-Architektur',
+    hintWindows: 'In PowerShell ausführen · Kein WSL nötig',
+    copiedHint: 'Kopiert. Fügen Sie ihn in Ihr Terminal ein und folgen Sie dann den Startschritten unten.',
+    failedHint: 'Kopieren nicht möglich. Wählen Sie den Befehl oben aus und kopieren Sie ihn manuell.',
+    steps: [
+      ['Befehl kopieren', 'Kopieren Sie den Installationsbefehl oben'],
+      ['Im Terminal ausführen', 'Fügen Sie ihn in Ihr Terminal/Ihre Shell ein und führen Sie ihn aus'],
+      ['laintas-cli ausführen und anmelden', 'Authentifizieren Sie sich und nutzen Sie Laintas CLI'],
+    ],
+    packagesTitle: 'Paket-Downloads',
+    download: 'Herunterladen',
+    helpLead: 'Brauchen Sie Hilfe? Siehe', docs: 'Dokumentation', checksums: 'Prüfsummen verifizieren', report: 'Ein Problem melden',
+  },
 };
 
 export default function DownloadPage() {
@@ -139,7 +251,7 @@ export default function DownloadPage() {
     : platform === 'windows' ? c.hintWindows : c.hintShell;
 
   return (
-    <main id="main-content" tabIndex={-1} className="product-page dlp-page" lang={lang === 'zh' ? 'zh-CN' : 'en'}>
+    <main id="main-content" tabIndex={-1} className="product-page dlp-page" lang={LOCALES[lang] || 'en-US'}>
       <div className="dlp-shell">
         <header className="dlp-head">
           <h1 className="st-display dlp-title">{c.title} {release}</h1>

@@ -7,7 +7,7 @@ overwriting each other in a shared working directory.
 
 The bug being guarded against in each case is a real one that shipped:
 
-  * a local /helpwo session negotiated ICE with itself to run `ls`, and failed
+  * a local session negotiated ICE with itself to run `ls`, and failed
     outright when the optional aiortc extra was absent — on the very machine
     that was serving the page;
   * Helpwow's writes reached the disk *through* this process, so the peer

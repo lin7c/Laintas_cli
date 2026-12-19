@@ -29,9 +29,9 @@ _PROBE = Path(laintas_cli.__file__).parent / "shell_probe" / "complete_probe.sh"
 _HAS_BC = Path("/usr/share/bash-completion/bash_completion").is_file()
 
 
-def _run_probe(*words):
+def _run_probe(*words, cwd=None):
     out = subprocess.run(["bash", "--norc", "--noprofile", str(_PROBE), *words, ""],
-                         capture_output=True, text=True, timeout=5)
+                         cwd=cwd, capture_output=True, text=True, timeout=5)
     return [l.strip() for l in out.stdout.splitlines() if l.strip()]
 
 
@@ -52,7 +52,12 @@ class ProbeScriptTests(unittest.TestCase):
     def test_git_checkout_offers_refs_not_verbs(self):
         # Correct arg order: the wrapper must see the checkout context, so it
         # offers refs (HEAD, branches), never git's top-level verbs.
-        refs = _run_probe("git", "checkout")
+        with tempfile.TemporaryDirectory() as repo:
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                            "-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty", "-m", "base"],
+                           cwd=repo, check=True)
+            refs = _run_probe("git", "checkout", cwd=repo)
         self.assertIn("HEAD", refs)
         self.assertNotIn("archive", refs)
 

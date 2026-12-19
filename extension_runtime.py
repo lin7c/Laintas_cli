@@ -311,6 +311,15 @@ class ExtensionContext:
     #: The person's Laintas account (the `account` capability). See LaintasAccount.
     laintas: LaintasAccount = field(default_factory=LaintasAccount)
 
+    @property
+    def data_dir(self) -> Path:
+        """Private data for this extension under the active account."""
+        home = paths.account_path("LAINTAS_HOME")
+        directory = home / "extension-data" / self.name
+        if not directory.resolve().is_relative_to(home.resolve()):
+            raise ValueError("Extension data must stay inside the account directory")
+        return directory
+
     def register_command(self, name: str, handler: Callable, *,
                          description: str = "",
                          subcommands: Optional[list[tuple[str, str]]] = None,

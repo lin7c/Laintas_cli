@@ -22,10 +22,13 @@ from typing import Optional
 
 import agent_contract
 import hwo_runner
-import workflow_common
 import workflow_state
 from hwg_adapter import HwgParseError, as_graph, parse as parse_hwg, validate as validate_hwg
-from hwg_adapter.adapter import fanout_joins, parse_condition, resolve_includes
+from hwg_adapter.adapter import fanout_joins, resolve_includes
+from hwg_adapter.runtime import (
+    _build_node_inputs, _declared_node_outputs, _edge_matches, _missing_graph_inputs,
+    _path_exists, choose_edge, define_hwo, run_hwo,
+)
 
 
 MAX_GRAPH_STEPS = 200
@@ -120,61 +123,6 @@ def _duration_seconds(value) -> Optional[float]:
     n = float(m.group(1))
     unit = (m.group(2) or "s").lower()
     return n / 1000 if unit == "ms" else n * 60 if unit == "m" else n * 3600 if unit == "h" else n
-
-
-_literal_value = lambda raw: workflow_common.literal_value(raw, empty_as_none=False)
-
-
-def _resolve_ref(ref: str, graph_inputs: dict, node_outputs: dict, node_output_history: Optional[dict] = None,
-                 loop: Optional[dict] = None):
-    if ref.startswith("$input."):
-        return graph_inputs.get(ref[len("$input."):])
-    if ref.startswith("$loop."):
-        return (loop or {}).get(ref[len("$loop."):])
-    m = re.match(r"^#([A-Za-z_][A-Za-z0-9_-]*)\.([A-Za-z_][A-Za-z0-9_-]*)(\[-1\])?#$", ref)
-    if m:
-        node_id, field, previous = m.group(1), m.group(2), bool(m.group(3))
-        if previous:
-            history = (node_output_history or {}).get(node_id) or []
-            return (history[-1] if history else {}).get(field)
-        return (node_outputs.get(node_id) or {}).get(field)
-    return _literal_value(ref)
-
-
-def _build_node_inputs(node: dict, graph_inputs: dict, node_outputs: dict, node_output_history: Optional[dict] = None) -> dict:
-    # $loop.count is 1 on a node's first execution and increments every time the
-    # graph routes back to it, so a looping node can tell attempt 1 from attempt 3
-    # (history is appended after each run, so its length is the count so far).
-    history = (node_output_history or {}).get(node.get("id")) or []
-    loop = {"count": len(history) + 1}
-    values = {}
-    for p in (node.get("io") or {}).get("in", []):
-        src = p.get("source") or p.get("default")
-        values[p.get("name", "")] = _resolve_ref(src, graph_inputs, node_outputs, node_output_history, loop) if src else None
-    return values
-
-
-def _missing_graph_inputs(statements: list, inputs: dict) -> list:
-    """Graph inputs declared in @graph in(...) but not supplied at launch.
-    Without this they silently resolve to None inside every node."""
-    graph = next((s for s in statements if s.get("type") == "graph"), None)
-    if not graph:
-        return []
-    missing = []
-    for p in ((graph.get("io") or {}).get("in") or []):
-        name = p.get("name")
-        if not name or p.get("optional") or p.get("default") is not None:
-            continue
-        if inputs.get(name) in (None, ""):
-            missing.append(name)
-    return missing
-
-
-def _declared_node_outputs(node: dict, raw: dict) -> dict:
-    specs = (node.get("io") or {}).get("out", [])
-    if not specs:
-        return raw
-    return {p.get("name"): raw[p.get("name")] for p in specs if p.get("name") in raw}
 
 
 def _parse_structured_return(text: str) -> dict:
@@ -292,154 +240,6 @@ def _contract_violation(node: dict, result: dict) -> Optional[dict]:
             f"--- node output ---\n{msg}"
         ),
     }
-
-
-def _coerce_compare(left, right):
-    """Coerce two values for ordering comparison. Returns (a, b) as floats if
-    both are numeric, as strings if both are non-numeric, or None if
-    incomparable (e.g. None vs int)."""
-    if left is None or right is None:
-        return None
-    try:
-        return float(left), float(right)
-    except (ValueError, TypeError):
-        pass
-    return str(left), str(right)
-
-
-def _edge_matches(edge: dict, verdict: str, outputs: dict, ctx: Optional[dict] = None) -> bool:
-    """Does this edge fire?
-
-    Conditions the shared grammar understands (including and/or/not and
-    exists(path)) are evaluated structurally; anything else falls through to
-    _legacy_edge_matches, which is the original single-atom behaviour kept
-    verbatim so no pre-existing graph changes meaning.
-    """
-    on = (edge.get("on") or "").strip()
-    if not on:
-        return True
-    parsed = parse_condition(on)
-    if parsed is not None:
-        return _eval_condition(parsed, verdict, outputs, ctx or {})
-    return _legacy_edge_matches(on, verdict, outputs)
-
-
-def _eval_condition(node: dict, verdict: str, outputs: dict, ctx: dict) -> bool:
-    kind = node.get("kind")
-    if kind == "and":
-        return all(_eval_condition(i, verdict, outputs, ctx) for i in node.get("items", []))
-    if kind == "or":
-        return any(_eval_condition(i, verdict, outputs, ctx) for i in node.get("items", []))
-    if kind == "not":
-        return not _eval_condition(node.get("item") or {}, verdict, outputs, ctx)
-    if kind == "exists":
-        return _path_exists(node.get("path", ""), ctx)
-    if kind == "cmp":
-        return _compare(outputs.get(node["field"]), node["op"], _literal_value(node["value"]))
-    if kind == "in":
-        left = str(outputs.get(node["field"], "")).upper()
-        return left in [str(_literal_value(v)).upper() for v in node.get("values", [])]
-    if kind == "verdict":
-        return node.get("value", "").upper() == verdict
-    return False
-
-
-def _compare(left, op_str: str, right) -> bool:
-    if op_str in ("==", "!="):
-        equal = str(left).upper() == str(right).upper()
-        return equal if op_str == "==" else not equal
-    coerced = _coerce_compare(left, right)
-    if coerced is None:
-        return False
-    a, b = coerced
-    try:
-        if op_str == ">":
-            return a > b
-        if op_str == "<":
-            return a < b
-        if op_str == ">=":
-            return a >= b
-        if op_str == "<=":
-            return a <= b
-    except TypeError:
-        return False
-    return False
-
-
-_PATH_NODE_REF_RE = re.compile(r"#([A-Za-z_][A-Za-z0-9_-]*)\.([A-Za-z_][A-Za-z0-9_-]*)#")
-_PATH_INPUT_REF_RE = re.compile(r"\$input\.([A-Za-z_][A-Za-z0-9_-]*)")
-
-
-def _path_exists(raw: str, ctx: dict) -> bool:
-    """exists(path) — the one condition the graph can check for itself.
-
-    $input.x and #node.field# inside the path are substituted first; an
-    unresolved reference makes the whole predicate False rather than testing a
-    half-built path. Relative paths resolve against the run's working directory.
-    """
-    inputs = ctx.get("inputs") or {}
-    outputs = ctx.get("nodeOutputs") or {}
-    unresolved = []
-
-    def sub_node(m):
-        value = (outputs.get(m.group(1)) or {}).get(m.group(2))
-        if value in (None, ""):
-            unresolved.append(m.group(0))
-            return ""
-        return str(value)
-
-    def sub_input(m):
-        value = inputs.get(m.group(1))
-        if value in (None, ""):
-            unresolved.append(m.group(0))
-            return ""
-        return str(value)
-
-    resolved = _PATH_INPUT_REF_RE.sub(sub_input, _PATH_NODE_REF_RE.sub(sub_node, raw)).strip()
-    if unresolved or not resolved:
-        return False
-    try:
-        path = Path(resolved).expanduser()
-        if not path.is_absolute():
-            path = Path(ctx.get("cwd") or Path.cwd()) / path
-        return path.exists()
-    except (OSError, ValueError):
-        return False
-
-
-def _legacy_edge_matches(on: str, verdict: str, outputs: dict) -> bool:
-    eq = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*(==|!=|>=|<=|>|<)\s*(.+)$", on)
-    if eq:
-        left = outputs.get(eq.group(1))
-        right = _literal_value(eq.group(3))
-        op_str = eq.group(2)
-        if op_str in ("==", "!="):
-            op = (lambda a, b: str(a).upper() == str(b).upper()) if op_str == "==" else (lambda a, b: str(a).upper() != str(b).upper())
-            try:
-                return bool(op(left, right))
-            except Exception:
-                return False
-        coerced = _coerce_compare(left, right)
-        if coerced is None:
-            return False
-        a, b = coerced
-        try:
-            if op_str == ">":
-                return a > b
-            if op_str == "<":
-                return a < b
-            if op_str == ">=":
-                return a >= b
-            if op_str == "<=":
-                return a <= b
-        except Exception:
-            return False
-    in_match = re.match(r"^([A-Za-z_][A-Za-z0-9_-]*)\s+in\s+\[([^\]]*)\]$", on)
-    if in_match:
-        left = str(outputs.get(in_match.group(1), "")).upper()
-        vals = [str(_literal_value(v)).upper() for v in in_match.group(2).split(",")]
-        return left in vals
-    return on.upper() == verdict
 
 
 def _workspace_fingerprint(cwd: Optional[str] = None) -> Optional[str]:
@@ -575,17 +375,23 @@ def _run_hwo_with_policy(node: dict, deps, session: dict, parent_id: Optional[st
                 except Exception:
                     pass
 
-        def target():
-            holder.update(hwo_runner.run_hwo_file(
-                path=_node_path(node),
-                deps=deps,
-                session=session,
-                parent_id=parent_id,
-                inputs=inputs,
-                abort_event=node_abort,
-                events_cb=_tracking_events_cb,
+        def execute(ctx):
+            return hwo_runner.run_hwo_file(
+                path=_node_path(node), deps=deps, session=session, parent_id=parent_id,
+                inputs=ctx.input, abort_event=ctx.signal, events_cb=ctx.emit,
                 tool_scope=policy.get("tools"),
-            ))
+            )
+
+        def target():
+            try:
+                holder.update(run_hwo(
+                    define_hwo(_node_path(node), execute), inputs, node=node["id"],
+                    attempt=attempt, signal=node_abort, emit=_tracking_events_cb,
+                ))
+            except concurrent.futures.CancelledError:
+                holder.update(ok=False, cancelled=True, msg="HWO cancelled.")
+            except Exception as error:
+                holder.update(ok=False, msg=str(error))
 
         t = threading.Thread(target=target, daemon=True, name=f"hwg-node-{node['id']}")
         t.start()
@@ -1167,13 +973,8 @@ def _choose_next(current: dict, outs: list, verdict: str, outputs: dict, run: di
     matching = [e for e in outs if _edge_matches(e, verdict, outputs, _edge_context(run))]
     if not matching:
         return {"error": f"HWG stopped at #{current['id']}#: verdict {verdict!r} matched no outgoing edge."}
-    for edge in matching:
-        key = f"{edge['from']}->{edge['to']}"
-        if edge.get("maxLoops"):
-            count = int((run.setdefault("loopCounts", {}).get(key) or 0)) + 1
-            if count > int(edge["maxLoops"]):
-                continue
-            run["loopCounts"][key] = count
+    edge = choose_edge(matching, run.setdefault("loopCounts", {}))
+    if edge is not None:
         if node_failed and not edge.get("on"):
             _note_unhandled_failure(current, run)
         return edge["to"]

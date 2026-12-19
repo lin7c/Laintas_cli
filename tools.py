@@ -143,15 +143,18 @@ def infer_capabilities(name: str) -> frozenset[str]:
             "browser.snapshot", "browser.query", "browser.get_url",
             "browser.get_title", "browser.screenshot"}:
         caps.add("browser.mutate")
-    if name.startswith("storage.") or name == "file_push":
+    # The storage tools are named mcp.storage.* since the MCP cutover;
+    # they are labeled exactly as their storage.* predecessors were.
+    storage_name = name[4:] if name.startswith("mcp.storage.") else name
+    if storage_name.startswith("storage.") or name == "file_push":
         # Everything here crosses the network to an object store the user
         # shares with Helpwow. The two transfer directions also touch this
         # machine, and are labeled for it: a download writes a local file, an
         # upload reads one and sends its contents off the box.
         caps.add("network")
-        if name == "storage.get":
+        if storage_name == "storage.get":
             caps.add("fs.write")
-        if name in {"storage.put", "file_push"}:
+        if storage_name in {"storage.put", "file_push"} or name == "file_push":
             caps.add("fs.read")
     if name.startswith(("agent.", "spawn", "await_spawns")):
         caps.add("agent.control")
@@ -3553,23 +3556,12 @@ def _bi_identity_check(params: dict, ctx: ToolCtx) -> dict:
     }}
 
 
-# ── Media generation ─────────────────────────────────────────────────
-# Both go through the gateway rather than talking to a provider directly: the
-# key lives there, and so does the metering. Image generation is one call;
-# video is a task the gateway renders asynchronously, so it is created and then
-# polled.
-
-_VIDEO_POLL_INTERVAL_S = 6
-_VIDEO_POLL_TIMEOUT_S = 8 * 60
-
-
 def _resolve_backend_profile():
     """Import + resolve the active backend profile, following the same
     fail-closed fallback as laintas_cli.get_backend_profile() (not imported
     directly to avoid a circular import with the entry-point module).
 
-    Deleted with the mail tools at 1834191 while `media.generate_image`,
-    `media.generate_video` and the storage tools still called it — those raised
+    Deleted with the mail tools at 1834191 while the storage tools still called it — those raised
     NameError on every invocation until it came back.
     """
     import backend_profiles
@@ -3580,154 +3572,6 @@ def _resolve_backend_profile():
         profile = backend_profiles.BackendProfile(
             "safe-fallback", "official", "https://laintas.com")
     return backend_profiles, profile
-
-
-def _record_media_usage(kind: str, model: str, billing, profile) -> None:
-    """Put a generation in the local /usage ledger (and ai-pow's `model.usage`
-    stream). Only the chat lane used to be recorded, so a session that made
-    images showed none of what they cost."""
-    try:
-        import usage_tracker
-        usage_tracker.record_billing(
-            kind=kind, model=str(model or ""), billing=billing,
-            official=bool(getattr(profile, "sends_laintas_credentials", False)),
-            backend_kind=str(getattr(profile, "kind", "") or ""),
-            purpose="tool")
-    except Exception:
-        pass
-
-
-def _media_axis(kind: str) -> tuple[bool, str]:
-    """(enabled, chosen model) for one media kind, from the runtime config.
-
-    The helpers live in agent_loop, next to the AUX ones; imported lazily for
-    the same circular-import reason as _resolve_backend_profile. Any failure
-    reads as enabled with no chosen model -- the historical behaviour --
-    rather than breaking generation outright.
-    """
-    try:
-        import agent_loop
-        return (agent_loop.media_generation_enabled(kind),
-                agent_loop.media_model_override(kind))
-    except Exception:
-        return True, ""
-
-
-def _bi_media_generate_image(params: dict, ctx: ToolCtx) -> dict:
-    """Generate an image from a text prompt via the gateway."""
-    enabled, chosen_model = _media_axis("image")
-    if not enabled:
-        return {"ok": False, "error": "Image generation is off. "
-                "Run /model image on to enable it."}
-    prompt = (params.get("prompt") or "").strip()
-    if not prompt:
-        return {"ok": False, "error": "missing 'prompt'"}
-    try:
-        import requests
-        backend_profiles, profile = _resolve_backend_profile()
-    except ImportError as exc:
-        return {"ok": False, "error": f"missing dependency: {exc}"}
-
-    body = {"prompt": prompt}
-    if params.get("size"):
-        body["size"] = str(params["size"])
-    # Only when the user picked one with /model image: an unset choice must
-    # stay unset so the gateway applies its own default, and a set one is
-    # sent as-is -- the gateway refuses an unknown or switched-off model and
-    # that refusal is reported, never silently re-routed to the default.
-    if chosen_model:
-        body["model"] = chosen_model
-    headers, cookies = backend_profiles.request_auth(profile, ctx.session)
-    try:
-        resp = requests.post(f"{profile.base_url}/api/generate-image", json=body,
-                             headers=headers, cookies=cookies, timeout=180)
-    except requests.RequestException as exc:
-        return {"ok": False, "error": f"could not reach backend: {exc}"}
-    try:
-        data = resp.json()
-    except ValueError:
-        return {"ok": False, "error": f"backend returned no JSON (HTTP {resp.status_code})"}
-    if resp.status_code >= 300:
-        return {"ok": False, "error": data.get("detail") or data.get("title")
-                or f"HTTP {resp.status_code}"}
-    # `images` is a list of URL strings.
-    images = [u for u in (data.get("images") or []) if u]
-    if not images:
-        return {"ok": False, "error": "no image in response"}
-    _record_media_usage("image", data.get("model", ""), data.get("billing"), profile)
-    return {"ok": True, "result": {
-        "url": images[0],
-        "model": data.get("model", ""),
-        "cost": (data.get("billing") or {}).get("costFormatted", ""),
-    }}
-
-
-def _bi_media_generate_video(params: dict, ctx: ToolCtx) -> dict:
-    """Generate a short video clip. Creates the task, then waits for it.
-
-    The wait is the point: an agent handed a task id has no good way to come
-    back for the result later, so the tool blocks until the clip exists. On
-    timeout the task id is returned rather than swallowed — the render is still
-    running server-side and will finish.
-    """
-    enabled, chosen_model = _media_axis("video")
-    if not enabled:
-        return {"ok": False, "error": "Video generation is off. "
-                "Run /model video on to enable it."}
-    prompt = (params.get("prompt") or "").strip()
-    if not prompt:
-        return {"ok": False, "error": "missing 'prompt'"}
-    try:
-        import requests
-        backend_profiles, profile = _resolve_backend_profile()
-    except ImportError as exc:
-        return {"ok": False, "error": f"missing dependency: {exc}"}
-
-    body = {"prompt": prompt}
-    if chosen_model:
-        body["model"] = chosen_model
-    for key in ("duration", "resolution", "ratio", "image"):
-        if params.get(key) is not None:
-            body[key] = params[key]
-    headers, cookies = backend_profiles.request_auth(profile, ctx.session)
-    try:
-        resp = requests.post(f"{profile.base_url}/api/generate-video", json=body,
-                             headers=headers, cookies=cookies, timeout=120)
-    except requests.RequestException as exc:
-        return {"ok": False, "error": f"could not reach backend: {exc}"}
-    try:
-        data = resp.json()
-    except ValueError:
-        return {"ok": False, "error": f"backend returned no JSON (HTTP {resp.status_code})"}
-    if resp.status_code >= 300:
-        return {"ok": False, "error": data.get("detail") or data.get("title")
-                or f"HTTP {resp.status_code}"}
-    task_id = data.get("taskId") or ""
-    if not task_id:
-        return {"ok": False, "error": "backend returned no task id"}
-
-    deadline = time.time() + _VIDEO_POLL_TIMEOUT_S
-    while time.time() < deadline:
-        time.sleep(_VIDEO_POLL_INTERVAL_S)
-        try:
-            poll = requests.get(f"{profile.base_url}/api/generate-video/{task_id}",
-                                headers=headers, cookies=cookies, timeout=60)
-            status = poll.json()
-        except (requests.RequestException, ValueError):
-            continue  # a dropped poll is not a failed render
-        if status.get("status") == "succeeded" and status.get("videoUrl"):
-            _record_media_usage("video", status.get("model", ""),
-                                status.get("billing"), profile)
-            return {"ok": True, "result": {
-                "url": status["videoUrl"],
-                "model": status.get("model", ""),
-                "task_id": task_id,
-                "cost": (status.get("billing") or {}).get("costFormatted", ""),
-            }}
-        if status.get("status") == "failed":
-            return {"ok": False, "error": f"generation failed upstream: {status.get('error')}"}
-    return {"ok": False, "error": f"still rendering after {_VIDEO_POLL_TIMEOUT_S}s; "
-                                  f"task {task_id} is still running server-side"}
 
 
 def _bi_web_fetch(params: dict, ctx: ToolCtx) -> dict:
@@ -5766,189 +5610,13 @@ def _bi_diag_tool_failures(params: dict, ctx: ToolCtx) -> dict:
 
 
 # ── Laintas Storage ────────────────────────────────────────────────────
-# The same cloud folder Helpwow mounts as "Laintas Storage" and `/shared`
-# manages from the REPL. `shared_storage.SharedStorage` already wraps every
-# endpoint; these tools exist because the model had only `file_push` — an
-# upload that also notifies a Helpwow agent — and so could write to the folder
-# but never read it back, list it, or find out how full it was.
+# The storage.* agent tools were removed in the MCP cutover: the
+# agent face of Laintas Storage is now the mcp.storage.* tool set
+# registered by storage_mcp_bridge (see mcp_client.BUILTIN_SERVERS).
+# shared_storage.SharedStorage stays: the REPL /shared command and
+# other human-facing surfaces still use it directly.
 
 
-def _storage_client(ctx: ToolCtx):
-    """Return (module, client) for the active backend profile and session."""
-    import shared_storage
-    backend_profiles, profile = _resolve_backend_profile()
-    return shared_storage, shared_storage.SharedStorage(profile, ctx.session)
-
-
-def _storage_call(ctx: ToolCtx, work):
-    """Run one storage operation, turning its errors into tool errors."""
-    try:
-        shared_storage, client = _storage_client(ctx)
-    except ImportError as exc:
-        return {"ok": False, "error": f"missing dependency: {exc}"}
-    except Exception as exc:
-        return {"ok": False, "error": f"storage unavailable: {exc}"}
-    try:
-        return work(shared_storage, client)
-    except shared_storage.SharedStorageError as exc:
-        return {"ok": False, "error": str(exc)}
-
-
-def _bi_storage_usage(params: dict, ctx: ToolCtx) -> dict:
-    """How much of the account's storage allowance is in use."""
-    def work(_ss, client):
-        usage = client.usage()
-        return {"ok": True, "result": {
-            "tier": usage.tier,
-            "used_bytes": usage.used_bytes,
-            "free_bytes": usage.free_bytes,
-            "max_bytes": usage.max_bytes,
-            "overage_bytes": usage.overage_bytes,
-            "est_cost_cents": usage.est_cost_cents,
-            "max_file_bytes": usage.max_file_bytes,
-        }}
-    return _storage_call(ctx, work)
-
-
-def _bi_storage_list(params: dict, ctx: ToolCtx) -> dict:
-    """List one folder of the shared storage (indexed to immediate children by default)."""
-    prefix = str(params.get("path") or "").strip()
-    recursive = bool(params.get("recursive"))
-
-    def work(shared_storage, client):
-        clean = shared_storage.clean_remote_path(prefix) if prefix else ""
-        raw_entries = client.list(clean)
-        entries = raw_entries if recursive else shared_storage.index_folder(raw_entries, clean)
-        result_entries = []
-        for e in entries:
-            row = {"path": e.path, "name": e.name, "type": e.type,
-                   "size": e.size, "modified": e.modified}
-            if e.type == "folder" and getattr(e, "item_count", 0):
-                row["item_count"] = e.item_count
-            result_entries.append(row)
-        return {"ok": True, "result": {
-            "path": clean,
-            "recursive": recursive,
-            "entries": result_entries,
-        }}
-    return _storage_call(ctx, work)
-
-
-@private_files.guard('storage.get')
-def _bi_storage_get(params: dict, ctx: ToolCtx) -> dict:
-    """Download one remote file to the local filesystem."""
-    remote = str(params.get("path") or "").strip()
-    if not remote:
-        return {"ok": False, "error": "missing 'path' — the remote file to download"}
-    local = str(params.get("local_path") or "").strip()
-
-    def work(shared_storage, client):
-        clean = shared_storage.clean_remote_path(remote)
-        target = local or os.path.basename(clean)
-        if not os.path.isabs(target):
-            target = os.path.join(ctx.cwd or os.getcwd(), target)
-        # A directory for a destination means "keep the remote name", which is
-        # what every cp/scp does and what a model writes when it is thinking
-        # about the folder rather than the file.
-        if os.path.isdir(target):
-            target = os.path.join(target, os.path.basename(clean))
-        # A download is a local write, so it answers to the same boundary
-        # fs.write does: a contract-scoped child must not be able to land a
-        # file outside its scope just because the bytes came over the network.
-        blocked = _check_file_write_policy(
-            os.path.abspath(target), ctx,
-            f"download from Laintas Storage: {clean}")
-        if blocked is not None:
-            return blocked
-        written = client.pull_file(clean, target)
-        return {"ok": True, "result": {
-            "path": clean, "local_path": target, "bytes": written}}
-    return _storage_call(ctx, work)
-
-
-@private_files.guard('storage.put')
-def _bi_storage_put(params: dict, ctx: ToolCtx) -> dict:
-    """Upload one local file to the shared storage."""
-    local = str(params.get("local_path") or "").strip()
-    if not local:
-        return {"ok": False, "error": "missing 'local_path' — the file to upload"}
-    if not os.path.isabs(local):
-        local = os.path.join(ctx.cwd or os.getcwd(), local)
-    if not os.path.isfile(local):
-        return {"ok": False, "error": f"not a file: {local}"}
-    remote = str(params.get("path") or "").strip() or os.path.basename(local)
-
-    def work(shared_storage, client):
-        clean = shared_storage.clean_remote_path(remote)
-        written = client.push_file(local, clean)
-        return {"ok": True, "result": {
-            "path": clean, "local_path": local, "bytes": written}}
-    return _storage_call(ctx, work)
-
-
-def _bi_storage_mkdir(params: dict, ctx: ToolCtx) -> dict:
-    """Create a folder in the shared storage."""
-    path = str(params.get("path") or "").strip()
-    if not path:
-        return {"ok": False, "error": "missing 'path'"}
-
-    def work(shared_storage, client):
-        clean = shared_storage.clean_remote_path(path)
-        client.mkdir(clean)
-        return {"ok": True, "result": {"path": clean, "created": True}}
-    return _storage_call(ctx, work)
-
-
-def _bi_storage_move(params: dict, ctx: ToolCtx) -> dict:
-    """Move or rename something inside the shared storage."""
-    src = str(params.get("from") or params.get("source") or "").strip()
-    dest = str(params.get("to") or params.get("dest") or "").strip()
-    if not src or not dest:
-        return {"ok": False, "error": "both 'from' and 'to' are required"}
-
-    def work(shared_storage, client):
-        a = shared_storage.clean_remote_path(src)
-        b = shared_storage.clean_remote_path(dest)
-        client.move(a, b)
-        return {"ok": True, "result": {"from": a, "to": b}}
-    return _storage_call(ctx, work)
-
-
-def _bi_storage_delete(params: dict, ctx: ToolCtx) -> dict:
-    """Delete a remote file or folder — always after an explicit approval.
-
-    Remote deletion has no undo and no snapshot behind it: the local
-    checkpoint the loop takes before a mutation covers this machine's files,
-    not an object store shared with Helpwow. So this asks every time, in every
-    policy mode, exactly as a shell `rm` does.
-    """
-    path = str(params.get("path") or "").strip()
-    if not path:
-        return {"ok": False, "error": "missing 'path'"}
-
-    def work(shared_storage, client):
-        clean = shared_storage.clean_remote_path(path)
-        approve_fn = (getattr(ctx.deps, "request_file_delete_approval", None)
-                      if ctx.deps is not None else None)
-        if not callable(approve_fn):
-            return {"ok": False, "error": (
-                "Deleting from shared storage requires approval but no "
-                "approval channel is available")}
-        try:
-            approved = approve_fn(
-                f"Laintas Storage: {clean}",
-                f"DELETE from shared cloud storage\n{clean}",
-                "shared storage deletion is permanent and shared with Helpwow")
-        except Exception:
-            approved = False
-        if not approved:
-            return {"ok": False, "error": f"User denied deletion of {clean}"}
-        removed = client.remove(clean)
-        return {"ok": True, "result": {"path": clean, "deleted": removed}}
-    return _storage_call(ctx, work)
-
-
-@private_files.guard("file_push")
 def _bi_file_push(params: dict, ctx: ToolCtx) -> dict:
     """Push files from the local filesystem to Laintas shared storage (R2).
 
@@ -6741,49 +6409,50 @@ def _bi_terminal_create(params: dict, ctx: ToolCtx) -> dict:
         else:
             lain_cmd = _tp.build_ssh_command(
                 ssh_target, port=ssh_port, identity=ssh_identity)
+        sub = None
+        phase = "start"
         try:
-            sub = ctx.deps.SubTerminalSession(lain_cmd, use_tmux=False)
-        except TypeError:
-            sub = ctx.deps.SubTerminalSession(lain_cmd)
-        sub.start()
-        time.sleep(0.15)
-        if not sub.is_alive():
             try:
-                sub.close()
-            except Exception:
-                pass
-            if service is not None:
-                try:
-                    service.release(name)
-                except Exception:
-                    pass
-            kind_label = "SSH CLI" if want_ssh_cli else "SSH"
-            return {"ok": False, "error": f"failed to start {kind_label} terminal '{name}' ({ssh_target})"}
-        sub.read_output(timeout=0.1)
-        kind_val = "ssh_cli" if want_ssh_cli else "ssh"
-        display_cmd = f"ssh-cli:{ssh_target}" if want_ssh_cli else f"ssh:{ssh_target}"
-        reg_kwargs = {
-            "name": name,
-            "parent_terminal": parent_terminal,
-            "kind": kind_val,
-            "ssh_target": ssh_target,
-            "ssh_port": ssh_port,
-            "ssh_identity": ssh_identity,
-        }
-        if want_ssh_cli:
-            reg_kwargs["ssh_remote_cli"] = ssh_remote_cli
-            if invitation is not None:
-                reg_kwargs["link_creation_id"] = invitation["id"]
-        try:
+                sub = ctx.deps.SubTerminalSession(lain_cmd, use_tmux=False)
+            except TypeError:
+                sub = ctx.deps.SubTerminalSession(lain_cmd)
+            sub.start()
+            if want_ssh_cli:
+                _tp.deliver_ssh_bootstrap(sub, launch)
+            time.sleep(0.15)
+            if not sub.is_alive():
+                raise RuntimeError(f"SSH process exited ({ssh_target})")
+            sub.read_output(timeout=0.1)
+            kind_val = "ssh_cli" if want_ssh_cli else "ssh"
+            display_cmd = f"ssh-cli:{ssh_target}" if want_ssh_cli else f"ssh:{ssh_target}"
+            reg_kwargs = {
+                "name": name,
+                "parent_terminal": parent_terminal,
+                "kind": kind_val,
+                "ssh_target": ssh_target,
+                "ssh_port": ssh_port,
+                "ssh_identity": ssh_identity,
+            }
+            if want_ssh_cli:
+                reg_kwargs["ssh_remote_cli"] = ssh_remote_cli
+                if invitation is not None:
+                    reg_kwargs["link_creation_id"] = invitation["id"]
+            phase = "register"
             ctx.register_terminal(sub, display_cmd, ctx.depth, **reg_kwargs)
-        except Exception as exc:
-            sub.close()
+        except BaseException as exc:
+            if sub is not None:
+                try:
+                    sub.close()
+                except Exception:
+                    pass
             if service is not None:
                 try:
                     service.release(name)
                 except Exception:
                     pass
-            return {"ok": False, "error": f"could not register terminal '{name}': {exc}"}
+            if not isinstance(exc, Exception):
+                raise
+            return {"ok": False, "error": f"could not {phase} terminal '{name}': {exc}"}
         out = {
             "ok": True,
             "result": (
@@ -7975,7 +7644,7 @@ def _exec_in_deployed_shell(command: str, session: Any, timeout: int,
                 output_end = cwd_matches[-1].start() if cwd_matches else len(before_end)
                 before_cwd = before_end[:output_end]
                 starts = list(re.finditer(
-                    rf"{re.escape(start_marker)}(?=[\r\n]|$)", before_cwd))
+                    rf"(?<!echo ){re.escape(start_marker)}(?=[\r\n]|$)", before_cwd))
                 if starts:
                     body_start = starts[-1].end()
                     while (body_start < len(before_cwd)
@@ -10965,53 +10634,6 @@ def register_builtin_tools() -> None:
             invoke=_bi_web_fetch,
         ),
         Tool(
-            name="media.generate_image",
-            description="Generate an image from a text prompt. Returns a URL. "
-                        "Costs more than an ordinary call, so write a specific "
-                        "prompt (subject, style, composition) rather than "
-                        "regenerating repeatedly. Only when the user actually "
-                        "wants a generated picture.",
-            schema={
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string",
-                               "description": "what to draw; English works best"},
-                    "size": {"type": "string",
-                             "description": "\"WIDTHxHEIGHT\", e.g. \"1024x1024\". Default 2048x2048."},
-                },
-                "required": ["prompt"],
-            },
-            invoke=_bi_media_generate_image,
-        ),
-        Tool(
-            name="media.generate_video",
-            description="Generate a short video clip from a text prompt, or "
-                        "animate a first-frame image. Describe MOTION, not just "
-                        "the scene. BILLED PER SECOND and far more expensive "
-                        "than an image; one call blocks for 40s to several "
-                        "minutes. Only on an explicit request for a video, "
-                        "never speculatively, and at the shortest duration and "
-                        "lowest resolution that answers the ask.",
-            schema={
-                "type": "object",
-                "properties": {
-                    "prompt": {"type": "string",
-                               "description": "what happens in the clip; describe motion"},
-                    "duration": {"type": "integer", "default": 5,
-                                 "description": "seconds, 1-12"},
-                    "resolution": {"type": "string", "default": "480p",
-                                   "enum": ["480p", "720p", "1080p"],
-                                   "description": "higher costs proportionally more"},
-                    "ratio": {"type": "string",
-                              "description": "aspect ratio, e.g. \"16:9\""},
-                    "image": {"type": "string",
-                              "description": "first-frame image URL, for image-to-video"},
-                },
-                "required": ["prompt"],
-            },
-            invoke=_bi_media_generate_video,
-        ),
-        Tool(
             name="identity.list",
             description="List the saved logins this machine can browse as. "
                         "Returns names, which domains each covers, and whether it is "
@@ -11742,116 +11364,6 @@ def register_builtin_tools() -> None:
                 },
             },
             invoke=_bi_diag_tool_failures,
-        ),
-        # ── Laintas Storage: the cloud folder Helpwow mounts ──────────
-        Tool(
-            name="storage.usage",
-            description=(
-                "How full the account's Laintas Storage is: tier, bytes used, "
-                "free allowance, overage and the per-file size limit. Check "
-                "this before uploading anything large — an upload over the "
-                "allowance is rejected by the gateway, and overage is billed."
-            ),
-            schema={"type": "object", "properties": {}},
-            invoke=_bi_storage_usage,
-        ),
-        Tool(
-            name="storage.list",
-            description=(
-                "List one folder level in Laintas Storage — the same cloud folder "
-                "Helpwow mounts as \"Laintas Storage\" and the user manages "
-                "with /shared. Omit 'path' for the top-level folders/files, and pass "
-                "'path' to browse inside a folder (or recursive=true for a flat listing). "
-                "This is remote storage, not this machine: use fs.ls for local files."
-            ),
-            schema={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string",
-                             "description": "Remote folder, e.g. 'reports/2026'. Root when omitted."},
-                    "recursive": {"type": "boolean",
-                                  "description": "Set true to return every nested file flat instead of indexing by folder."},
-                },
-            },
-            invoke=_bi_storage_list,
-        ),
-        Tool(
-            name="storage.get",
-            description=(
-                "Download one file from Laintas Storage to this machine. "
-                "Writes to 'local_path' (a directory keeps the remote name), "
-                "or to the remote file's name in the working directory."
-            ),
-            schema={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Remote file path."},
-                    "local_path": {"type": "string",
-                                   "description": "Where to write it locally. Optional."},
-                },
-                "required": ["path"],
-            },
-            invoke=_bi_storage_get,
-        ),
-        Tool(
-            name="storage.put",
-            description=(
-                "Upload one local file to Laintas Storage, where the user and "
-                "their Helpwow sessions can open it. 'path' is the remote "
-                "destination (defaults to the file's own name). To hand files "
-                "to a specific Helpwow agent instead, use file_push."
-            ),
-            schema={
-                "type": "object",
-                "properties": {
-                    "local_path": {"type": "string", "description": "Local file to upload."},
-                    "path": {"type": "string",
-                             "description": "Remote destination path. Optional."},
-                },
-                "required": ["local_path"],
-            },
-            invoke=_bi_storage_put,
-        ),
-        Tool(
-            name="storage.mkdir",
-            description="Create a folder in Laintas Storage.",
-            schema={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Remote folder to create."},
-                },
-                "required": ["path"],
-            },
-            invoke=_bi_storage_mkdir,
-        ),
-        Tool(
-            name="storage.move",
-            description="Move or rename a file or folder inside Laintas Storage.",
-            schema={
-                "type": "object",
-                "properties": {
-                    "from": {"type": "string", "description": "Current remote path."},
-                    "to": {"type": "string", "description": "New remote path."},
-                },
-                "required": ["from", "to"],
-            },
-            invoke=_bi_storage_move,
-        ),
-        Tool(
-            name="storage.delete",
-            description=(
-                "Delete a file or folder from Laintas Storage. Always asks the "
-                "user first, in every policy mode: this store is shared with "
-                "Helpwow and nothing here is covered by the local checkpoint."
-            ),
-            schema={
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Remote path to delete."},
-                },
-                "required": ["path"],
-            },
-            invoke=_bi_storage_delete,
         ),
         Tool(
             name="file_push",

@@ -1110,7 +1110,11 @@ class PasswordVault:
         parsed_rows: list[dict] = []
         skipped = 0
         for row in reader:
-            norm = {(k or "").strip().lower(): (v or "").strip() for k, v in row.items()}
+            norm = {
+                (k or "").strip().lower(): (v.strip() if isinstance(v, str) else "")
+                for k, v in row.items()
+                if k is not None
+            }
             url_raw = (
                 norm.get("url") or norm.get("origin") or norm.get("login_uri")
                 or norm.get("website") or norm.get("hostname") or ""

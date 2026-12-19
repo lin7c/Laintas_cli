@@ -233,8 +233,10 @@ class AttachedCommandsInTheRealCli(unittest.TestCase):
         self.run_cmd("echo survived-clobber")
         self.wait_for("survived-clobber")
         self.prompt_back()
-        self.run_cmd("sleep 30")
-        self.pump(0.8)
+        # Wait for the foreground process itself. The REPL accepting the
+        # line can precede the handoff to term0 under CPU contention.
+        self.run_cmd("sh -c 'echo clobber-ready; exec sleep 30'")
+        self.wait_raw(b"\r\nclobber-ready\r\n", self.accepted)
         self.type(b"\x03")      # the fallback hook was put back
         self.prompt_back()
 

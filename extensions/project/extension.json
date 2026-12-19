@@ -1,0 +1,1 @@
+{"author":{"name":"laintas"},"capabilities":["fs.read","fs.write","shell"],"description":"Project: your project registry and dependency graph, with a directory scanner that drafts both from evidence on disk","entrypoint":"main.py","license":"MIT","minCliVersion":"1.31.0","name":"project","schemaVersion":2,"version":"0.1.0"}

@@ -518,7 +518,11 @@ def create_terminal(body: dict) -> tuple[int, object]:
 
 
 def send_terminal_input(body: dict) -> tuple[int, object]:
-    return _bridge_request("POST", "/api/local-terminal-input", body or {}, timeout=15.0)
+    sid = current_session_id()
+    data = dict(body or {})
+    if data.pop("session", sid) != sid:
+        return 409, {"error": "Terminal session changed"}
+    return _bridge_request("POST", "/api/local-terminal-input", data, timeout=15.0, session_id=sid)
 
 
 def get_agent_settings(agent_id: str) -> tuple[int, object]:
@@ -633,10 +637,13 @@ def poll_updates(since: int) -> tuple[int, object]:
     return _bridge_request("GET", path)
 
 
-def read_snapshot(name: str) -> tuple[int, object]:
+def read_snapshot(name: str, session: str | None = None) -> tuple[int, object]:
+    sid = current_session_id()
+    if session is not None and session != sid:
+        return 409, {"error": "Terminal session changed"}
     quoted = urllib.parse.quote(name, safe="")
     status, body = _bridge_request(
-        "GET", f"/api/local-terminal-snapshot?name={quoted}")
+        "GET", f"/api/local-terminal-snapshot?name={quoted}", session_id=sid)
     if status == 404:
         # Host or session bridges without the direct snapshot route.
         return status, body if isinstance(body, dict) else {"error": "snapshot failed"}
@@ -984,7 +991,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, list_hire_options())
         if path.startswith("/api/terminals/") and path.endswith("/snapshot"):
             name = urllib.parse.unquote(path[len("/api/terminals/"):-len("/snapshot")])
-            status, body = read_snapshot(name)
+            session = parse_qs(parsed.query).get("session", [None])[0]
+            status, body = read_snapshot(name, session)
             return self._json(status, body)
         if path == "/api/talk-to":
             return self._json(200, {"chat_agent_id": chat_agent_id(), "session": current_session_id()})

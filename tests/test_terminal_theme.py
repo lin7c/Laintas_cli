@@ -3,6 +3,7 @@ import io
 
 import pytest
 from rich.style import Style
+from rich.theme import Theme
 
 import agent_loop
 import append_input
@@ -39,11 +40,10 @@ def test_text_roles_stay_readable_on_real_terminal_backgrounds(mode):
 
 
 def _console(mode: str) -> append_input.AppendConsole:
-    import laintas_cli
-    theme = laintas_cli._THEME_VARIANTS[mode]
+    theme = Theme(terminal_theme.rich_styles(mode))
     console = append_input.AppendConsole(
         file=io.StringIO(), force_terminal=True, color_system="truecolor",
-        theme=theme, width=120, highlight=False)
+        theme=theme, width=120, highlight=False, no_color=False)
     console.style_resolver = terminal_theme.StyleResolver(theme.styles, mode)
     return console
 
@@ -90,12 +90,11 @@ def test_named_theme_styles_keep_their_own_colors():
     # Resolved styles, not rendered bytes: Rich caches a Style's escape codes
     # for the first color system that renders it, and the theme is shared.
     console = _console("dark")
-    for name, expected in (("muted", "#8b949e"), ("success", "#4ade80"),
-                           ("accent", "#3fb950")):
-        assert console.get_style(name).color.get_truecolor().hex == expected
+    for role in ("muted", "success", "accent"):
+        assert console.get_style(role).color.get_truecolor().hex == terminal_theme.color(role, "dark")
 
 
-def test_tool_rows_thinking_notes_and_model_output_are_not_recolored():
+def test_authored_output_keeps_ansi_attributes_and_model_prose_follows_terminal():
     import laintas_cli
     import transcript_view
 
@@ -108,12 +107,11 @@ def test_tool_rows_thinking_notes_and_model_output_are_not_recolored():
     output = console.file.getvalue()
     muted = terminal_theme.color("muted", "dark")
     red, green, blue = (int(muted[i:i + 2], 16) for i in (1, 3, 5))
-    assert f"38;2;{red};{green};{blue}" not in output
-    assert "\x1b[2m" in output               # the note's faint text, as written
-    assert "\x1b[37m" in output              # markdown prose in white
+    assert "\x1b[2mlooking at the file\x1b[0m" in output
+    assert next(line for line in output.splitlines() if "prose code" in line).strip() == "prose code"
     # The bypass ends with the call that asked for it.
     console.print("[dim]fixed line[/dim]")
-    assert f"38;2;{red};{green};{blue}" in console.file.getvalue()
+    assert f"38;2;{red};{green};{blue}mfixed line" in console.file.getvalue()
 
 
 def test_explicit_colors_and_painted_backgrounds_pass_through():
@@ -126,6 +124,8 @@ def test_explicit_colors_and_painted_backgrounds_pass_through():
 def test_mono_carries_no_color():
     output = _render("mono", "[yellow]a[/yellow][red]b[/red][error]c[/error][accent]d[/accent]")
     assert "38;" not in output and "\x1b[3" not in output
+    with terminal_theme.authored_styles():
+        assert _render("mono", "[green]ready[/green]") == "ready\n"
 
 
 # ---------- terminal background ----------

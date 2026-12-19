@@ -6,7 +6,7 @@ import { useLanguage } from '../contexts/LanguageContext';
 import { useTheme } from '../contexts/ThemeContext';
 
 export default function SettingsPage() {
-  const { t, lang, toggleLang } = useLanguage();
+  const { t, lang, changeLang } = useLanguage();
   const { theme, toggleTheme } = useTheme();
   const auth = useAuth();
   const { data: session, isPending } = auth.useSession();
@@ -261,9 +261,9 @@ export default function SettingsPage() {
               </div>
               <div className="flex items-center justify-between py-2.5 px-4 rounded-xl" style={{ background: 'var(--input-bg)' }}>
                 <span className="text-sm" style={{ color: 'var(--text-tertiary)' }}>界面语言</span>
-                <button onClick={toggleLang} className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
+                <button onClick={() => changeLang((['zh', 'en', 'es', 'ja', 'fr', 'de'])[((['zh', 'en', 'es', 'ja', 'fr', 'de'].indexOf(lang) + 1) % 6)])} className="flex items-center gap-2 text-sm px-3 py-1.5 rounded-lg transition-colors"
                   style={{ background: 'var(--bg-hover)', color: 'var(--text-secondary)' }}>
-                  {lang === 'zh' ? '中文' : 'English'}
+                  {t.ui.langName}
                 </button>
               </div>
             </div>

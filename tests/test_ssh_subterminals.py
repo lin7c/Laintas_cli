@@ -36,6 +36,27 @@ def _make_fake_ssh_bin(directory: Path) -> Path:
 
 
 class SshValidationAndCommandTests(unittest.TestCase):
+    def test_tool_releases_invite_and_child_when_startup_raises(self):
+        for step in ("start", "read_output", "register"):
+            with self.subTest(step=step), mock.patch("shutil.which", return_value="ssh"), \
+                    mock.patch.object(terminal_link, "check_terminal_creation"), \
+                    mock.patch.object(terminal_link, "get_service") as get_service, \
+                    mock.patch.object(tp, "prepare_ssh_cli_launch", return_value={
+                        "command": "unused", "invitation": {"id": "id"}}), \
+                    mock.patch.object(tp, "deliver_ssh_bootstrap"):
+                sub = mock.Mock()
+                register = mock.Mock()
+                action = register if step == "register" else getattr(sub, step)
+                action.side_effect = OSError("failed")
+                ctx = tools_mod.ToolCtx(cwd=os.getcwd(), state={}, depth=0,
+                    agent_id="primary", deps=mock.Mock(SubTerminalSession=mock.Mock(return_value=sub)),
+                    register_terminal=register)
+                result = tools_mod._bi_terminal_create(
+                    {"name": "demo", "ssh": "host", "ssh_cli": True}, ctx)
+                self.assertFalse(result["ok"])
+                sub.close.assert_called_once()
+                get_service.return_value.release.assert_called_once_with("demo")
+
     def test_validate_ssh_target_rejects_option_and_shell_injection(self):
         for good in ("prod", "root@10.0.0.5", "deploy@web-01.example.com", "u@[::1]"):
             self.assertEqual(tp.validate_ssh_target(good), good)
@@ -128,9 +149,10 @@ class SshValidationAndCommandTests(unittest.TestCase):
         remote_payload = tokens[-1]
         self.assertTrue(remote_payload.startswith("sh -c "))
         self.assertIn("LAINTAS_TERM_LISTEN_PORT=45001", remote_payload)
-        self.assertIn("LAINTAS_TERM_SECRET=" + ("b" * 64), remote_payload)
-        self.assertIn("LAINTAS_TERM_PARENT_PEER=", remote_payload)
-        self.assertIn("LAINTAS_TERM_INVITE=", remote_payload)
+        for value in ("a" * 64, "b" * 64, "c" * 64):
+            self.assertNotIn(value, cmd)
+        self.assertIn("stty -echo", remote_payload)
+        self.assertIn("read -r", remote_payload)
         self.assertIn("exec python3 /opt/laintas/cli_entry.py --depth 1 --terminal-name prod --parent-terminal term0", remote_payload)
 
 
@@ -562,6 +584,11 @@ class SshCliDualTunnelEndToEndTests(unittest.TestCase):
         worker_file = self.service.transport.root / (child_ref[6:] + ".json")
         self.assertFalse(worker_file.exists(), "Worker endpoint must NOT exist in controller filesystem")
         self.assertIn(child_ref, self.service.transport._direct_peers)
+        peer = self.service.transport.record(child_ref)
+        self.assertNotEqual(peer["local_secret"], self.service.transport.secret)
+        for secret in (peer["secret"], peer["local_secret"], self.service.transport.secret):
+            self.assertNotIn(secret, info.session.underlying.command)
+            self.assertNotIn(secret, info.session.underlying.full_output)
 
         # 2. Controller polls remote status over -L tunnel
         self.service.tick()

@@ -1093,7 +1093,28 @@ def _gateway_session() -> tuple[str, dict, dict] | None:
     return profile.base_url.rstrip("/"), headers, cookies
 
 
+def register_mcp_fallback(_server_config: dict | None = None) -> list:
+    """Local adapter hook for BUILTIN_SERVERS()['search'].
+
+    Laintas Search MCP backs the `laintas_gateway` fallback tier inside
+    built-in `web.search` rather than registering a duplicate paid-first
+    `mcp.search.web_search` tool, so free search engines always run first.
+    """
+    return []
+
+
+def _search_mcp_enabled() -> bool:
+    """Whether the built-in Laintas Search MCP fallback is enabled in /mcp."""
+    try:
+        import mcp_client
+        return mcp_client.is_server_enabled("search")
+    except Exception:
+        return True
+
+
 def _gateway_available() -> str:
+    if not _search_mcp_enabled():
+        return "Laintas Search MCP is disabled — enable 'search' in /mcp (or /mcp enable search)"
     if _gateway_session() is None:
         return "not signed in to Laintas (run /login) — this tier uses your account, not a key"
     return ""
@@ -1107,16 +1128,94 @@ def _gateway_available() -> str:
 laintas_session = _gateway_session
 
 
+_MCP_TIME_RANGE = {
+    "d": "day",
+    "w": "week",
+    "m": "month",
+    "y": "year",
+    "day": "day",
+    "week": "week",
+    "month": "month",
+    "year": "year",
+}
+
+
+def _gateway_session_token() -> str:
+    """Return the signed-in Laintas session token for official backends, else ''."""
+    try:
+        import json as _json
+        import backend_profiles
+        from paths import SESSION_FILE
+        if not SESSION_FILE.exists():
+            return ""
+        session = _json.loads(SESSION_FILE.read_text())
+        if not isinstance(session, dict):
+            return ""
+        profile = backend_profiles.resolve(
+            os.environ.get("LAINTAS_BACKEND") or "https://laintas.com")
+        if not profile.sends_laintas_credentials:
+            return ""
+        return str(session.get("token") or "").strip()
+    except Exception:
+        return ""
+
+
+def _normalize_laintas_gateway_results(data: dict, max_results: int) -> list[dict]:
+    results = []
+    for item in (data.get("results") if isinstance(data, dict) else None) or []:
+        if not isinstance(item, dict):
+            continue
+        title = item.get("title", "")
+        link = item.get("url", "")
+        if not title or not link:
+            continue
+        entry = {
+            "title": str(title).strip(),
+            "url": str(link).strip(),
+            "snippet": str(item.get("snippet") or "").strip()[:500],
+        }
+        for key in ("date", "trust"):
+            value = item.get(key)
+            if isinstance(value, str) and value.strip():
+                entry[key] = value.strip()
+        results.append(entry)
+    return _dedupe(results, max_results)
+
+
+def _classify_mcp_search_error(message: str) -> tuple[SearchErrorType, str]:
+    lower = (message or "").lower()
+    if "401" in lower or "unauthorized" in lower or "revoked" in lower:
+        return SearchErrorType.API_ERROR, "Laintas session expired — run /login"
+    if "402" in lower or "insufficient" in lower or "quota" in lower:
+        return SearchErrorType.API_ERROR, "insufficient Laintas balance for a search"
+    if "429" in lower or "rate limit" in lower:
+        return SearchErrorType.RATE_LIMITED, "Laintas Search MCP rate limited (429)"
+    if "timed out" in lower or "timeout" in lower:
+        return SearchErrorType.TIMEOUT, f"Laintas Search MCP timed out: {message}"
+    return SearchErrorType.API_ERROR, f"Laintas Search MCP error: {message}"
+
+
 def _search_laintas_gateway(query: str, max_results: int,
                             region: str | None = None,
                             timelimit: str | None = None,
                             ) -> tuple[list[dict], SearchErrorType | None, str]:
-    """Search laintas_search through the gateway, billed to the account balance.
+    """Search Laintas Search through the signed-in account (billed to Credits).
+
+    Uses the official Search MCP (`https://mcp.laintas.com/search`, tool
+    `web_search`) with a Capability JWT whenever the session holds a CLI token.
+    Never falls back to `/api/agent/search` after an MCP call has been issued,
+    so a timeout or error can never produce a second charge.
 
     Last in the default chain because it is the only tier that spends the
     user's balance — not because it is the weakest. It is usually the best
     results of the lot.
     """
+    if not _search_mcp_enabled():
+        return (
+            [],
+            SearchErrorType.API_ERROR,
+            "Laintas Search MCP is disabled — enable 'search' in /mcp (or /mcp enable search)",
+        )
     auth = _gateway_session()
     if auth is None:
         return [], SearchErrorType.API_ERROR, "not signed in to Laintas"
@@ -1126,9 +1225,40 @@ def _search_laintas_gateway(query: str, max_results: int,
     if problem:
         return [], SearchErrorType.API_ERROR, f"laintas_gateway would reject this query: {problem}"
 
-    # The gateway takes the region/timelimit vocabulary and maps it to the
-    # search service's language/country/timeRange itself, so the mapping lives
-    # in exactly one place rather than being done here and undone there.
+    token = _gateway_session_token()
+    if token:
+        try:
+            import edge_mcp
+            if edge_mcp.is_official_laintas_origin(base_url):
+                client = edge_mcp.client_for_session({"token": token}, timeout=30.0)
+                if client is not None:
+                    mcp_args: dict = {
+                        "query": query,
+                        "limit": max(1, min(20, int(max_results or 8))),
+                    }
+                    tr = _MCP_TIME_RANGE.get(str(timelimit or "").strip().lower())
+                    if tr:
+                        mcp_args["time_range"] = tr
+                    try:
+                        raw = client.call_tool("search", "web_search", mcp_args)
+                    except requests.RequestException as exc:
+                        return [], _classify_request_error(exc), f"Laintas Search MCP request failed: {exc}"
+                    except Exception as exc:
+                        err_type, err_msg = _classify_mcp_search_error(str(exc))
+                        return [], err_type, err_msg
+                    ok, data, err = edge_mcp.unpack_tool_result(raw, "web_search")
+                    if not ok:
+                        err_type, err_msg = _classify_mcp_search_error(err)
+                        return [], err_type, err_msg
+                    results = _normalize_laintas_gateway_results(data, max_results)
+                    if not results:
+                        return [], SearchErrorType.EMPTY, "Laintas Search MCP returned no usable results"
+                    return results, None, ""
+        except Exception as exc:
+            err_type, err_msg = _classify_mcp_search_error(str(exc))
+            return [], err_type, err_msg
+
+    # Legacy cookie-only sessions (no CLI session token) still use the gateway endpoint.
     payload = {
         "query": query,
         "maxResults": max_results,
@@ -1165,28 +1295,9 @@ def _search_laintas_gateway(query: str, max_results: int,
     except ValueError:
         return [], SearchErrorType.API_ERROR, "gateway returned a non-JSON response"
 
-    results = []
-    for item in data.get("results") or []:
-        if not isinstance(item, dict):
-            continue
-        title = item.get("title", "")
-        link = item.get("url", "")
-        if not title or not link:
-            continue
-        entry = {
-            "title": str(title).strip(),
-            "url": str(link).strip(),
-            "snippet": str(item.get("snippet") or "").strip()[:500],
-        }
-        for key in ("date", "trust"):
-            value = item.get(key)
-            if isinstance(value, str) and value.strip():
-                entry[key] = value.strip()
-        results.append(entry)
-
-    results = _dedupe(results, max_results)
+    results = _normalize_laintas_gateway_results(data, max_results)
     if not results:
-        return [], SearchErrorType.EMPTY, "gateway returned no usable results"
+        return [], SearchErrorType.EMPTY, "laintas_gateway returned no usable results"
     return results, None, ""
 
 
