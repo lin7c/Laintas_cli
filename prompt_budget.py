@@ -120,8 +120,24 @@ def _raw_trees(raw: dict) -> dict:
     }
 
 
+_CONFIG_DEFAULTS: Optional[dict] = None
+
+
 def config_defaults() -> dict:
-    """Every tunable as a dotted ``budget.*`` key with its default value."""
+    """Every tunable as a dotted ``budget.*`` key with its default value.
+
+    The tree rebuild behind this ran at every call — including twice at
+    agent_loop import time (defaults + descriptions). The result is a pure
+    function of the shipped budget.json, so it is built once and each
+    caller gets a shallow copy it may not corrupt for the next one.
+    """
+    global _CONFIG_DEFAULTS
+    if _CONFIG_DEFAULTS is None:
+        _CONFIG_DEFAULTS = _build_config_defaults()
+    return dict(_CONFIG_DEFAULTS)
+
+
+def _build_config_defaults() -> dict:
     raw = raw_defaults()
     out = {PREFIX + name: raw[name] for name in SCALARS if name in raw}
     for top, subtree in _raw_trees(raw).items():
@@ -536,6 +552,24 @@ def fit(text: str, node: Node, budget: int, count: Callable[[str], int], *,
     the budget and can be ceded without this process ever holding them.
     ``enforce=False`` renders without compressing (the parent fit).
     """
+    # Memoize the token counter for this fit: the same strings (a segment,
+    # its inner text, the note, joined prefixes in fit_text's binary
+    # search) are recounted many times per call, and the counter is a real
+    # tokenizer. Recursive fits wrap this wrapper, so one memo serves the
+    # whole tree.
+    _raw_count = count
+    _memo: dict = {}
+
+    def count(text: str) -> int:  # noqa: F811 — wraps the counter parameter
+        try:
+            cached = _memo.get(text)
+        except TypeError:            # unhashable input: count it directly
+            return _raw_count(text)
+        if cached is None:
+            cached = _raw_count(text)
+            _memo[text] = cached
+        return cached
+
     segments = split(text, node)
     extra = dict(extra or {})
     naturals: dict[str, int] = {}
@@ -568,6 +602,14 @@ def fit(text: str, node: Node, budget: int, count: Callable[[str], int], *,
 
     child_budget: dict[str, int] = {}
     rest_flex_budget = rest_flex_total
+    # When triggered via hysteresis (budget * hysteresis < total <= budget),
+    # hold the compression target at int(budget * hysteresis) so the block
+    # stays compressed instead of flapping back to 100% uncompressed text.
+    effective_budget = (
+        max(0, int(budget * hysteresis))
+        if (is_over and total <= budget and hysteresis < 1.0)
+        else budget
+    )
     if is_over:
         pool = dict(naturals)
         if rest_scaffold_tokens:
@@ -582,14 +624,19 @@ def fit(text: str, node: Node, budget: int, count: Callable[[str], int], *,
             nodes["\x00rest"] = Node(
                 "\x00rest", f"{node.path}._rest",
                 share=rest_share, min_tokens=0, shrink=node.shrink)
-        split_to = distribute(budget, pool, nodes)
+        split_to = distribute(effective_budget, pool, nodes)
         rest_flex_budget = split_to.get("\x00rest", 0)
         child_budget = {k: v for k, v in split_to.items()
                         if k not in ("\x00rest", "\x00scaffold")}
 
     if rows is not None:
+        # Untriggered rows keep no text copies: their original is the
+        # parent's text all over again (every ancestor stored its own full
+        # copy), and nothing was compressed to compare against. The
+        # budget report only reads original/compressed for triggered rows.
         rows.append(Row(node.path, depth, total, budget if enforce else total,
-                        0, is_over, node.shrink, original=text))
+                        0, is_over, node.shrink,
+                        original=text if is_over else ""))
         mine = rows[-1]
 
     # Allocate child budgets across duplicate occurrences proportionally.
@@ -626,6 +673,7 @@ def fit(text: str, node: Node, budget: int, count: Callable[[str], int], *,
                 rem -= alloc
             rest_budget_by_idx[idx] = alloc
 
+    inner_by_idx = {entry[0]: entry[3] for entry in seg_meta}
     parts = []
     for idx, seg in enumerate(segments):
         if seg.node is None:
@@ -637,7 +685,7 @@ def fit(text: str, node: Node, budget: int, count: Callable[[str], int], *,
             continue
         child = seg.node
         seg_alloc, tag_tok = seg_budget_by_idx[idx]
-        inner_nat = count(seg.inner)
+        inner_nat = inner_by_idx[idx]
         if not is_over or child.shrink == "none":
             inner_budget = inner_nat
         else:
@@ -658,11 +706,11 @@ def fit(text: str, node: Node, budget: int, count: Callable[[str], int], *,
         else:
             parts.append(body)
     out = "".join(parts)
-    if is_over and count(out) > budget and node.shrink != "none" and not node.children:
-        out = fit_text(out, budget, node.shrink, count, node.path)
+    if is_over and count(out) > effective_budget and node.shrink != "none" and not node.children:
+        out = fit_text(out, effective_budget, node.shrink, count, node.path)
     if rows is not None:
         mine.delivered = count(out)
-        mine.compressed = out
+        mine.compressed = out if is_over else ""
         for name, size in extra.items():
             given = child_budget.get(name, size) if is_over else size
             rows.append(Row(f"{node.path}.{name}", depth + 1, int(size), given,

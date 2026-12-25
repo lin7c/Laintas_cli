@@ -659,7 +659,23 @@ class MessagesCommandTests(unittest.TestCase):
     def test_an_unknown_subcommand_prints_the_whole_usage(self):
         out = self._run("/messages bogus")
         # Rich eats a bare bracket as a style tag; the usage must survive it.
-        self.assertIn("[list|read <n>|seen|dismiss <n>|clear|send <text>]", out)
+        self.assertIn("[list|read <n>|seen|dismiss <n>|clear|receivers|send [--to NAME] <text>|reply <n> <text>]", out)
+
+    def test_addressed_text_preserves_quotes_and_never_falls_back(self):
+        with mock.patch.object(laintas_cli.official_messages, "send_note", return_value=(True, "sent")) as send:
+            self._run('/messages send --to "ABC team" --any Title :: don\'t lose  spaces')
+            self.assertEqual(send.call_args.kwargs["delivery"], {"to": "ABC team", "mode": "any"})
+            self.assertEqual(send.call_args.kwargs["body"], "don't lose  spaces")
+            self._run('/messages send --to ABC --instance ID text')
+            self.assertEqual(send.call_args.kwargs["delivery"], {"to":"ABC", "instanceId":"ID"})
+            self.assertIn("Usage:", self._run('/messages send --to ABC --instance'))
+            self.assertEqual(send.call_count, 2)
+
+    def test_reply_by_inbox_position(self):
+        with mock.patch.object(laintas_cli.official_messages, "reply_id", return_value="s:7"), \
+                mock.patch.object(laintas_cli.official_messages, "send_note", return_value=(True, "sent")) as send:
+            self._run("/messages reply 1 Thanks")
+            self.assertEqual(send.call_args.kwargs["delivery"], {"replyTo":"s:7"})
 
     def test_send_without_sign_in_says_so(self):
         self.assertIn("Sign in to send a message",

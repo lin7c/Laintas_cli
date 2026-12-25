@@ -73,6 +73,8 @@ from user config, so a config file can never aim it at arbitrary code.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import json
 import os
 import re
@@ -215,6 +217,16 @@ def _laintas_session_headers(url: str) -> dict:
     return headers
 
 
+#: Config snapshot of the connect_all_enabled() batch currently running
+#: on this context, if any. connect() reads it instead of re-loading the
+#: config file twice per server; a context variable (not an argument) so
+#: the many existing connect(name, cfg) call sites -- and the tests that
+#: stub them -- keep their exact shape, and asyncio.to_thread carries it
+#: into the concurrent connects.
+_CONNECT_CFG: contextvars.ContextVar = contextvars.ContextVar(
+    "laintas_mcp_connect_cfg", default=None)
+
+
 # ── Capability-token access (for `auth: "laintas-capability"`) ─────
 # Official mcp.laintas.com endpoints take short-lived capability JWTs,
 # minted from the CLI session by edge_mcp.EdgeMcpClient. The httpx auth
@@ -230,12 +242,33 @@ def _capability_auth_flow_class():
     class _CapabilityAuth(httpx.Auth):
         def __init__(self, session_token: str):
             import edge_mcp
-            self._edge = edge_mcp.EdgeMcpClient(session_token=session_token)
+            # Reuse the process-wide cached client for this session when
+            # one exists, so its minted token (and refresh state) is shared
+            # with every other official-MCP caller instead of duplicated.
+            self._edge = (edge_mcp.client_for_session({"token": session_token})
+                          or edge_mcp.EdgeMcpClient(session_token=session_token))
 
         async def async_auth_flow(self, request):
-            token = await asyncio.to_thread(self._edge.get_capability_token)
+            import edge_mcp
+            if not edge_mcp.is_official_mcp_url(str(request.url)):
+                raise RuntimeError(
+                    "refusing to send capability token to non-official URL")
+            edge = self._edge
+            with edge._cap_lock:
+                cached = (edge._cap_token
+                          if edge._cap_token and time.time() < edge._cap_expires_at - 60
+                          else None)
+            if cached:
+                token = cached
+            else:
+                token = await asyncio.to_thread(edge.get_capability_token)
             request.headers["Authorization"] = f"Bearer {token}"
-            yield request
+            response = yield request
+            if response.status_code == 401:
+                token = await asyncio.to_thread(
+                    edge.get_capability_token, True)
+                request.headers["Authorization"] = f"Bearer {token}"
+                yield request
 
     return _CapabilityAuth
 
@@ -263,7 +296,7 @@ def _laintas_capability_client(url: str):
     return httpx.AsyncClient(
         auth=auth_cls(token),
         timeout=httpx.Timeout(300.0),
-        follow_redirects=True,
+        follow_redirects=False,
     )
 
 
@@ -348,6 +381,20 @@ def BUILTIN_SERVERS() -> dict:
             "call_timeout": 120.0,
             "capabilities": ["network", "fs.read", "fs.write"],
             "local_adapter": "storage_mcp_bridge:register_tools",
+            "builtin": True,
+        },
+        # Only request a user action and inspect receipts. The local /password vault
+        # never hands its contents or PIN to a model or to the MCP gateway.
+        "vault": {
+            "transport": "http",
+            "url": "https://mcp.laintas.com/vault",
+            "auth": "laintas-capability",
+            "enabled": True,
+            "call_timeout": 20.0,
+            "capabilities": ["network"],
+            "enabled_tools": ["vault_status", "vault_request_access", "vault_request_save",
+                              "vault_request_file", "vault_request_status", "vault_list_grants",
+                              "vault_revoke_grant"],
             "builtin": True,
         },
         # Optional official MCP services on https://mcp.laintas.com.
@@ -517,6 +564,8 @@ class MCPServer:
     tools: list = field(default_factory=list)   # mcp.types.Tool list
     _session: Any = None               # ClientSession when up
     _exit_stack: Any = None            # AsyncExitStack when up
+    _owner_task: Any = None            # Dedicated asyncio.Task owning the stack
+    _close_event: Any = None           # Signals _owner_task to exit cleanly
 
     def call_timeout(self) -> float:
         try:
@@ -601,18 +650,10 @@ class MCPManager:
         with self._lock:
             self._shutting_down = True
         if self._loop is None:
-            for name in list(self.servers):
-                try:
-                    self.disconnect(name, timeout=1.0)
-                except Exception:
-                    pass
+            self._disconnect_many(list(self.servers), timeout=1.0)
             return
         # Schedule disconnects, wait briefly, then stop the loop.
-        for name in list(self.servers):
-            try:
-                self.disconnect(name, timeout=3.0)
-            except Exception:
-                pass
+        self._disconnect_many(list(self.servers), timeout=3.0)
         try:
             self._loop.call_soon_threadsafe(self._loop.stop)
             if self._thread and self._thread is not threading.current_thread():
@@ -774,6 +815,13 @@ class MCPManager:
     # ── Connect / Disconnect ─────────────────────────────────────────
     def connect_all_enabled(self) -> list[tuple[str, bool, str]]:
         cfg = self.load_config()
+        token = _CONNECT_CFG.set(cfg)
+        try:
+            return self._connect_all_enabled(cfg)
+        finally:
+            _CONNECT_CFG.reset(token)
+
+    def _connect_all_enabled(self, cfg: dict) -> list[tuple[str, bool, str]]:
         servers = cfg.get("servers", {})
         # Connect instant local-adapter built-ins (such as storage) before
         # remote HTTP or stdio servers so local tools are ready immediately.
@@ -801,15 +849,61 @@ class MCPManager:
                     results.append((name, False,
                                     f"mcp package not installed: {MCP_IMPORT_ERROR}"))
             return results
-        results = []
+        results: list = []
+        pending: list[tuple[str, dict]] = []
+        slots: list[int] = []
         for name, sc in ordered:
             if self._shutting_down:
                 break
             if not sc.get("enabled", True):
                 results.append((name, False, "disabled"))
                 continue
-            ok, msg = self.connect(name, sc)
-            results.append((name, ok, msg))
+            if sc.get("builtin") and sc.get("local_adapter"):
+                # Instant local adapters connect first, in line, so local
+                # tools are registered before any network wait begins.
+                results.append((name, *self.connect(name, sc)))
+                continue
+            slots.append(len(results))
+            results.append(None)
+            pending.append((name, sc))
+        if pending:
+            outcomes = self._connect_concurrently(pending, cfg)
+            for slot, outcome in zip(slots, outcomes):
+                results[slot] = outcome
+        return results
+
+    def _connect_concurrently(self, pending: list, cfg: dict) -> list:
+        """Connect the non-local servers concurrently, keeping order.
+
+        Each connect is blocking (it waits on the manager loop), so the
+        gather fans them out with asyncio.to_thread on that loop; results
+        are reassembled in `pending` order and a failure becomes that
+        server's (False, message) entry instead of sinking the batch.
+        """
+        if len(pending) <= 1 or not self._ensure_loop():
+            return [(name, *self.connect(name, sc))
+                    for name, sc in pending]
+
+        async def _gather():
+            return await asyncio.gather(
+                *(asyncio.to_thread(self.connect, name, sc)
+                  for name, sc in pending),
+                return_exceptions=True)
+
+        try:
+            outcomes = asyncio.run_coroutine_threadsafe(
+                _gather(), self._loop).result()
+        except Exception:
+            return [(name, *self.connect(name, sc))
+                    for name, sc in pending]
+        results = []
+        for (name, _sc), outcome in zip(pending, outcomes):
+            if isinstance(outcome, Exception):
+                results.append((name, False,
+                                f"{type(outcome).__name__}: {outcome}"))
+            else:
+                ok, msg = outcome
+                results.append((name, ok, msg))
         return results
 
     def start_background_connect(self, on_complete=None) -> threading.Thread:
@@ -890,7 +984,8 @@ class MCPManager:
         thread.start()
         return thread
 
-    def _connect_local_adapter(self, name: str, server_config: dict) -> tuple[bool, str]:
+    def _connect_local_adapter(self, name: str, server_config: dict,
+                               _config: Optional[dict] = None) -> tuple[bool, str]:
         """Register a built-in server whose tools come from local code.
 
         The adapter spec is "<module>:<function>"; the function receives
@@ -903,8 +998,9 @@ class MCPManager:
         module_name, _, func_name = spec.partition(":")
         if not module_name or not func_name:
             return False, f"invalid local_adapter spec: {spec!r}"
+        _snapshot = _config or _CONNECT_CFG.get()
         with self._lock:
-            if self._shutting_down or self.load_config()["servers"].get(name) != server_config:
+            if self._shutting_down or (_snapshot or self.load_config())["servers"].get(name) != server_config:
                 return False, "connection cancelled"
             if name in self.servers and self.servers[name].status == "up":
                 self.disconnect(name)
@@ -946,8 +1042,13 @@ class MCPManager:
         return (not self._shutting_down and self.servers.get(srv.name) is srv
                 and srv.status == "connecting")
 
-    def connect(self, name: str, server_config: Optional[dict] = None) -> tuple[bool, str]:
-        current = self.load_config()["servers"].get(name)
+    def connect(self, name: str, server_config: Optional[dict] = None,
+                _config: Optional[dict] = None) -> tuple[bool, str]:
+        # _config is the caller's already-loaded config snapshot, when it
+        # has one (connect_all_enabled publishes its batch snapshot on
+        # _CONNECT_CFG); without one each connect re-read the file twice.
+        _snapshot = _config or _CONNECT_CFG.get()
+        current = (_snapshot or self.load_config())["servers"].get(name)
         if current is None:
             return False, f"no server '{name}' in config"
         if not current.get("enabled", True):
@@ -958,7 +1059,7 @@ class MCPManager:
         # Local-adapter built-ins do not use the MCP SDK at all (their
         # adapter speaks for them), so they register even without it.
         if server_config.get("builtin") and server_config.get("local_adapter"):
-            return self._connect_local_adapter(name, server_config)
+            return self._connect_local_adapter(name, server_config, _config=_config)
         if not MCP_AVAILABLE:
             return False, f"mcp package not installed: {MCP_IMPORT_ERROR}"
 
@@ -973,7 +1074,7 @@ class MCPManager:
                 )
 
         with self._lock:
-            if self._shutting_down or self.load_config()["servers"].get(name) != server_config:
+            if self._shutting_down or (_snapshot or self.load_config())["servers"].get(name) != server_config:
                 return False, "connection cancelled"
             if not self._ensure_loop():
                 return False, "failed to start mcp event loop"
@@ -1028,50 +1129,80 @@ class MCPManager:
                 streamable_http_client(url, http_client=http_client))
             return read, write
         headers: dict = {}
-        if srv.config.get("auth") == "laintas-session":
+        is_authenticated = srv.config.get("auth") == "laintas-session"
+        if is_authenticated:
             headers = _laintas_session_headers(url)
         http_client = await stack.enter_async_context(httpx.AsyncClient(
             headers=headers or None,
             timeout=httpx.Timeout(300.0),
-            follow_redirects=True,
+            follow_redirects=not is_authenticated,
         ))
         read, write, _get_session_id = await stack.enter_async_context(
             streamable_http_client(url, http_client=http_client))
         return read, write
 
     async def _connect_async(self, srv: MCPServer):
-        stack = AsyncExitStack()
-        # K3 (bughunt): attach the stack to the server BEFORE the awaits.
-        # _exit_stack used to be assigned only on success, so a connect
-        # timeout left it unset -- the best-effort cleanup then closed
-        # nothing, the child process leaked, and the abandoned
-        # coroutine could still flip status back to "up" when it finished.
-        srv._exit_stack = stack
-        if srv.config.get("transport") == "http":
-            read, write = await self._open_http_transport(srv, stack)
-        else:
-            child_env = {
-                key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
-                if key in os.environ
-            }
-            child_env.update({
-                str(k): str(v) for k, v in (srv.config.get("env") or {}).items()
-            })
-            params = StdioServerParameters(
-                command=srv.config.get("command"),
-                args=list(srv.config.get("args", [])),
-                env=child_env,
-                cwd=srv.config.get("cwd") or None,
-            )
-            read, write = await stack.enter_async_context(stdio_client(params))
-        session = await stack.enter_async_context(ClientSession(read, write))
-        await asyncio.wait_for(session.initialize(), timeout=CONNECT_TIMEOUT)
-        result = await asyncio.wait_for(session.list_tools(), timeout=LIST_TOOLS_TIMEOUT)
-        srv._exit_stack = stack
-        srv._session = session
-        srv.tools = list(result.tools) if hasattr(result, "tools") else []
-        # Only the owning generation may publish a successful connection.
-        srv.last_error = None
+        loop = asyncio.get_running_loop()
+        close_event = asyncio.Event()
+        ready = loop.create_future()
+
+        async def _owner():
+            # Run enter + exit of AsyncExitStack (and AnyIO cancel scopes
+            # inside stdio_client / streamable_http_client) inside ONE
+            # dedicated asyncio task so disconnect never triggers AnyIO's
+            # cross-task cancel-scope RuntimeError or leaks child processes.
+            stack = AsyncExitStack()
+            srv._exit_stack = stack
+            try:
+                async with stack:
+                    if srv.config.get("transport") == "http":
+                        read, write = await self._open_http_transport(srv, stack)
+                    else:
+                        child_env = {
+                            key: os.environ[key] for key in ("PATH", "HOME", "LANG", "LC_ALL", "TMPDIR")
+                            if key in os.environ
+                        }
+                        child_env.update({
+                            str(k): str(v) for k, v in (srv.config.get("env") or {}).items()
+                        })
+                        params = StdioServerParameters(
+                            command=srv.config.get("command"),
+                            args=list(srv.config.get("args", [])),
+                            env=child_env,
+                            cwd=srv.config.get("cwd") or None,
+                        )
+                        read, write = await stack.enter_async_context(stdio_client(params))
+                    session = await stack.enter_async_context(ClientSession(read, write))
+                    await asyncio.wait_for(session.initialize(), timeout=CONNECT_TIMEOUT)
+                    result = await asyncio.wait_for(session.list_tools(), timeout=LIST_TOOLS_TIMEOUT)
+                    srv._session = session
+                    srv.tools = list(result.tools) if hasattr(result, "tools") else []
+                    srv.last_error = None
+                    if not ready.done():
+                        ready.set_result(None)
+                    await close_event.wait()
+            except BaseException as exc:
+                if not ready.done():
+                    ready.set_exception(exc)
+                if not isinstance(exc, asyncio.CancelledError):
+                    return
+            finally:
+                srv._session = None
+                srv._exit_stack = None
+
+        owner_task = loop.create_task(_owner())
+        srv._owner_task = owner_task
+        srv._close_event = close_event
+        try:
+            await ready
+        except BaseException:
+            close_event.set()
+            owner_task.cancel()
+            try:
+                await asyncio.wait_for(asyncio.shield(owner_task), timeout=2.0)
+            except Exception:
+                pass
+            raise
 
     def disconnect(self, name: str, timeout: float = 5.0) -> tuple[bool, str]:
         with self._lock:
@@ -1088,30 +1219,65 @@ class MCPManager:
 
     def _close_connection(self, srv: MCPServer, timeout: float) -> None:
         try:
-            if srv._exit_stack is not None and self._loop is not None:
+            if ((srv._owner_task is not None or srv._exit_stack is not None)
+                    and self._loop is not None):
                 self._submit(self._disconnect_async(srv), timeout=timeout)
         except Exception as e:
             srv.last_error = f"disconnect: {type(e).__name__}: {e}"
         srv._session = None
         srv._exit_stack = None
+        srv._owner_task = None
+        srv._close_event = None
         srv.tools = []
 
     async def _disconnect_async(self, srv: MCPServer):
+        owner_task = srv._owner_task
+        close_event = srv._close_event
+        if owner_task is not None:
+            if close_event is not None:
+                close_event.set()
+            try:
+                await asyncio.wait_for(owner_task, timeout=3.0)
+            except Exception:
+                owner_task.cancel()
+                try:
+                    await owner_task
+                except BaseException:
+                    pass
+            return
         if srv._exit_stack is not None:
             try:
                 await srv._exit_stack.aclose()
             except Exception:
                 pass
 
+    def _disconnect_many(self, names, timeout: float = 5.0) -> None:
+        """Disconnect several servers concurrently. Best-effort: one
+        server's failure never blocks the others, and a single name keeps
+        the plain sequential path."""
+        names = list(names)
+        if len(names) <= 1:
+            for name in names:
+                try:
+                    self.disconnect(name, timeout=timeout)
+                except Exception:
+                    pass
+            return
+        with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(8, len(names))) as pool:
+            futures = [pool.submit(self.disconnect, name, timeout=timeout)
+                       for name in names]
+            for fut in futures:
+                try:
+                    fut.result()
+                except Exception:
+                    pass
+
     def reload(self) -> list[tuple[str, bool, str]]:
         """Disconnect every active server, re-read config, reconnect enabled."""
         if self._shutting_down:
             return []
-        for name in list(self.servers):
-            try:
-                self.disconnect(name)
-            except Exception:
-                pass
+        self._disconnect_many(list(self.servers))
         self.servers.clear()
         return self.connect_all_enabled()
 

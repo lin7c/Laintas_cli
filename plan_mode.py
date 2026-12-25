@@ -290,15 +290,7 @@ def exit_plan_mode(approve: bool = False) -> Optional[dict]:
             plan["status"] = "approved"
             plan["approved"] = True
             plan["updated"] = datetime.now(timezone.utc).isoformat()
-            # Update the plan file
-            try:
-                p = Path(plan["file"])
-                content = p.read_text(encoding="utf-8")
-                content = content.replace("Status:** drafting", f"Status:** approved {symbols.OK}")
-                content = content.replace("Approved:** no", "Approved:** yes")
-                p.write_text(content, encoding="utf-8")
-            except OSError:
-                pass
+            _write_projection_status(plan, approved=True)
 
         _plan_mode = False
         _pending_task = False
@@ -316,20 +308,21 @@ def get_current_plan() -> Optional[dict]:
 
 def read_plan(name: str = None) -> Optional[str]:
     """Read a plan file. If name is None, reads the current plan."""
-    _ensure_project_state()
-    if name:
-        import re
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
+    with _lock:
+        _ensure_project_state()
+        if name:
+            import re
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", name):
+                return None
+            work = workgraph.get_work(name)
+            if work and work.get("current_revision"):
+                revision = workgraph.get_revision(name, work["current_revision"])
+                return (revision or {}).get("content")
+            p = PLANS_DIR / f"{name}.md"
+        elif _current_plan:
+            p = Path(_current_plan["file"])
+        else:
             return None
-        work = workgraph.get_work(name)
-        if work and work.get("current_revision"):
-            revision = workgraph.get_revision(name, work["current_revision"])
-            return (revision or {}).get("content")
-        p = PLANS_DIR / f"{name}.md"
-    elif _current_plan:
-        p = Path(_current_plan["file"])
-    else:
-        return None
 
     if not p.exists():
         return None
@@ -372,21 +365,22 @@ def update_plan(content: str) -> bool:
 
 def submit_current_plan() -> Optional[dict]:
     """Mark the current immutable revision ready for user review."""
-    _ensure_project_state()
-    if not _current_plan or not _current_plan.get("work_id"):
-        return None
-    if _current_plan.get("status") == "review_pending":
-        return get_review_snapshot()
-    try:
-        snapshot = workgraph.submit_plan(
-            _current_plan["work_id"], cwd=_current_plan.get("cwd"))
-    except workgraph.WorkGraphError:
-        return None
-    _current_plan["status"] = "review_pending"
-    _current_plan["revision"] = snapshot["revision"]["revision"]
-    _current_plan["content_sha"] = snapshot["revision"]["content_sha"]
-    _save_state({"plan_mode": True, "current_plan": _current_plan})
-    return snapshot
+    with _lock:
+        _ensure_project_state()
+        if not _current_plan or not _current_plan.get("work_id"):
+            return None
+        if _current_plan.get("status") == "review_pending":
+            return get_review_snapshot()
+        try:
+            snapshot = workgraph.submit_plan(
+                _current_plan["work_id"], cwd=_current_plan.get("cwd"))
+        except workgraph.WorkGraphError:
+            return None
+        _current_plan["status"] = "review_pending"
+        _current_plan["revision"] = snapshot["revision"]["revision"]
+        _current_plan["content_sha"] = snapshot["revision"]["content_sha"]
+        _save_state({"plan_mode": True, "current_plan": _current_plan})
+        return snapshot
 
 
 def approve_submitted_plan(revision: int, content_sha: str) -> Optional[dict]:
@@ -418,19 +412,20 @@ def approve_submitted_plan(revision: int, content_sha: str) -> Optional[dict]:
 
 def reject_submitted_plan(revision: int, content_sha: str) -> Optional[dict]:
     """Return a submitted plan to DRAFT without losing its context."""
-    _ensure_project_state()
-    if not _current_plan or not _current_plan.get("work_id"):
-        return None
-    try:
-        workgraph.reject_plan(
-            _current_plan["work_id"], int(revision), content_sha,
-            cwd=_current_plan.get("cwd"))
-    except workgraph.WorkGraphError:
-        return None
-    _current_plan["status"] = "drafting"
-    _current_plan["approved"] = False
-    _save_state({"plan_mode": True, "current_plan": _current_plan})
-    return dict(_current_plan)
+    with _lock:
+        _ensure_project_state()
+        if not _current_plan or not _current_plan.get("work_id"):
+            return None
+        try:
+            workgraph.reject_plan(
+                _current_plan["work_id"], int(revision), content_sha,
+                cwd=_current_plan.get("cwd"))
+        except workgraph.WorkGraphError:
+            return None
+        _current_plan["status"] = "drafting"
+        _current_plan["approved"] = False
+        _save_state({"plan_mode": True, "current_plan": _current_plan})
+        return dict(_current_plan)
 
 
 def _write_projection_status(plan: dict, approved: bool) -> None:
@@ -438,10 +433,10 @@ def _write_projection_status(plan: dict, approved: bool) -> None:
         p = Path(plan["file"])
         content = p.read_text(encoding="utf-8")
         if approved:
-            content = content.replace("**Status:** drafting", f"**Status:** approved {symbols.OK}")
-            content = content.replace("**Status:** review_pending", f"**Status:** approved {symbols.OK}")
-            content = content.replace("**Approved:** no", "**Approved:** yes")
-        tmp = p.with_suffix(".tmp")
+            content = content.replace("Status:** drafting", f"Status:** approved {symbols.OK}")
+            content = content.replace("Status:** review_pending", f"Status:** approved {symbols.OK}")
+            content = content.replace("Approved:** no", "Approved:** yes")
+        tmp = p.with_name(f".{p.name}.{uuid.uuid4().hex}.tmp")
         tmp.write_text(content, encoding="utf-8")
         tmp.replace(p)
     except OSError:
@@ -514,18 +509,11 @@ def begin_amendment(session_id: Optional[str] = None) -> Optional[dict]:
     except workgraph.WorkGraphError:
         return None
     return attach_work(work["id"], session_id=session_id or work.get("session_id"))
-    if not work or work.get("status") not in {"APPROVED", "EXECUTING", "VERIFYING"}:
-        return None
-    revision_no = work.get("approved_revision") or work.get("current_revision")
-    revision = workgraph.get_revision(work["id"], revision_no)
-    if not revision:
-        return None
-    try:
-        workgraph.add_revision(
-            work["id"], revision["content"], author="amendment")
-    except workgraph.WorkGraphError:
-        return None
-    return attach_work(work["id"])
+
+
+def _safe_plan_name(name: str) -> bool:
+    import re
+    return bool(name) and bool(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", str(name)))
 
 
 def delete_plan(name: str) -> bool:
@@ -535,40 +523,52 @@ def delete_plan(name: str) -> bool:
     the Markdown projection file, and exits plan mode if the deleted plan is
     the current one.  Returns True if anything was actually removed.
     """
-    _ensure_project_state()
-    removed = False
+    if not _safe_plan_name(name):
+        return False
+    with _lock:
+        _ensure_project_state()
+        removed = False
+        current_file_to_remove = None
+        if _current_plan and (_current_plan.get("work_id") == name
+                              or _current_plan.get("name") == name):
+            current_file_to_remove = _current_plan.get("file")
 
-    # Try WorkGraph-backed plan first.
-    work = workgraph.get_work(name)
-    if work:
-        work_id = work["id"]
-        try:
-            removed = workgraph.delete_work(work_id) or removed
-        except workgraph.WorkGraphError:
-            pass
-        # Remove the Markdown projection.
-        plan_path = PLANS_DIR / f"{work_id}.md"
-        try:
-            plan_path.unlink()
-            removed = True
-        except OSError:
-            pass
-    else:
-        # Legacy file-only plan (pre-WorkGraph).
-        p = PLANS_DIR / f"{name}.md"
-        try:
-            p.unlink()
-            removed = True
-        except OSError:
-            pass
+        # Try WorkGraph-backed plan first.
+        work = workgraph.get_work(name)
+        if work:
+            work_id = work["id"]
+            try:
+                removed = workgraph.delete_work(work_id) or removed
+            except workgraph.WorkGraphError:
+                pass
+            # Remove the Markdown projection (both work_id and active slug projection).
+            for candidate in (PLANS_DIR / f"{work_id}.md",
+                              Path(current_file_to_remove) if current_file_to_remove else None):
+                if candidate is None:
+                    continue
+                try:
+                    resolved = candidate.resolve()
+                    if resolved.is_relative_to(PLANS_DIR.resolve()):
+                        resolved.unlink()
+                        removed = True
+                except OSError:
+                    pass
+        else:
+            # Legacy file-only plan (pre-WorkGraph).
+            p = (PLANS_DIR / f"{name}.md").resolve()
+            if p.is_relative_to(PLANS_DIR.resolve()):
+                try:
+                    p.unlink()
+                    removed = True
+                except OSError:
+                    pass
 
-    # If we just deleted the current plan, exit plan mode cleanly.
-    if _current_plan and _current_plan.get("work_id") == name:
-        exit_plan_mode(approve=False)
-    elif _current_plan and _current_plan.get("name") == name:
-        exit_plan_mode(approve=False)
+        # If we just deleted the current plan, exit plan mode cleanly.
+        if _current_plan and (_current_plan.get("work_id") == name
+                              or _current_plan.get("name") == name):
+            exit_plan_mode(approve=False)
 
-    return removed
+        return removed
 
 
 def list_plans() -> list[dict]:
@@ -577,10 +577,14 @@ def list_plans() -> list[dict]:
     for work in workgraph.list_work():
         if not work.get("current_revision"):
             continue
-        plan_path = PLANS_DIR / f"{work['id']}.md"
-        if not plan_path.exists():
-            continue
         revision = workgraph.get_revision(work["id"], work["current_revision"])
+        if not revision:
+            continue
+        plan_path = PLANS_DIR / f"{work['id']}.md"
+        if not plan_path.exists() and _current_plan and _current_plan.get("work_id") == work["id"]:
+            cand = Path(_current_plan.get("file") or "")
+            if cand.exists():
+                plan_path = cand
         graph_plans.append({
             "name": work["id"],
             "title": work["objective"],

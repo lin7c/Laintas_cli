@@ -11,6 +11,7 @@ from unittest import mock
 
 import extension_runtime
 import paths
+import trust_store
 from tools import Tool, get_registry
 
 _MAIN = """
@@ -27,7 +28,7 @@ def setup(ctx):
 
 def _write_extension(root: Path, name: str, *, reply: str = "local",
                      tool_prefix=None, tool: str = "ping",
-                     cmd: str = "probe") -> Path:
+                     cmd: str = "probe", trust: bool = True) -> Path:
     directory = root / name
     directory.mkdir(parents=True, exist_ok=True)
     manifest = {"schemaVersion": 1, "name": name, "version": "1.0.0"}
@@ -36,6 +37,10 @@ def _write_extension(root: Path, name: str, *, reply: str = "local",
     (directory / "extension.json").write_text(json.dumps(manifest), encoding="utf-8")
     (directory / "main.py").write_text(
         _MAIN.format(reply=reply, tool=tool, cmd=cmd), encoding="utf-8")
+    if trust:
+        trust_store.trust_extension(
+            "runtime", name, directory / "main.py",
+            related_paths=extension_runtime.related_trust_paths(directory))
     return directory
 
 
@@ -50,10 +55,14 @@ class ExtensionRootTests(unittest.TestCase):
             paths, "extensions_dir", lambda: self.project)
         patch_machine = mock.patch.object(
             paths, "global_extensions_dir", lambda: self.machine)
+        patch_trust = mock.patch.object(
+            paths, "TRUST_FILE", self.root / "trust.json")
         patch_project.start()
         patch_machine.start()
+        patch_trust.start()
         self.addCleanup(patch_project.stop)
         self.addCleanup(patch_machine.stop)
+        self.addCleanup(patch_trust.stop)
         self.runtime = extension_runtime.ExtensionRuntime()
         self.runtime.configure(reserved_commands=["/help"])
         self.addCleanup(lambda: self.runtime.unload("thing"))
@@ -160,8 +169,11 @@ class LoadInstalledTests(unittest.TestCase):
         self.assertEqual(result, "project")
 
     def test_a_broken_extension_is_reported_without_stopping_the_rest(self):
-        _write_extension(self.machine, "broken", reply="x")
-        (self.machine / "broken" / "main.py").write_text("no setup here\n", encoding="utf-8")
+        directory = _write_extension(self.machine, "broken", reply="x", trust=False)
+        (directory / "main.py").write_text("no setup here\n", encoding="utf-8")
+        trust_store.trust_extension(
+            "runtime", "broken", directory / "main.py",
+            related_paths=extension_runtime.related_trust_paths(directory))
         _write_extension(self.machine, "healthy", reply="y")
         results = dict((name, ok) for name, ok, _ in self.runtime.load_installed())
         self.assertFalse(results["broken"])
@@ -169,7 +181,7 @@ class LoadInstalledTests(unittest.TestCase):
         self.assertEqual(self._loaded_names(), ["healthy"])
 
     def test_lab_owned_installs_are_left_to_the_profile(self):
-        directory = _write_extension(self.machine, "labthing")
+        directory = _write_extension(self.machine, "labthing", trust=False)
         manifest = json.loads(
             (directory / "extension.json").read_text(encoding="utf-8"))
         manifest["install"] = {"trustedBy": "evolution-lab"}
@@ -179,7 +191,7 @@ class LoadInstalledTests(unittest.TestCase):
         self.assertEqual(self._loaded_names(), [])
 
     def test_an_install_block_without_trust_fails_closed_with_a_hint(self):
-        directory = _write_extension(self.machine, "sealed")
+        directory = _write_extension(self.machine, "sealed", trust=False)
         manifest = json.loads(
             (directory / "extension.json").read_text(encoding="utf-8"))
         manifest["install"] = {"trustedBy": "user-confirm"}
@@ -189,6 +201,38 @@ class LoadInstalledTests(unittest.TestCase):
         self.assertEqual([name for name, _, _ in results], ["sealed"])
         self.assertFalse(results[0][1])
         self.assertIn("/extensions trust sealed", results[0][2])
+
+    def test_untrusted_extension_without_install_or_with_forged_provenance_fails_closed(self):
+        # 1. No install block (legacy shape) must still require trust_store approval
+        _write_extension(self.project, "noinstall", trust=False)
+        ok, msg = self.runtime.load("noinstall")
+        self.assertFalse(ok)
+        self.assertIn("not trusted", msg)
+
+        # 2. Forged "ed25519" string inside untrusted manifest must not bypass trust_store
+        d_ed = _write_extension(self.project, "forgeded", trust=False)
+        m_ed = json.loads((d_ed / "extension.json").read_text(encoding="utf-8"))
+        m_ed["install"] = {"trustedBy": "ed25519"}
+        (d_ed / "extension.json").write_text(json.dumps(m_ed), encoding="utf-8")
+        ok, msg = self.runtime.load("forgeded")
+        self.assertFalse(ok)
+        self.assertIn("not trusted", msg)
+
+        # 3. Forged "evolution-lab" string inside untrusted manifest must not bypass trust_store
+        d_lab = _write_extension(self.project, "forgedlab", trust=False)
+        m_lab = json.loads((d_lab / "extension.json").read_text(encoding="utf-8"))
+        m_lab["install"] = {"trustedBy": "evolution-lab"}
+        (d_lab / "extension.json").write_text(json.dumps(m_lab), encoding="utf-8")
+        ok, msg = self.runtime.load("forgedlab")
+        self.assertFalse(ok)
+        self.assertIn("not trusted", msg)
+
+        # 4. Symlinked helper inside extension directory must fail closed
+        d_sym = _write_extension(self.project, "symext", trust=False)
+        (d_sym / "helper.py").symlink_to(self.root / "outside.py")
+        ok, msg = self.runtime.load("symext")
+        self.assertFalse(ok)
+        self.assertIn("symbolic link", msg)
 
 
 if __name__ == "__main__":

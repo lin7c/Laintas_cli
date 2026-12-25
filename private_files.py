@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import time
 from pathlib import Path
 
 import file_lock
@@ -24,6 +25,15 @@ _SYSTEM_SECRET_NAMES = frozenset({
     'session.json',
     'model_keys.json',
     'cookies.json',
+    'identities',
+    'app-state',
+    'config.json',
+    'backends.json',
+    'policy.json',
+    'trust.json',
+    'history',
+    'sessions',
+    'training',
 })
 
 _SCAN_PRUNE_DIRS = frozenset({
@@ -76,25 +86,59 @@ def _under(path, parent):
         return False
 
 
-def _is_system_protected(lexical: str, physical: str) -> bool:
-    """True if target hits private-files.json, password vaults, or CLI auth/key stores."""
+# Resolved forms of the protected locations are cached briefly. Every file
+# tool, hook, policy check and event consults these, and recomputing a dozen
+# realpath() calls (plus a JSON read) per directory entry made a repository
+# walk issue hundreds of thousands of syscalls. The target path itself is
+# always resolved live, so a symlink pointing INTO a protected location is
+# still caught immediately; only a protected location that is itself swapped
+# for a symlink is picked up after at most _RESOLVE_TTL seconds.
+_RESOLVE_TTL = 1.0
+_protected_cache: tuple | None = None   # (key, expires, direct_bases, account_bases)
+_rules_cache: tuple | None = None       # (key, rules, resolved_pairs, expires)
+
+
+def _protected_bases():
+    global _protected_cache
+    roots = _laintas_roots()
+    key = (str(store_path()), tuple(str(r) for r in roots))
+    now = time.monotonic()
+    cached = _protected_cache
+    if cached is not None and cached[0] == key and cached[1] > now:
+        return cached[2], cached[3]
     direct: list[str] = [str(store_path())]
     account_roots: list[str] = []
-    for root in _laintas_roots():
+    for root in roots:
         for name in _SYSTEM_SECRET_NAMES:
             direct.append(str(root / name))
         account_roots.append(str(root / 'accounts'))
+    direct_bases = tuple(
+        (canonical(p), canonical(os.path.realpath(p))) for p in direct)
+    account_bases = tuple(
+        (canonical(a), canonical(os.path.realpath(a))) for a in account_roots)
+    _protected_cache = (key, now + _RESOLVE_TTL, direct_bases, account_bases)
+    return direct_bases, account_bases
 
-    for p in direct:
-        c_p = canonical(p)
-        r_p = canonical(os.path.realpath(p))
+
+def invalidate_cache() -> None:
+    """Drop cached rules and resolved protected paths (tests, rule edits)."""
+    global _protected_cache, _rules_cache
+    _protected_cache = None
+    _rules_cache = None
+
+
+def _is_system_protected(lexical: str, physical: str) -> bool:
+    """True if target hits private-files.json, password vaults, or CLI auth/key stores."""
+    direct_bases, account_bases = _protected_bases()
+
+    for c_p, r_p in direct_bases:
         for target in (lexical, physical):
             if _under(target, c_p) or _under(target, r_p):
                 return True
 
     # Also protect per-account credential stores under <root>/accounts/<hash>/{...}
-    for acc_root in account_roots:
-        for base in (canonical(acc_root), canonical(os.path.realpath(acc_root))):
+    for pair in account_bases:
+        for base in pair:
             for target in (lexical, physical):
                 if not _under(target, base) or target == base:
                     continue
@@ -105,9 +149,9 @@ def _is_system_protected(lexical: str, physical: str) -> bool:
     return False
 
 
-def rules():
+def _load_rules_uncached(sp: Path) -> list:
     try:
-        data = json.loads(store_path().read_text(encoding='utf-8'))
+        data = json.loads(sp.read_text(encoding='utf-8'))
     except FileNotFoundError:
         return []
     except (OSError, ValueError):
@@ -122,8 +166,42 @@ def rules():
     return data['rules']
 
 
+def _cached_rules():
+    """(rules, resolved_pairs) keyed on the store file's identity.
+
+    resolved_pairs is ((rule, (rule_path, canonical_realpath)), ...). Invalid
+    or unreadable settings are never cached: they raise every time.
+    """
+    global _rules_cache
+    sp = store_path()
+    try:
+        st = os.stat(sp)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+    except FileNotFoundError:
+        sig = None
+    except OSError:
+        sig = ('error',)
+    key = (str(sp), sig)
+    now = time.monotonic()
+    cached = _rules_cache
+    if cached is not None and cached[0] == key and cached[3] > now:
+        return cached[1], cached[2]
+    loaded = _load_rules_uncached(sp)
+    pairs = tuple(
+        (r, (r['path'], canonical(os.path.realpath(r['path'])))) for r in loaded)
+    _rules_cache = (key, loaded, pairs, now + _RESOLVE_TTL)
+    return loaded, pairs
+
+
+def rules():
+    # Shallow copies: callers filter/append freely and must not poison the cache.
+    loaded, _pairs = _cached_rules()
+    return [dict(r) for r in loaded]
+
+
 def set_rule(path, *, hidden=False, noRead=False, noWrite=False):
     path = canonical(path)
+    invalidate_cache()
     with file_lock.guard(_lock_path()):
         current = [r for r in rules() if r['path'] != path]
         if hidden or noRead or noWrite:
@@ -135,6 +213,7 @@ def set_rule(path, *, hidden=False, noRead=False, noWrite=False):
             })
         current.sort(key=lambda r: r['path'])
         save_json_atomic(store_path(), {'version': 1, 'rules': current}, mode=0o600, account_independent=True)
+    invalidate_cache()
 
 
 def stale_rules() -> list[dict]:
@@ -151,6 +230,7 @@ def prune_stale() -> list[dict]:
             return []
         kept = [r for r in existing if os.path.lexists(r['path'])]
         save_json_atomic(store_path(), {'version': 1, 'rules': kept}, mode=0o600, account_independent=True)
+        invalidate_cache()
         return removed
 
 
@@ -161,9 +241,10 @@ def flags(path, cwd=None):
     # Policy and credential storage are never exposed to model file tools.
     if _is_system_protected(lexical, physical):
         out = dict(hidden=True, noRead=True, noWrite=True)
-    for r in rules():
+    _loaded, pairs = _cached_rules()
+    for r, parents in pairs:
         if any(_under(target, parent) for target in (lexical, physical)
-               for parent in (r['path'], canonical(os.path.realpath(r['path'])))):
+               for parent in parents):
             for k in out:
                 out[k] = out[k] or r[k]
     return out
@@ -268,7 +349,7 @@ def check(path, operation='read', cwd=None, *, recursive=False):
 
 def execution_error():
     try:
-        if not rules():
+        if not _cached_rules()[0]:
             return None
     except PrivateFileError:
         pass

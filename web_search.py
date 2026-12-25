@@ -290,7 +290,8 @@ def adopt_cookies(cookies: list) -> dict:
                     continue
                 jar.set(str(cookie.get("name")), str(cookie.get("value") or ""),
                         domain=str(cookie.get("domain") or ""),
-                        path=str(cookie.get("path") or "/"))
+                        path=str(cookie.get("path") or "/"),
+                        secure=bool(cookie.get("secure", False)))
             except Exception:
                 continue
     return result
@@ -372,6 +373,44 @@ def _proxy_retry_available(host: str, already_proxied: bool) -> bool:
     return bool(_get_proxy()) and not _host_needs_proxy(host)
 
 
+_SESSION_LOCAL = threading.local()
+
+
+def _pooled_session(host: str = "", force_proxy: bool = False):
+    """This thread's reusable session for one routing decision.
+
+    _request() used to build a fresh Session per call and drop it: every
+    search hop paid a new connection setup and the dropped session's
+    sockets lingered until GC. Sessions are pooled per thread, keyed by
+    the routing (host + proxy URL) AND by the identity of the factory and
+    of requests.Session, so a test that monkeypatches either one gets a
+    freshly built session instead of a pooled stranger.
+
+    A pooled session starts each request with the jar a new session would
+    have -- the shared jar when cookies are enabled, else an empty one --
+    so response cookies from one request never bleed into the next.
+    """
+    proxy = _get_proxy() if force_proxy else _proxy_for_host(host)
+    key = (host, bool(force_proxy), proxy or "",
+           id(_build_session), id(requests.Session))
+    pool = getattr(_SESSION_LOCAL, "pool", None)
+    if pool is None:
+        pool = {}
+        _SESSION_LOCAL.pool = pool
+    session = pool.get(key)
+    if session is None:
+        session = _build_session(host=host, force_proxy=force_proxy)
+        pool[key] = session
+        return session
+    jar = _get_cookie_jar()
+    try:
+        session.cookies = (jar if jar is not None
+                           else requests.cookies.RequestsCookieJar())
+    except Exception:
+        pass
+    return session
+
+
 def _request(method: str, url: str, *, host: str = "", on_session=None, **kwargs):
     """One HTTP request, retried through the proxy if the direct attempt fails.
 
@@ -384,7 +423,7 @@ def _request(method: str, url: str, *, host: str = "", on_session=None, **kwargs
     """
     host = host or _host_of(url)
     proxied = bool(_proxy_for_host(host))
-    session = _build_session(host=host)
+    session = _pooled_session(host=host)
     if on_session is not None:
         on_session(session)
     try:
@@ -393,7 +432,7 @@ def _request(method: str, url: str, *, host: str = "", on_session=None, **kwargs
         if not _proxy_retry_available(host, proxied):
             return None, _classify_request_error(direct_err), session
 
-    session = _build_session(host=host, force_proxy=True)
+    session = _pooled_session(host=host, force_proxy=True)
     if on_session is not None:
         on_session(session)
     try:
@@ -467,7 +506,10 @@ _CONSENT_MARKERS = [
 
 def _detect_consent(html: str) -> bool:
     """Check if Google returned a consent/interstitial page."""
-    lower = _strip_scripts(html).lower()
+    return _detect_consent_lowered(_strip_scripts(html).lower())
+
+
+def _detect_consent_lowered(lower: str) -> bool:
     # Consent pages are typically large but have no result divs
     has_results = 'id="search"' in lower or 'class="g"' in lower
     if has_results:
@@ -476,7 +518,7 @@ def _detect_consent(html: str) -> bool:
         if marker.lower() in lower:
             return True
     # If page is large but has no search results div, likely consent
-    if len(html) > 50000 and 'id="search"' not in lower and 'class="g"' not in lower:
+    if len(lower) > 50000 and 'id="search"' not in lower and 'class="g"' not in lower:
         return True
     return False
 
@@ -497,7 +539,10 @@ def _strip_scripts(html: str) -> str:
 
 def _detect_captcha(html: str, engine: str) -> bool:
     """Check if the page is a CAPTCHA challenge."""
-    lower = _strip_scripts(html).lower()
+    return _detect_captcha_lowered(_strip_scripts(html).lower(), engine)
+
+
+def _detect_captcha_lowered(lower: str, engine: str) -> bool:
     captcha_markers = [
         "captcha",
         "unusual traffic",
@@ -615,9 +660,10 @@ def _search_google(query: str, max_results: int,
 
     html = resp.text
 
-    if _detect_captcha(html, "google"):
+    lowered = _strip_scripts(html).lower()
+    if _detect_captcha_lowered(lowered, "google"):
         return [], SearchErrorType.CAPTCHA
-    if _detect_consent(html):
+    if _detect_consent_lowered(lowered):
         return [], SearchErrorType.CONSENT_PAGE
 
     results = _parse_google(html, max_results)
@@ -1377,7 +1423,7 @@ def _make_json_driver(spec: dict):
 
         method = str(spec.get("method") or "GET").upper()
         headers = _template(spec.get("headers") or {}, context)
-        kwargs = {"timeout": int(spec.get("timeout") or 20), "allow_redirects": True}
+        kwargs = {"timeout": int(spec.get("timeout") or 20), "allow_redirects": False}
         if headers:
             kwargs["headers"] = {str(k): str(v) for k, v in headers.items()}
         if method == "GET":
@@ -2041,18 +2087,48 @@ def _looks_like_empty_shell(body: str, text: str) -> bool:
 
 def _read_capped(resp, max_bytes: int, interrupt_event=None) -> tuple[bytes, bool]:
     """Read a streamed response body, stopping just past the cap."""
-    raw = b""
+    chunks: list[bytes] = []
+    total = 0
     for chunk in resp.iter_content(chunk_size=8192):
         if interrupt_event is not None and interrupt_event.is_set():
             resp.close()
             raise InterruptedError("interrupted by user")
         if not chunk:
             continue
-        if len(raw) + len(chunk) > max_bytes + 1:
-            raw += chunk[:max_bytes + 1 - len(raw)]
+        if total + len(chunk) > max_bytes + 1:
+            chunks.append(chunk[:max_bytes + 1 - total])
+            total = max_bytes + 1
             break
-        raw += chunk
-    return raw[:max_bytes], len(raw) > max_bytes
+        chunks.append(chunk)
+        total += len(chunk)
+    raw = b"".join(chunks)
+    return raw[:max_bytes], total > max_bytes
+
+
+def _sniff_encoding(raw: bytes, content_type: str):
+    """Guess a body's encoding from its first 64KB, or None.
+
+    Only consulted when the Content-Type omits a charset or declares a
+    Latin-1 flavour -- the cases where requests would otherwise decode
+    CJK text as ISO-8859-1. This replaces resp.apparent_encoding, which
+    must never be touched here: chardet reads the response's raw stream
+    to the end, so asking for it drained the *unbounded* remainder of a
+    truncated body into RAM -- the exact download _read_capped just capped.
+    """
+    charset = ""
+    if "charset=" in (content_type or ""):
+        try:
+            charset = content_type.split("charset=")[-1].split(";")[0].strip().strip('"').lower()
+        except (IndexError, ValueError):
+            charset = ""
+    if charset and charset not in ("iso-8859-1", "latin-1", "ascii"):
+        return None
+    try:
+        from charset_normalizer import from_bytes
+        best = from_bytes(raw[:65536]).best()
+        return str(best.encoding) if best is not None and best.encoding else None
+    except Exception:
+        return None
 
 
 def _decode_body(raw: bytes, content_type: str, apparent) -> str:
@@ -2154,11 +2230,7 @@ def _http_get(url: str, max_bytes: int, timeout: int,
         content_type = resp.headers.get("Content-Type", "")
         raw, body_truncated = _read_capped(
             resp, _download_cap(max_bytes), interrupt_event)
-        apparent = None
-        try:
-            apparent = resp.apparent_encoding
-        except Exception:
-            apparent = None
+        apparent = _sniff_encoding(raw, content_type)
         headers = dict(resp.headers)
         status = resp.status_code
         resp.close()
@@ -2925,13 +2997,33 @@ def _impersonate_get(url: str, max_bytes: int, timeout: int) -> dict | None:
 
     proxy = _proxy_for_host(_host_of(url))
     kwargs: dict = {"timeout": timeout, "impersonate": "chrome",
-                    "allow_redirects": True}
+                    "allow_redirects": False}
     if proxy:
         kwargs["proxies"] = {"http": proxy, "https": proxy}
+    current_url = safe_url
+    resp = None
     try:
-        resp = _cffi.get(safe_url, **kwargs)
+        for _hop in range(_MAX_REDIRECTS + 1):
+            resp = _cffi.get(current_url, **kwargs)
+            if resp.status_code not in (301, 302, 303, 307, 308):
+                break
+            location = (resp.headers.get("location") or "").strip()
+            if not location:
+                break
+            nxt = urllib.parse.urljoin(current_url, location)
+            current_url = _guard_url(nxt, via_proxy=bool(_proxy_for_host(_host_of(nxt))))
+            hop_proxy = _proxy_for_host(_host_of(current_url))
+            if hop_proxy:
+                kwargs["proxies"] = {"http": hop_proxy, "https": hop_proxy}
+            else:
+                kwargs.pop("proxies", None)
+        else:
+            return {"ok": False, "reason": "too many redirects"}
     except Exception as e:
         return {"ok": False, "reason": f"{type(e).__name__}: {e}"}
+    if resp is None:
+        return {"ok": False, "reason": "no response"}
+    safe_url = current_url
 
     # No streaming cap here, so refuse anything that declares itself huge and
     # skip the attempt rather than pull an unbounded body into memory.
@@ -3086,12 +3178,18 @@ _BOILERPLATE_TAGS = ("script", "style", "noscript", "template", "svg", "iframe",
                      "nav", "header", "footer", "aside", "form", "figure")
 
 
+_BOILERPLATE_PAIRED_RE = _re.compile(
+    r'<(' + "|".join(_BOILERPLATE_TAGS) + r')\b[^>]*>.*?</\1>',
+    flags=_re.DOTALL | _re.IGNORECASE)
+_BOILERPLATE_SINGLE_RE = _re.compile(
+    r'<(' + "|".join(_BOILERPLATE_TAGS) + r')\b[^>]*/?>',
+    flags=_re.IGNORECASE)
+
+
 def _strip_boilerplate(html: str) -> str:
-    for tag in _BOILERPLATE_TAGS:
-        html = _re.sub(rf'<{tag}\b[^>]*>.*?</{tag}>', ' ', html,
-                       flags=_re.DOTALL | _re.IGNORECASE)
-        # Unclosed/self-closing leftovers.
-        html = _re.sub(rf'<{tag}\b[^>]*/?>', ' ', html, flags=_re.IGNORECASE)
+    html = _BOILERPLATE_PAIRED_RE.sub(' ', html)
+    # Unclosed/self-closing leftovers.
+    html = _BOILERPLATE_SINGLE_RE.sub(' ', html)
     return html
 
 
@@ -3109,20 +3207,32 @@ def _main_region(html: str) -> str:
     return m.group(1) if m else html
 
 
+_TT_BR_RE = _re.compile(r'<(?:br|hr)\b[^>]*/?>', flags=_re.IGNORECASE)
+_TT_LI_RE = _re.compile(r'<li\b[^>]*>', flags=_re.IGNORECASE)
+_TT_CLOSE_RE = _re.compile(
+    r'</(?:p|div|li|tr|section|h[1-6]|blockquote|pre|td)\s*>',
+    flags=_re.IGNORECASE)
+_TT_OPEN_RE = _re.compile(
+    r'<(?:p|div|tr|section|h[1-6]|blockquote|pre)\b[^>]*>',
+    flags=_re.IGNORECASE)
+_TT_TAG_RE = _re.compile(r'<[^>]+>')
+_TT_SPACE_RE = _re.compile(r'[^\S\n]+')
+_TT_PAD_NL_RE = _re.compile(r' *\n *')
+_TT_NL_RE = _re.compile(r'\n{3,}')
+
+
 def _tags_to_text(html: str) -> str:
     """Strip tags, keeping block structure as line breaks."""
-    html = _re.sub(r'<(?:br|hr)\b[^>]*/?>', '\n', html, flags=_re.IGNORECASE)
-    html = _re.sub(r'<li\b[^>]*>', '\n- ', html, flags=_re.IGNORECASE)
-    html = _re.sub(r'</(?:p|div|li|tr|section|h[1-6]|blockquote|pre|td)\s*>', '\n',
-                   html, flags=_re.IGNORECASE)
-    html = _re.sub(r'<(?:p|div|tr|section|h[1-6]|blockquote|pre)\b[^>]*>', '\n',
-                   html, flags=_re.IGNORECASE)
-    html = _re.sub(r'<[^>]+>', '', html)
+    html = _TT_BR_RE.sub('\n', html)
+    html = _TT_LI_RE.sub('\n- ', html)
+    html = _TT_CLOSE_RE.sub('\n', html)
+    html = _TT_OPEN_RE.sub('\n', html)
+    html = _TT_TAG_RE.sub('', html)
     text = _html.unescape(html)
     text = text.replace('\xa0', ' ')  # nbsp
-    text = _re.sub(r'[^\S\n]+', ' ', text)
-    text = _re.sub(r' *\n *', '\n', text)
-    text = _re.sub(r'\n{3,}', '\n\n', text)
+    text = _TT_SPACE_RE.sub(' ', text)
+    text = _TT_PAD_NL_RE.sub('\n', text)
+    text = _TT_NL_RE.sub('\n\n', text)
     return text.strip()
 
 
@@ -3178,7 +3288,7 @@ def _extract_readable(body: str, content_type: str, url: str = "") -> str:
             return h2t.handle(body).strip()
         except Exception:
             pass
-    return _tags_to_text(_strip_boilerplate(body))
+    return _tags_to_text(stripped)
 
 
 def _extract_text(body: str, is_html: bool) -> str:

@@ -2,7 +2,7 @@
 
 Mints short-lived Ed25519 Capability JWTs from `POST /api/tokens/capability`
 using the CLI session token and speaks Streamable HTTP MCP (JSON-RPC 2.0)
-directly to `https://mcp.laintas.com/{storage,bot,messages,search,compute,relay}`.
+directly to `https://mcp.laintas.com/{storage,vault,bot,messages,search,compute,relay}`.
 
 Security invariant: Capability JWTs are ONLY ever attached when the target URL
 strictly matches `https://mcp.laintas.com` (no userinfo, no port spoofing,
@@ -32,6 +32,7 @@ OFFICIAL_MCP_ENDPOINTS: dict[str, str] = {
     "compute": f"{OFFICIAL_MCP_ORIGIN}/compute",
     "relay": f"{OFFICIAL_MCP_ORIGIN}/relay",
     "media": f"{OFFICIAL_MCP_ORIGIN}/media",
+    "vault": f"{OFFICIAL_MCP_ORIGIN}/vault",
 }
 
 
@@ -111,10 +112,19 @@ class EdgeMcpClient:
         self._accounts_base = accounts_base.rstrip("/")
         self._timeout = timeout
         self._http = http_session or requests.Session()
+        self._cap_lock = threading.Lock()
         self._cap_token: str = ""
         self._cap_expires_at: float = 0.0
 
     def get_capability_token(self, force_refresh: bool = False) -> str:
+        # The lock is held across the mint request on purpose: without it,
+        # concurrent callers that all find the cache stale race to mint one
+        # token each. The cache test runs again inside the lock, so the
+        # losers reuse the winner's token instead of minting their own.
+        with self._cap_lock:
+            return self._get_capability_token_locked(force_refresh)
+
+    def _get_capability_token_locked(self, force_refresh: bool = False) -> str:
         now = time.time()
         if not force_refresh and self._cap_token and now < self._cap_expires_at - 60:
             return self._cap_token

@@ -55,6 +55,22 @@ def db_path(cwd: Optional[str] = None) -> Path:
     return root / ".laintas" / "workgraph.db"
 
 
+# db paths whose file has already been switched to WAL by this process,
+# mapped to the file's inode at the time. journal_mode=WAL persists in the
+# database file itself, so re-issuing the pragma on every short-lived
+# connection is wasted work — but a database recreated at the same path (new
+# inode) must be switched again, and an unlinked file must not be trusted.
+_wal_initialized: dict[str, int] = {}
+_wal_initialized_lock = threading.Lock()
+
+
+def _file_ino(path: Path) -> Optional[int]:
+    try:
+        return os.stat(path).st_ino
+    except OSError:
+        return None
+
+
 def _connect(cwd: Optional[str] = None) -> sqlite3.Connection:
     path = db_path(cwd)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -62,7 +78,16 @@ def _connect(cwd: Optional[str] = None) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA journal_mode=WAL")
+        key = str(path)
+        ino = _file_ino(path)
+        with _wal_initialized_lock:
+            wal_done = ino is not None and _wal_initialized.get(key) == ino
+        if not wal_done:
+            conn.execute("PRAGMA journal_mode=WAL")
+            ino = _file_ino(path)
+            if ino is not None:
+                with _wal_initialized_lock:
+                    _wal_initialized[key] = ino
         conn.execute("PRAGMA busy_timeout=15000")
         _init_schema(conn, path)
     except BaseException:
@@ -364,20 +389,25 @@ def get_work(work_id: str, *, cwd: Optional[str] = None,
         return _row(conn.execute(query, args).fetchone())
 
 
+def _get_active_work(conn: sqlite3.Connection,
+                     session_id: Optional[str] = None) -> Optional[dict]:
+    work_id = _active_id(conn, session_id)
+    if not work_id:
+        return None
+    query = "SELECT * FROM work_items WHERE id=?"
+    args: list[Any] = [work_id]
+    if session_id is not None:
+        query += " AND session_id=?"
+        args.append(session_id)
+    return _row(conn.execute(query, args).fetchone())
+
+
 def get_active_work(*, cwd: Optional[str] = None,
                     session_id: Optional[str] = None) -> Optional[dict]:
     if not db_path(cwd).exists():
         return None
     with _read_connection(cwd) as conn:
-        work_id = _active_id(conn, session_id)
-        if not work_id:
-            return None
-        query = "SELECT * FROM work_items WHERE id=?"
-        args: list[Any] = [work_id]
-        if session_id is not None:
-            query += " AND session_id=?"
-            args.append(session_id)
-        return _row(conn.execute(query, args).fetchone())
+        return _get_active_work(conn, session_id)
 
 
 def ensure_active_work(objective: str = "Project tasks", *, cwd: Optional[str] = None,
@@ -446,20 +476,25 @@ def add_revision(work_id: str, content: str, *, cwd: Optional[str] = None,
     return get_revision(work_id, revision, cwd=cwd) or {}
 
 
+def _get_revision(conn: sqlite3.Connection, work_id: str,
+                  revision: Optional[int] = None) -> Optional[dict]:
+    if revision is None:
+        row = conn.execute(
+            "SELECT r.* FROM plan_revisions r JOIN work_items w ON w.id=r.work_id "
+            "WHERE r.work_id=? AND r.revision=w.current_revision", (work_id,)).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM plan_revisions WHERE work_id=? AND revision=?",
+            (work_id, int(revision))).fetchone()
+    return _row(row)
+
+
 def get_revision(work_id: str, revision: Optional[int] = None,
                  *, cwd: Optional[str] = None) -> Optional[dict]:
     if not db_path(cwd).exists():
         return None
     with _read_connection(cwd) as conn:
-        if revision is None:
-            row = conn.execute(
-                "SELECT r.* FROM plan_revisions r JOIN work_items w ON w.id=r.work_id "
-                "WHERE r.work_id=? AND r.revision=w.current_revision", (work_id,)).fetchone()
-        else:
-            row = conn.execute(
-                "SELECT * FROM plan_revisions WHERE work_id=? AND revision=?",
-                (work_id, int(revision))).fetchone()
-        return _row(row)
+        return _get_revision(conn, work_id, revision)
 
 
 def submit_plan(work_id: str, *, cwd: Optional[str] = None) -> dict:
@@ -1048,18 +1083,24 @@ def approved_plan_context(*, cwd: Optional[str] = None,
     Prefers the session-scoped active work; falls back to the global pointer
     for plans created before session-scoping was introduced.
     """
-    work = get_active_work(cwd=cwd, session_id=session_id)
-    if not work:
-        work = get_active_work(cwd=cwd)
-    if not work or work.get("status") not in {"APPROVED", "EXECUTING", "VERIFYING"}:
+    if not db_path(cwd).exists():
         return ""
-    revision_no = work.get("approved_revision")
-    digest = work.get("approved_sha")
-    if not revision_no or not digest:
-        return ""
-    revision = get_revision(work["id"], int(revision_no), cwd=cwd)
-    if not revision or revision.get("content_sha") != digest:
-        return ""
+    # One read connection for the whole lookup: this used to open (and fully
+    # initialize) three separate connections back-to-back — two active-work
+    # probes plus the revision fetch — on the prompt path.
+    with _read_connection(cwd) as conn:
+        work = _get_active_work(conn, session_id)
+        if not work:
+            work = _get_active_work(conn)
+        if not work or work.get("status") not in {"APPROVED", "EXECUTING", "VERIFYING"}:
+            return ""
+        revision_no = work.get("approved_revision")
+        digest = work.get("approved_sha")
+        if not revision_no or not digest:
+            return ""
+        revision = _get_revision(conn, work["id"], int(revision_no))
+        if not revision or revision.get("content_sha") != digest:
+            return ""
     return (
         f'<approved_work_plan id="{work["id"]}" revision="{revision_no}" sha="{digest}">\n'
         f'{revision["content"][:24000]}\n'

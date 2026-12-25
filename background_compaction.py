@@ -206,9 +206,9 @@ class Coordinator:
                     _note_outcome(job.owner, None if job.summary is not None
                                   else "stalled" if time.monotonic() >= job.cancel.deadline
                                   else "no valid summary")
-                job.done.set()
                 if job.cancelled:
                     _release(job)
+                job.done.set()
 
         job.thread = threading.Thread(target=lambda: context.run(run), daemon=True,
                                       name="context-compaction")
@@ -244,12 +244,16 @@ class Coordinator:
             if job.cancel.is_set():
                 cancelled_at = cancelled_at or time.monotonic()
                 if time.monotonic() - cancelled_at >= 2:
+                    _release(job)
                     return False
         return True
 
     def close(self):
-        if self.job is not None:
-            cancel_owner(self.job.owner)
+        job = self.job
+        self.job = None
+        if job is not None:
+            job.cancel.set()
+            _release(job)
         self.unpark()
 
     def unpark(self):

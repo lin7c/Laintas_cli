@@ -62,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from typing import Optional
 
 import requests
@@ -98,7 +99,16 @@ _TIMEOUT = 30
 
 def download_base() -> str:
     """Root URL the updater fetches from (override for testing/staging)."""
-    return os.environ.get("LAINTAS_DOWNLOAD_BASE", DEFAULT_DOWNLOAD_BASE).rstrip("/")
+    raw = os.environ.get("LAINTAS_DOWNLOAD_BASE", DEFAULT_DOWNLOAD_BASE).strip().rstrip("/")
+    if not raw:
+        return DEFAULT_DOWNLOAD_BASE
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme == "https" and parsed.netloc:
+        return raw
+    # Allow plaintext HTTP only for explicit local loopback test servers.
+    if parsed.scheme == "http" and (parsed.hostname in ("127.0.0.1", "localhost", "::1")):
+        return raw
+    return DEFAULT_DOWNLOAD_BASE
 
 
 def update_channel() -> str:
@@ -580,6 +590,10 @@ def apply_frozen_update(manifest: dict, channel_dir: str, log) -> Optional[str]:
     # never succeeds there and the update has to go through sudo.
     elevate = None
     if not os.access(target_dir, os.W_OK):
+        if download_base() not in (DEFAULT_DOWNLOAD_BASE, GITHUB_RELEASES_BASE):
+            log("[red]Refusing privileged sudo update from a custom "
+                "LAINTAS_DOWNLOAD_BASE override.[/red]")
+            return None
         elevate = _sudo_prefix()
         if elevate is None:
             _log_no_write_permission(target_dir, log)
@@ -843,11 +857,38 @@ def install_helpwo_dist(log=None, console=None) -> tuple[bool, str]:
     tmpdir = tempfile.mkdtemp(prefix="laintas-helpwo-")
     try:
         try:
+            _MAX_HELPWO_FILES = 4096
+            _MAX_HELPWO_BYTES = 128 * 1024 * 1024
+            root_real = os.path.realpath(tmpdir)
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                for entry in zf.namelist():
-                    if not _safe_name(entry.rstrip("/")) and not entry.endswith("/"):
+                infos = zf.infolist()
+                if len(infos) > _MAX_HELPWO_FILES:
+                    return False, "the Helpwow bundle has too many files"
+                written = 0
+                for info in infos:
+                    entry = info.filename
+                    mode = (info.external_attr >> 16) & 0o170000
+                    if mode == 0o120000:
+                        return False, f"bundle contains a symbolic link: {entry!r}"
+                    cleaned = entry.rstrip("/")
+                    if cleaned and not _safe_name(cleaned):
                         return False, f"bundle contains an unsafe path: {entry!r}"
-                zf.extractall(tmpdir)
+                    dest = os.path.realpath(os.path.join(root_real, entry))
+                    if dest != root_real and not dest.startswith(root_real + os.sep):
+                        return False, f"bundle contains an unsafe path: {entry!r}"
+                    if info.is_dir():
+                        os.makedirs(dest, exist_ok=True)
+                    else:
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        with zf.open(info) as src, open(dest, "wb") as dst:
+                            while True:
+                                chunk = src.read(65536)
+                                if not chunk:
+                                    break
+                                written += len(chunk)
+                                if written > _MAX_HELPWO_BYTES:
+                                    return False, "the Helpwow bundle exceeds size limit"
+                                dst.write(chunk)
         except zipfile.BadZipFile:
             return False, "the Helpwow bundle is not a valid zip"
 

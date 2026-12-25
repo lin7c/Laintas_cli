@@ -319,6 +319,7 @@ def _role_hex_table(target_mode: str) -> dict[str, str]:
     return table
 
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}")
+_COLOR_TOKEN_RE = re.compile(r"(?:bg:|fg:)?#[0-9a-fA-F]{6}")
 
 
 def _translate_hex(value: str, table: dict[str, str]) -> str:
@@ -332,7 +333,7 @@ def _strip_hex(value: str) -> str:
     A rule that was background-only (buttons, selection) degrades to plain
     ``reverse`` so affordances stay visible without colour.
     """
-    stripped = _HEX_RE.sub("", value)
+    stripped = _COLOR_TOKEN_RE.sub("", value)
     stripped = re.sub(r"\s+", " ", stripped).strip()
     if not stripped and "bg:" in value:
         return "reverse"
@@ -349,7 +350,12 @@ def _current_theme_name() -> str:
     """
     try:
         import terminal_preferences
-        name = terminal_preferences.get_ui_preferences().get("theme")
+        # get_ui_value reads the one key without deep-copying the whole
+        # preferences dict (get_ui_preferences copies it on every call,
+        # and this runs on every animation tick via _theme_signature).
+        getter = getattr(terminal_preferences, "get_ui_value", None)
+        name = (getter("theme") if getter is not None
+                else terminal_preferences.get_ui_preferences().get("theme"))
         if name:
             return terminal_theme.resolve_quietly(name)
     except Exception:
@@ -360,11 +366,33 @@ def _current_theme_name() -> str:
         return "dark"
 
 
+_THEME_SIG_CACHE: dict = {"at": 0.0, "sig": None}
+
+
 def _theme_signature():
+    """Fingerprint of the Agents palette inputs, computed at most 1×/s.
+
+    The animation tick calls this ≤30×/s, but a theme change is a human
+    action: checking once a second follows it just as well, and the other
+    29 calls return the cached tuple. ``_current_style`` keeps its own
+    preference-mtime check, so an outside change is still picked up on
+    the next tick after the cache expires.
+    """
+    now = time.monotonic()
+    if (_THEME_SIG_CACHE["sig"] is not None
+            and now - _THEME_SIG_CACHE["at"] < 1.0):
+        return _THEME_SIG_CACHE["sig"]
+    sig = _compute_theme_signature()
+    _THEME_SIG_CACHE["at"] = now
+    _THEME_SIG_CACHE["sig"] = sig
+    return sig
+
+
+def _compute_theme_signature():
     """Cheap fingerprint of every input the Agents palette depends on.
 
-    Called on every animation tick (≤30/s): three stat-free config reads plus
-    three os.stat calls, so following the outside world costs nothing.
+    Three stat-free config reads plus three os.stat calls, so following
+    the outside world costs nothing.
     """
     md_name = ""
     custom_mtime = None
@@ -505,32 +533,46 @@ def _slice_cells(text: str, start: int, end: int) -> str:
 def _highlight(fragments: list, start: int, end: int, style: str) -> list:
     """Overlay ``style`` on cells [start, end) of a fragment row."""
     out, col = [], 0
+    run_style = None
+    run: list = []
     for fragment in fragments:
         base, text = fragment[0], fragment[1]
         for ch in text:
             w = max(1, get_cwidth(ch))
             chosen = f"{base} {style}" if start <= col < end else base
-            if out and out[-1][0] == chosen:
-                out[-1] = (chosen, out[-1][1] + ch)
-            else:
-                out.append((chosen, ch))
+            # Accumulate the current run in a list and join once: extending
+            # the last fragment's string per character is O(L^2) copying.
+            if chosen != run_style:
+                if run:
+                    out.append((run_style, "".join(run)))
+                    run = []
+                run_style = chosen
+            run.append(ch)
             col += w
+    if run:
+        out.append((run_style, "".join(run)))
     return out
 
 
 def _slice_fragments(fragments: list, start: int, end: int) -> list:
     """Cells [start, end) of a fragment row."""
     out, col = [], 0
+    run_style = None
+    run: list = []
     for fragment in fragments:
         style, text = fragment[0], fragment[1]
         for ch in text:
             w = max(1, get_cwidth(ch))
             if start <= col < end:
-                if out and out[-1][0] == style:
-                    out[-1] = (style, out[-1][1] + ch)
-                else:
-                    out.append((style, ch))
+                if style != run_style:
+                    if run:
+                        out.append((run_style, "".join(run)))
+                        run = []
+                    run_style = style
+                run.append(ch)
             col += w
+    if run:
+        out.append((run_style, "".join(run)))
     return out
 
 
@@ -569,6 +611,15 @@ class AgentsModeController:
         self._notice_at = 0.0
         self._last_agents: list = []
         self._rows_cache: dict[str, tuple] = {}
+        # Per-block rendered rows for _transcript_rows: while an Agent
+        # streams, only its tail block changes, so the finished blocks'
+        # rows are reused instead of re-rendered on every event.
+        self._block_rows_cache: dict[tuple, list] = {}
+        # Last time an ai_stream event actually invalidated the app
+        # (stream invalidations are coalesced to ≤12 Hz in on_event).
+        self._stream_invalidate_at: float = 0.0
+        # session id -> (monotonic time, alive) for is_alive() polling.
+        self._alive_cache: dict[int, tuple] = {}
         # Enter opens the selected Agent's detail page (who it is, what it is
         # responsible for, what it is doing) and makes it the switch target:
         # when the view closes, the REPL switches its foreground to it.
@@ -946,15 +997,48 @@ class AgentsModeController:
         self._rows_cache.clear()
         self.invalidate()
 
+    def _session_alive(self, info) -> bool:
+        """``info.session.is_alive()`` with a ~1 s cache.
+
+        is_alive() on a terminal session reaps/polls the child; the rail
+        asks once per frame (30×/s) per terminal for a fact that cannot
+        flap faster than a person can react to.
+        """
+        session = getattr(info, "session", None)
+        if session is None:
+            return False
+        key = id(session)
+        now = time.monotonic()
+        hit = self._alive_cache.get(key)
+        if hit is not None and now - hit[0] < 1.0:
+            return hit[1]
+        try:
+            alive = bool(session.is_alive())
+        except Exception:
+            alive = False
+        if len(self._alive_cache) > 64:
+            self._alive_cache.clear()
+        self._alive_cache[key] = (now, alive)
+        return alive
+
     # ── roster ───────────────────────────────────────────────────────────
     def rail_lines(self, width: int, height: int) -> list:
         """The roster: a header, then one three-row card per Agent."""
         agents = self.agents()
         hits: dict[int, tuple] = {}
         lines: list = []
-        statuses = {agent.id: self._display_status(agent) for agent in agents}
+        # One event fetch per Agent per frame, shared by the status and
+        # unread computations below: agent_events() was being called
+        # three to four times per Agent per frame (status, header unread
+        # count, card unread badge), each copying the Agent's event list.
+        events_by_agent = {
+            agent.id: agent_ui_events.hub.agent_events(agent.id)
+            for agent in agents}
+        statuses = {agent.id: self._display_status(
+            agent, events_by_agent[agent.id]) for agent in agents}
         working = sum(statuses[a.id] in WORKING for a in agents)
-        attention = sum(self.unread(a.id) > 0 for a in agents)
+        attention = sum(
+            self.unread(a.id, events_by_agent[a.id]) > 0 for a in agents)
         terminals = list(agent_loop.get_all_terminals())
         # Reserve a first-class terminals block under the cards when the
         # rail is tall enough. Agents keep the rest of the column.
@@ -1012,7 +1096,7 @@ class AgentsModeController:
                   "class:rail.card.hover" if hovered else "")
             bar = ("class:rail.bar", "▌") if selected else (bg, " ")
             profile = self._agent_profile(agent)
-            unread = self.unread(agent.id)
+            unread = self.unread(agent.id, events_by_agent[agent.id])
             inner = width - 1
 
             if status in WORKING:
@@ -1053,7 +1137,7 @@ class AgentsModeController:
             lines.append(_fit([("class:rail.count", " TERMINALS")], width))
             room = term_block - 2
             for info in terminals[:max(0, room)]:
-                alive = info.session is not None and info.session.is_alive()
+                alive = self._session_alive(info)
                 owner = info.stationed_agent_id or "none"
                 focused = info.name == self.terminal_name
                 bg = "class:rail.card.selected" if focused else ""
@@ -1199,9 +1283,7 @@ class AgentsModeController:
                 rows.extend(agents_transcript.profile_rows(profile, width))
                 rows.append(Row([], ""))
             if blocks:
-                rows.extend(agents_transcript.render_rows(
-                    blocks, width, self._expanded[agent_id],
-                    expand_all=self._expand_all))
+                rows.extend(self._render_blocks(blocks, agent_id, width))
             else:
                 rows.append(Row([("class:empty.title", "  No conversation yet")],
                                 "  No conversation yet"))
@@ -1212,6 +1294,42 @@ class AgentsModeController:
                         [("class:muted", hint)], width, (), [("", "  ")]):
                     rows.append(Row(chunk, "".join(t for _s, t in chunk)))
         self._rows_cache[agent_id] = (key, rows)
+        return rows
+
+    def _render_blocks(self, blocks, agent_id: str, width: int) -> list:
+        """``agents_transcript.render_rows`` with a per-block row cache.
+
+        render_rows is a pure per-block concatenation (one blank row
+        between blocks), so caching each block's rows separately is
+        exact — and while an Agent streams, every block but the tail is
+        unchanged, so only the tail re-renders per event. The key carries
+        everything render_block reads: identity, kind/title/status, the
+        body (length and hash, so a same-length edit cannot go stale),
+        the extra dict, the expansion state and the width.
+        """
+        expanded = self._expanded[agent_id]
+        rows: list = []
+        for block in blocks:
+            if block.kind == "tool" and block.title in agents_transcript.HIDDEN_TOOLS:
+                continue
+            is_expanded = self._expand_all or block.key in expanded
+            key = (agent_id, block.key, block.kind, block.title,
+                   block.status, len(block.body), hash(block.body),
+                   tuple(sorted((str(k), str(v))
+                                for k, v in (block.extra or {}).items())),
+                   is_expanded, width)
+            rendered = self._block_rows_cache.get(key)
+            if rendered is None:
+                rendered = agents_transcript.render_block(
+                    block, width, is_expanded)
+                if len(self._block_rows_cache) > 1024:
+                    self._block_rows_cache.clear()
+                self._block_rows_cache[key] = rendered
+            if not rendered:
+                continue
+            if rows:
+                rows.append(Row([], ""))
+            rows.extend(rendered)
         return rows
 
     def _transcript_text(self, agent_id: str, width: int = 100) -> list[str]:
@@ -1360,27 +1478,44 @@ class AgentsModeController:
         width = max(1, int(width))
         rows: list[list[tuple]] = [[]]
         column = 0
+        # The recombination run for the current row's tail: adjacent
+        # characters with identical style and mouse metadata accumulate in
+        # a list and are joined once, instead of rebuilding the tail tuple's
+        # string per character (O(L^2) copying on long lines).
+        run_style = None
+        run_rest: tuple = ()
+        run_chars: list = []
+
+        def flush() -> None:
+            nonlocal run_style, run_rest, run_chars
+            if run_chars:
+                rows[-1].append((run_style, "".join(run_chars), *run_rest))
+                run_chars = []
+            run_style = None
+            run_rest = ()
+
         for fragment in explode_text_fragments(list(fragments)):
             style, char, *rest = fragment
             if char == "\n":
+                flush()
                 rows.append([])
                 column = 0
                 continue
             cell_width = max(0, get_cwidth(char))
             if column and cell_width and column + cell_width > width:
+                flush()
                 rows.append([])
                 column = 0
-            row = rows[-1]
-            value = (style, char, *rest)
             # Exploding is convenient for width accounting but expensive for
             # rendering. Recombine adjacent characters with identical style
             # and mouse metadata before handing them back to prompt_toolkit.
-            if (row and row[-1][0] == style
-                    and tuple(row[-1][2:]) == tuple(rest)):
-                row[-1] = (style, row[-1][1] + char, *rest)
+            if run_chars and run_style == style and run_rest == tuple(rest):
+                run_chars.append(char)
             else:
-                row.append(value)
+                flush()
+                run_style, run_rest, run_chars = style, tuple(rest), [char]
             column += cell_width
+        flush()
         return rows
 
     # ── transcript pane ──────────────────────────────────────────────────
@@ -1473,6 +1608,13 @@ class AgentsModeController:
                 lines[index] = _fit(lines[index], width - 1) + [
                     (thumb_style if on_thumb else "class:scrollbar.track",
                      "┃" if on_thumb else "│")]
+        elif width >= 13:
+            # Visible rows are already exactly `width` cells (margin +
+            # _fit(content_w) + margin), so only the short filler rows
+            # below them still need fitting — re-fitting every visible
+            # line was a second full pass per line per frame.
+            lines = (lines[:len(visible)]
+                     + [_fit(line, width) for line in lines[len(visible):]])
         else:
             lines = [_fit(line, width) for line in lines]
 
@@ -2154,6 +2296,17 @@ class AgentsModeController:
                 self.notice = f"Aborted {name}"
             else:
                 self.notice = f"Failed {name}: {self._crop(event.summary, 72)}"
+        if event.event_type == "ai_stream":
+            # Streamed chunks arrive far faster than the eye (or the
+            # renderer) can use: coalesce their invalidations to ≤12 Hz.
+            # Nothing is lost — the events themselves are all in the hub,
+            # the animation tick repaints while an Agent works, and the
+            # closing ai_end / agent_done events are not throttled, so
+            # the final state always paints immediately.
+            now = time.monotonic()
+            if now - self._stream_invalidate_at < 1.0 / 12.0:
+                return
+            self._stream_invalidate_at = now
         self.invalidate()
 
     def run(self, input=None, output=None) -> None:

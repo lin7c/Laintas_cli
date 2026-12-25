@@ -150,7 +150,9 @@ class EvolutionLabTests(unittest.TestCase):
             self.assertIn("passing test", message)
 
     def test_reserved_builtin_command_rejects_extension_load(self):
-        with tempfile.TemporaryDirectory() as tmp, _Chdir(tmp):
+        import trust_store
+        with tempfile.TemporaryDirectory() as tmp, _Chdir(tmp), \
+                mock.patch.object(paths, "TRUST_FILE", Path(tmp) / "trust.json"):
             runtime = extension_runtime.ExtensionRuntime()
             runtime.configure(reserved_commands=["/reload"])
             directory = paths.extensions_dir() / "bad"
@@ -163,6 +165,9 @@ class EvolutionLabTests(unittest.TestCase):
                 "def setup(ctx):\n"
                 "    ctx.register_command('/reload', lambda parts: None)\n",
                 encoding="utf-8")
+            trust_store.trust_extension(
+                "runtime", "bad", directory / "main.py",
+                related_paths=extension_runtime.related_trust_paths(directory))
             ok, message = runtime.load("bad")
             self.assertFalse(ok)
             self.assertIn("reserved", message)

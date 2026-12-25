@@ -149,9 +149,14 @@ def inherited_defaults(*, refresh: bool = False) -> dict:
             return dict(_SEED)
         seed = {"version": 1}
         try:
-            candidates = sorted(
-                paths.SESSIONS_DIR.glob("*_preferences.json"),
-                key=lambda p: p.stat().st_mtime, reverse=True)
+            dated = []
+            for p in paths.SESSIONS_DIR.glob("*_preferences.json"):
+                try:
+                    dated.append((p.stat().st_mtime, p))
+                except OSError:
+                    continue
+            dated.sort(key=lambda pair: pair[0], reverse=True)
+            candidates = [p for _, p in dated]
         except OSError:
             candidates = []
         current = preference_path()
@@ -188,6 +193,27 @@ def load(*, refresh: bool = False) -> dict:
 
 def get(key: str, default: Any = None) -> Any:
     return load().get(key, default)
+
+
+def get_ui_value(key: str, default: Any = None) -> Any:
+    """One UI preference value, read without copying the preferences dict.
+
+    ``load()`` deep-copies the whole dict on every call, which is the right
+    default for callers that mutate what they get — and pure waste for a
+    render loop that only wants one scalar (the Agents view asks for the
+    theme on every animation tick). This reads the cached dict directly.
+    The result is the stored object itself: treat it as read-only.
+    """
+    global _CACHE_PATH, _CACHE
+    path = preference_path()
+    with _LOCK:
+        if _CACHE is None or _CACHE_PATH != path:
+            _CACHE = _read(path)
+            _CACHE_PATH = path
+        ui = _CACHE.get("ui")
+        if isinstance(ui, dict):
+            return ui.get(key, default)
+        return default
 
 
 def update(values: dict[str, Any], *, remove: tuple[str, ...] = ()) -> dict:
@@ -237,11 +263,23 @@ def get_ui_preferences() -> dict:
 
 
 def set_ui_preference(key: str, value: Any) -> None:
+    global _CACHE_PATH, _CACHE
     if not is_persisted(key):
         raise KeyError(f"UI preference is not persistent: {key}")
-    ui = get_ui_preferences()
-    ui[key] = value
-    update({"ui": ui})
+    path = preference_path()
+    with _LOCK:
+        data = _read(path)
+        raw_ui = data.get("ui")
+        ui = (
+            {k: copy.deepcopy(v) for k, v in raw_ui.items() if is_persisted(k)}
+            if isinstance(raw_ui, dict) else {}
+        )
+        ui[key] = value
+        data["ui"] = ui
+        data["version"] = 1
+        json_store.save_json_atomic(path, data, mode=0o600)
+        _CACHE_PATH = path
+        _CACHE = data
 
 
 def clear_ui_preferences() -> None:

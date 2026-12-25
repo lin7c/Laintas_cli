@@ -687,12 +687,14 @@ class TestEntryBoundaries(unittest.TestCase):
         self.assertIn("refused=True", proc.stdout)
 
     def test_dispatch_layer_rejects_password_arguments(self):
-        """`/password <anything>` must be refused by the zero-arg rule before
-        the UI ever runs, so secrets can never ride in as command text."""
+        """`/vault <anything>` and `/password <anything>` must be refused by the
+        zero-arg rule before the UI ever runs, so secrets can never ride in as
+        command text."""
         import laintas_cli as lc
-        with self.assertRaises(lc.SlashCommandUsageError):
-            lc._validate_slash_args("/password", ["whatever"])
-        lc._validate_slash_args("/password", [])  # bare form is accepted
+        for cmd in ("/vault", "/password"):
+            with self.assertRaises(lc.SlashCommandUsageError):
+                lc._validate_slash_args(cmd, ["whatever"])
+            lc._validate_slash_args(cmd, [])  # bare form is accepted
 
     def test_injected_line_cannot_open_password(self):
         """Helpwo/extension injected lines must not open the vault UI: the
@@ -705,7 +707,7 @@ class TestEntryBoundaries(unittest.TestCase):
         self.assertIn("_is_injected_line", source)
         self.assertRegex(source, r"_is_injected_line\s+and _is_password_command\(user_input\)")
         import laintas_cli as lc
-        for command in ("/password", "/PASSWORD", " /Password  "):
+        for command in ("/password", "/PASSWORD", " /Password  ", "/vault", "/VAULT", " /Vault  "):
             self.assertTrue(lc._is_password_command(command))
 
     def test_secret_input_never_falls_back_when_tty_fails(self):
@@ -758,6 +760,8 @@ class TestEntryBoundaries(unittest.TestCase):
             history.append_string("ordinary prompt")
             history.append_string("/PASSWORD dummy-sensitive-value")
             history.append_string(" /password dummy-sensitive-value")
+            history.append_string("/vault dummy-sensitive-value")
+            history.append_string(" /VAULT dummy-sensitive-value")
             self.assertEqual(history.get_strings(), ["ordinary prompt"])
             with open(path) as stream:
                 self.assertNotIn("dummy-sensitive-value", stream.read())
@@ -775,7 +779,10 @@ class TestEntryBoundaries(unittest.TestCase):
     def test_distribution_includes_vault_and_crypto_dependency(self):
         from pathlib import Path
         manifest = json.loads((Path(__file__).resolve().parents[1] / "package_manifest.json").read_text())
-        self.assertTrue({"password_vault", "password_vault_ui"} <= set(manifest["modules"]))
+        self.assertTrue(
+            {"password_vault", "password_vault_ui", "vault_tui", "vault_cloud_sync"}
+            <= set(manifest["modules"])
+        )
         self.assertIn("cryptography>=41.0", manifest["core_requires"])
 
 
@@ -1085,20 +1092,18 @@ class TestInteractiveUiPty(unittest.TestCase):
         try:
             proc, expect, send, key, state = self._spawn_pty(home)
             pw = "e2e-secret-pw-99"
+            pin = "246810"
             try:
-                expect(rb"Create a password vault now\?")
-                key("y")                          # confirm dialog (y = Yes)
-                expect(rb"New vault passphrase")
-                send("e2e-passphrase-42")
-                expect(rb"Repeat passphrase")
-                send("e2e-passphrase-42")
-                expect(rb"Vault created and unlocked")
-                expect(rb"ENTRIES")            # main menu rendered
-                key("a")                          # Add entry
+                expect(rb"Create Local Laintas Vault")
+                key(pin, wait=0.2)                # 6-digit PIN setup (step 1)
+                expect(rb"Confirm 6-digi")
+                key(pin, wait=0.2)                # 6-digit PIN confirm (step 2)
+                expect(rb"Credentials")           # 3-tab Vault TUI rendered
+                key("a", wait=0.3)                # Add entry
+                expect(rb"New credential")
+                key("l", wait=0.4)                # login
                 expect(rb"Description \(visible")
                 send("E2E test site")
-                expect(rb"Entry kind")
-                key("l")                          # login
                 expect(rb"HTTPS origin")
                 send("https://e2e.example.com")
                 expect(rb"Username \(hidden\)")
@@ -1109,11 +1114,10 @@ class TestInteractiveUiPty(unittest.TestCase):
                 send(pw)
                 expect(rb"Notes \(hidden")
                 send("")
-                expect(rb"added cred_[0-9a-f]{12} \(login\)")
                 expect(rb"E2E test site")
-                key("l")                          # Lock vault
-                expect(rb"vault locked")
-                key("q")                          # Quit
+                key("l", wait=0.3)                # Lock vault -> returns to PIN gate
+                expect(rb"Unlock Local Laintas Vault")
+                key("\x1b", wait=0.2)             # Esc closes PIN gate
                 expect(rb"Vault closed")
                 proc.wait(timeout=15)
             finally:
@@ -1122,7 +1126,7 @@ class TestInteractiveUiPty(unittest.TestCase):
                 proc.wait(timeout=10)
 
             text = state["transcript"].decode("utf-8", "replace")
-            for needle in (pw, "e2e-user", "e2e-passphrase-42"):
+            for needle in (pw, "e2e-user", pin):
                 self.assertNotIn(needle, text)
             self.assertIn("E2E test site", text)       # public by design
             self.assertIn("https://e2e.example.com", text)
@@ -1130,12 +1134,13 @@ class TestInteractiveUiPty(unittest.TestCase):
             vdir = os.path.join(home, ".laintas", "password-vault")
             blob = open(os.path.join(vdir, "vault.bin"), "rb").read()
             meta = open(os.path.join(vdir, "meta.json"), "rb").read()
-            for needle in (pw, "e2e-user"):
+            for needle in (pw, "e2e-user", pin):
                 self.assertNotIn(needle.encode(), blob)
                 self.assertNotIn(needle.encode(), meta)
 
             vault = pv.PasswordVault(vdir)
-            self.assertTrue(vault.unlock("e2e-passphrase-42"))
+            self.assertEqual(vault.lock_mode(), "pin")
+            self.assertTrue(vault.unlock(pin))
             entries = vault.list_entries()
             self.assertEqual(len(entries), 1)
             secret = vault.get_secret(entries[0]["id"])
@@ -1151,31 +1156,28 @@ class TestInteractiveUiPty(unittest.TestCase):
             proc, expect, send, key, state = self._spawn_pty(home)
             line1 = "sk-e2e-first-line-77"
             line2 = "sk-e2e-second-line-88"
+            pin = "135790"
             try:
-                expect(rb"Create a password vault now\?")
-                key("y")
-                expect(rb"New vault passphrase")
-                send("e2e-passphrase-42")
-                expect(rb"Repeat passphrase")
-                send("e2e-passphrase-42")
-                expect(rb"Vault created and unlocked")
-                expect(rb"ENTRIES")
-                key("a")                          # Add entry
+                expect(rb"Create Local Laintas Vault")
+                key(pin, wait=0.2)
+                expect(rb"Confirm 6-digi")
+                key(pin, wait=0.2)
+                expect(rb"Credentials")
+                key("a", wait=0.3)                # Add entry
+                expect(rb"New credential")
+                key("s", wait=0.4)                # secret
                 expect(rb"Description \(visible")
                 send("Deploy API key")
-                expect(rb"Entry kind")
-                key("s")                          # secret
                 expect(rb"HTTPS origin")
-                send("")                       # optional: skip
+                send("")                          # optional: skip
                 expect(rb"Secret value \(hidden, multi-line")
                 # Bracketed paste preserves line boundaries; Ctrl+D finishes.
                 key("\x1b[200~" + line1 + "\n" + line2 + "\x1b[201~", wait=0.1)
                 key("\x04", wait=0.1)
                 expect(rb"Notes \(hidden")
                 send("")
-                expect(rb"added cred_[0-9a-f]{12} \(secret\)")
                 expect(rb"Deploy API key")
-                key("q")                          # Quit
+                key("q", wait=0.3)                # Quit
                 expect(rb"Vault closed")
                 proc.wait(timeout=15)
             finally:
@@ -1184,19 +1186,19 @@ class TestInteractiveUiPty(unittest.TestCase):
                 proc.wait(timeout=10)
 
             text = state["transcript"].decode("utf-8", "replace")
-            for needle in (line1, line2, "e2e-passphrase-42"):
+            for needle in (line1, line2, pin):
                 self.assertNotIn(needle, text)
             self.assertIn("Deploy API key", text)      # public by design
 
             vdir = os.path.join(home, ".laintas", "password-vault")
             blob = open(os.path.join(vdir, "vault.bin"), "rb").read()
             meta = open(os.path.join(vdir, "meta.json"), "rb").read()
-            for needle in (line1, line2):
+            for needle in (line1, line2, pin):
                 self.assertNotIn(needle.encode(), blob)
                 self.assertNotIn(needle.encode(), meta)
 
             vault = pv.PasswordVault(vdir)
-            self.assertTrue(vault.unlock("e2e-passphrase-42"))
+            self.assertTrue(vault.unlock(pin))
             entries = vault.list_entries()
             self.assertEqual(entries[0]["kind"], "secret")
             self.assertEqual(entries[0]["origins"], [])
@@ -1207,9 +1209,9 @@ class TestInteractiveUiPty(unittest.TestCase):
             shutil.rmtree(home, ignore_errors=True)
 
     def test_pty_view_shows_secret_on_screen_then_clears(self):
-        """End-to-end reveal: the secret appears on the user's screen (the
-        PTY master sees it), bypasses a stdout mirror, and Enter leaves the
-        alternate screen before returning to the public browser."""
+        """End-to-end reveal: unlocks a legacy passphrase vault via Tab in the
+        PIN gate, toggles inline reveal directly on /dev/tty (the PTY master
+        sees it), bypasses a stdout mirror completely, and hides/quits cleanly."""
         home = tempfile.mkdtemp(prefix="vault-e2e3-")
         try:
             vdir = os.path.join(home, ".laintas", "password-vault")
@@ -1240,19 +1242,17 @@ print('MIRROR_SAFE')
 '''
             proc, expect, send, key, state = self._spawn_pty(home, driver)
             try:
-                expect(rb"ENTRIES")            # main menu (vault exists)
-                key("v")                          # Reveal unlocks in place
-                expect(rb"Vault passphrase")
-                send("e2e-passphrase-42")
-                expect(rb"vault unlocked")
-                expect(rb"Show the secret on this local screen")
-                key("y")                          # confirm reveal
-                expect(rb"username: view-user")
-                expect(rb"password: view-pw-77")   # on the screen, by design
-                expect(rb"Enter / Esc closes")
-                key("\r")
-                expect(rb"Private view closed")
-                key("q")                          # Quit
+                # Older /password text-password vaults open directly on the old
+                # password field (aligned with Helpwo VaultGate), freeing Tab
+                # to toggle Local <-> Cloud Vault.
+                expect(rb"Unlock with old vault password")
+                key("e2e-passphrase-42\r", wait=0.2)
+                expect(rb"View test")             # 3-tab Vault TUI unlocked
+                key("v", wait=0.3)                # Toggle inline private reveal
+                expect(rb"view-user")
+                expect(rb"view-pw-77")            # on private /dev/tty screen, by design
+                key("v", wait=0.2)                # Hide reveal
+                key("q", wait=0.3)                # Quit
                 expect(rb"Vault closed")
                 expect(rb"MIRROR_SAFE")
                 self.assertEqual(proc.wait(timeout=15), 0)
@@ -1261,8 +1261,8 @@ print('MIRROR_SAFE')
                     proc.kill()
 
             text = state["transcript"].decode("utf-8", "replace")
-            # the secret reached the screen exactly through the reveal,
-            # and the passphrase never did (it was hidden input)
+            # the secret reached the screen exclusively through /dev/tty reveal,
+            # and the passphrase never did (masked with ● in the PIN gate)
             self.assertIn("view-pw-77", text)
             self.assertNotIn("e2e-passphrase-42", text)
             # nothing was written to disk in plaintext

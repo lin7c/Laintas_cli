@@ -57,12 +57,32 @@ _MAGIC = b"LPV1\n"
 # transparently on unlock. The in-blob "format" field distinguishes the
 # payload versions.
 _AAD = b"password-vault:1"
-_KINDS = ("login", "secret")
+_KINDS = ("login", "secret", "note")
 POLICIES = ("auto", "approve", "manual")
 DEFAULT_POLICY = "approve"
+PIN_LENGTH = 6
+_PIN_RE = re.compile(r"^\d{6}$")
 NONCE_BYTES = 12
 SALT_BYTES = 32
 AUTOLOCK_SECONDS = 600
+AUTOLOCK_OPTIONS = (300, 900, 1800, 0)  # 5m, 15m, 30m, lock-on-close
+
+
+def normalize_digits(text: str) -> str:
+    """Fold full-width Chinese digits (０-９) to ASCII digits (0-9)."""
+    out = []
+    for ch in str(text or ""):
+        code = ord(ch)
+        if 0xFF10 <= code <= 0xFF19:
+            out.append(chr(code - 0xFEE0))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def is_valid_pin(value: str) -> bool:
+    """True when *value* is a 6-digit numeric PIN (matching laintas-vault)."""
+    return isinstance(value, str) and bool(_PIN_RE.fullmatch(value))
 
 _SCRYPT_N = 2 ** 15
 _SCRYPT_R = 8
@@ -412,8 +432,12 @@ _LOGIN_FIELDS = {"kind", "description", "origins", "username", "password",
                  "notes", "created", "updated"}
 _SECRET_FIELDS = {"kind", "description", "origins", "secret", "notes",
                   "created", "updated"}
+_NOTE_FIELDS = {"kind", "description", "origins", "notes", "created", "updated"}
+_OPTIONAL_ENTRY_FIELDS = {"policy", "star", "trashed", "tags"}
 _LEGACY_V1_FIELDS = {"description", "origins", "username", "password",
                      "notes", "created", "updated"}
+_BLOB_REQUIRED_FIELDS = {"format", "entries"}
+_BLOB_OPTIONAL_FIELDS = {"sync_links", "lock_mode"}
 
 
 def _validate_entry(eid: str, entry) -> None:
@@ -424,19 +448,27 @@ def _validate_entry(eid: str, entry) -> None:
     kind = entry.get("kind")
     keys = set(entry)
     if kind == "login":
-        if keys not in (_LOGIN_FIELDS, _LOGIN_FIELDS | {"policy"}):
-            raise VaultError("vault payload: unexpected entry fields")
+        base_fields = _LOGIN_FIELDS
     elif kind == "secret":
-        if keys not in (_SECRET_FIELDS, _SECRET_FIELDS | {"policy"}):
-            raise VaultError("vault payload: unexpected entry fields")
+        base_fields = _SECRET_FIELDS
+    elif kind == "note":
+        base_fields = _NOTE_FIELDS
     else:
         raise VaultError("vault payload: unknown entry kind")
+    if not base_fields.issubset(keys) or not keys.issubset(base_fields | _OPTIONAL_ENTRY_FIELDS):
+        raise VaultError("vault payload: unexpected entry fields")
     if "policy" in entry and (not isinstance(entry["policy"], str) or entry["policy"] not in POLICIES):
         raise VaultError("vault payload: bad entry policy")
+    if "star" in entry and not isinstance(entry["star"], bool):
+        raise VaultError("vault payload: bad entry star")
+    if "trashed" in entry and not isinstance(entry["trashed"], bool):
+        raise VaultError("vault payload: bad entry trashed")
+    if "tags" in entry and not isinstance(entry["tags"], str):
+        raise VaultError("vault payload: bad entry tags")
     if _clean_description(entry["description"]) != entry["description"]:
         raise VaultError("vault payload: non-canonical description")
     _validate_origins_list(entry["origins"],
-                           allow_empty=(kind == "secret"))
+                           allow_empty=(kind in ("secret", "note")))
     for field in ("created", "updated", "notes"):
         if not isinstance(entry[field], str):
             raise VaultError("vault payload: bad entry field type")
@@ -444,8 +476,9 @@ def _validate_entry(eid: str, entry) -> None:
         for field in ("username", "password"):
             if not isinstance(entry[field], str):
                 raise VaultError("vault payload: bad entry field type")
-    elif not isinstance(entry["secret"], str) or not entry["secret"]:
-        raise VaultError("vault payload: empty secret value")
+    elif kind == "secret":
+        if not isinstance(entry["secret"], str) or not entry["secret"]:
+            raise VaultError("vault payload: empty secret value")
 
 
 def _validate_legacy_v1_entry(eid: str, entry) -> bool:
@@ -463,6 +496,14 @@ def _validate_legacy_v1_entry(eid: str, entry) -> bool:
                for f in ("username", "password", "notes", "created", "updated"))
 
 
+def _validate_sync_links(links) -> None:
+    if not isinstance(links, dict):
+        raise VaultError("vault payload: sync_links must be an object")
+    for eid, meta in links.items():
+        if not isinstance(eid, str) or not isinstance(meta, dict):
+            raise VaultError("vault payload: bad sync_links entry")
+
+
 def _migrate_blob(blob):
     """Validate any supported blob version and return (v2 blob, changed).
 
@@ -473,10 +514,15 @@ def _migrate_blob(blob):
     if not isinstance(blob, dict):
         raise VaultError("vault payload: not an object")
     if blob.get("format") == VAULT_FORMAT:
-        if set(blob) != {"format", "entries"}:
+        keys = set(blob)
+        if not _BLOB_REQUIRED_FIELDS.issubset(keys) or not keys.issubset(_BLOB_REQUIRED_FIELDS | _BLOB_OPTIONAL_FIELDS):
             raise VaultError("vault payload: unexpected fields")
         if not isinstance(blob.get("entries"), dict):
             raise VaultError("vault payload: entries must be an object")
+        if "sync_links" in blob:
+            _validate_sync_links(blob["sync_links"])
+        if "lock_mode" in blob and blob["lock_mode"] not in ("pin", "passphrase"):
+            raise VaultError("vault payload: bad lock_mode")
         for eid, entry in blob["entries"].items():
             _validate_entry(eid, entry)
         return blob, False
@@ -501,11 +547,16 @@ def _validate_blob(blob) -> dict:
         raise VaultError("vault payload: not an object")
     if blob.get("format") != VAULT_FORMAT:
         raise VaultError("vault payload: unsupported format")
-    if set(blob) != {"format", "entries"}:
+    keys = set(blob)
+    if not _BLOB_REQUIRED_FIELDS.issubset(keys) or not keys.issubset(_BLOB_REQUIRED_FIELDS | _BLOB_OPTIONAL_FIELDS):
         raise VaultError("vault payload: unexpected fields")
     entries = blob.get("entries")
     if not isinstance(entries, dict):
         raise VaultError("vault payload: entries must be an object")
+    if "sync_links" in blob:
+        _validate_sync_links(blob["sync_links"])
+    if "lock_mode" in blob and blob["lock_mode"] not in ("pin", "passphrase"):
+        raise VaultError("vault payload: bad lock_mode")
     for eid, entry in entries.items():
         _validate_entry(eid, entry)
     return blob
@@ -514,20 +565,30 @@ def _validate_blob(blob) -> dict:
 def _validate_cache(data) -> dict:
     if not isinstance(data, dict) or data.get("format") != VAULT_FORMAT:
         raise VaultError("metadata cache: unsupported format")
-    if set(data) != {"format", "entries"}:
+    if not {"format", "entries"}.issubset(set(data)) or not set(data).issubset({"format", "entries", "lock_mode"}):
         raise VaultError("metadata cache: unexpected fields")
+    if "lock_mode" in data and data["lock_mode"] not in ("pin", "passphrase"):
+        raise VaultError("metadata cache: bad lock_mode")
     entries = data.get("entries")
     if not isinstance(entries, list):
         raise VaultError("metadata cache: entries must be a list")
     ids = set()
     _CACHE_BASE_FIELDS = {"id", "kind", "description", "origins", "created", "updated"}
+    _CACHE_OPT_FIELDS = {"policy", "star", "trashed", "tags"}
     for entry in entries:
         if not isinstance(entry, dict):
             raise VaultError("metadata cache: entry must be an object")
-        if set(entry) not in (_CACHE_BASE_FIELDS, _CACHE_BASE_FIELDS | {"policy"}):
+        ekeys = set(entry)
+        if not _CACHE_BASE_FIELDS.issubset(ekeys) or not ekeys.issubset(_CACHE_BASE_FIELDS | _CACHE_OPT_FIELDS):
             raise VaultError("metadata cache: unexpected entry fields")
         if "policy" in entry and (not isinstance(entry["policy"], str) or entry["policy"] not in POLICIES):
             raise VaultError("metadata cache: bad entry policy")
+        if "star" in entry and not isinstance(entry["star"], bool):
+            raise VaultError("metadata cache: bad entry star")
+        if "trashed" in entry and not isinstance(entry["trashed"], bool):
+            raise VaultError("metadata cache: bad entry trashed")
+        if "tags" in entry and not isinstance(entry["tags"], str):
+            raise VaultError("metadata cache: bad entry tags")
         if not _valid_id(entry["id"]):
             raise VaultError("metadata cache: bad entry id")
         if entry["id"] in ids:
@@ -538,7 +599,7 @@ def _validate_cache(data) -> dict:
         if _clean_description(entry["description"]) != entry["description"]:
             raise VaultError("metadata cache: non-canonical description")
         _validate_origins_list(entry["origins"],
-                               allow_empty=(entry["kind"] == "secret"))
+                               allow_empty=(entry["kind"] in ("secret", "note")))
         for field in ("created", "updated"):
             if not isinstance(entry[field], str) or not entry[field]:
                 raise VaultError("metadata cache: bad timestamp")
@@ -546,7 +607,7 @@ def _validate_cache(data) -> dict:
 
 
 def _public_view(eid: str, entry: dict) -> dict:
-    return {
+    view = {
         "id": eid,
         "kind": entry["kind"],
         "policy": entry.get("policy") if entry.get("policy") in POLICIES else DEFAULT_POLICY,
@@ -555,6 +616,13 @@ def _public_view(eid: str, entry: dict) -> dict:
         "created": entry["created"],
         "updated": entry["updated"],
     }
+    if entry.get("star"):
+        view["star"] = True
+    if entry.get("trashed"):
+        view["trashed"] = True
+    if entry.get("tags"):
+        view["tags"] = str(entry["tags"])
+    return view
 
 
 def _write_all(fd: int, data: bytes) -> None:
@@ -640,7 +708,41 @@ class PasswordVault:
         self._last_access = 0.0
         self._state_lock = threading.RLock()
         self._timer = None
+        self._autolock_override: int | None = None
+        self._lock_mode: str | None = None
         self.cache_warning = False
+
+    def _effective_autolock(self) -> int:
+        if self._autolock_override is not None:
+            return self._autolock_override
+        return AUTOLOCK_SECONDS
+
+    @property
+    def autolock_seconds(self) -> int:
+        return self._effective_autolock()
+
+    @_serialized
+    def set_autolock_seconds(self, seconds: int) -> None:
+        """Configure idle auto-lock seconds (0 = lock only on close)."""
+        secs = int(seconds)
+        if secs < 0:
+            raise VaultError("autolock seconds must be >= 0")
+        self._autolock_override = secs
+        if self._key is not None:
+            self._touch()
+
+    def lock_mode(self) -> str:
+        """Return 'pin' if vault uses a 6-digit PIN, else 'passphrase'."""
+        if self._lock_mode in ("pin", "passphrase"):
+            return self._lock_mode
+        try:
+            with open(self._meta_path, "rb") as fh:
+                data = json.loads(fh.read().decode("utf-8"))
+            if isinstance(data, dict) and data.get("lock_mode") in ("pin", "passphrase"):
+                return data["lock_mode"]
+        except (OSError, ValueError):
+            pass
+        return "passphrase"
 
     # ── state ──────────────────────────────────────────────────────────
 
@@ -649,7 +751,8 @@ class PasswordVault:
 
     @_serialized
     def is_unlocked(self) -> bool:
-        if self._key is not None and time.monotonic() - self._last_access >= AUTOLOCK_SECONDS:
+        limit = self._effective_autolock()
+        if self._key is not None and limit > 0 and time.monotonic() - self._last_access >= limit:
             self.lock()
         return self._key is not None
 
@@ -658,7 +761,10 @@ class PasswordVault:
         """Seconds left until auto-lock without extending the idle timer."""
         if not self.is_unlocked():
             return 0.0
-        return max(0.0, AUTOLOCK_SECONDS - (time.monotonic() - self._last_access))
+        limit = self._effective_autolock()
+        if limit <= 0:
+            return 0.0
+        return max(0.0, limit - (time.monotonic() - self._last_access))
 
     def has_legacy_vault(self) -> bool:
         """True if this account-isolated vault does not exist yet, while a legacy root vault does."""
@@ -715,6 +821,10 @@ class PasswordVault:
         self._last_access = time.monotonic()
         if self._timer is not None:
             self._timer.cancel()
+            self._timer = None
+        limit = self._effective_autolock()
+        if limit <= 0:
+            return
         owner = weakref.ref(self)
 
         def expire():
@@ -724,7 +834,7 @@ class PasswordVault:
                     if vault._timer is timer:
                         vault.lock()
 
-        timer = threading.Timer(AUTOLOCK_SECONDS, expire)
+        timer = threading.Timer(limit, expire)
         timer.daemon = True
         timer.name = "password-vault-autolock"
         self._timer = timer
@@ -763,6 +873,8 @@ class PasswordVault:
             "entries": [_public_view(eid, entry)
                         for eid, entry in blob["entries"].items()],
         }
+        if blob.get("lock_mode") in ("pin", "passphrase"):
+            cache["lock_mode"] = blob["lock_mode"]
         _atomic_write(self._meta_path, json.dumps(cache, indent=2).encode("utf-8"))
 
     def _refresh_cache(self, blob: dict) -> None:
@@ -794,11 +906,16 @@ class PasswordVault:
             kdf = _new_kdf()
             salt = base64.b64decode(kdf["salt"], validate=True)
             key = _derive_key(passphrase, salt, kdf["n"], kdf["r"], kdf["p"], kdf["dklen"])
-            blob = {"format": VAULT_FORMAT, "entries": {}}
+            blob = {
+                "format": VAULT_FORMAT,
+                "entries": {},
+                "lock_mode": "pin" if is_valid_pin(passphrase) else "passphrase",
+            }
             _atomic_write(self._blob_path, _serialize_vault(kdf, key, blob))
             self._refresh_cache(blob)
         self._kdf = kdf
         self._key = key
+        self._lock_mode = blob["lock_mode"]
         self._touch()
 
     @_serialized
@@ -827,6 +944,7 @@ class PasswordVault:
             self._refresh_cache(blob)
         self._kdf = kdf
         self._key = key
+        self._lock_mode = blob.get("lock_mode") or ("pin" if is_valid_pin(passphrase) else "passphrase")
         self._touch()
         return True
 
@@ -847,11 +965,13 @@ class PasswordVault:
             new_salt = base64.b64decode(new_kdf["salt"], validate=True)
             new_key = _derive_key(new_passphrase, new_salt,
                                   new_kdf["n"], new_kdf["r"], new_kdf["p"], new_kdf["dklen"])
+            blob["lock_mode"] = "pin" if is_valid_pin(new_passphrase) else "passphrase"
             _atomic_write(self._blob_path, _serialize_vault(new_kdf, new_key, blob))
             # Commit key state immediately with the authoritative vault. A
             # disposable cache write failure must not leave us using the old key.
             self._kdf = new_kdf
             self._key = new_key
+            self._lock_mode = blob["lock_mode"]
             self._touch()
             self._refresh_cache(blob)
         self._kdf = new_kdf
@@ -877,16 +997,19 @@ class PasswordVault:
             _atomic_write(self._blob_path, _serialize_vault(kdf, self._key, blob))
             self._refresh_cache(blob)
 
-    def add_entry(self, description, origins, username=None, password=None,
+    def add_entry(self, description, origins=None, username=None, password=None,
                   notes="", *, kind="login", secret=None,
-                  policy=DEFAULT_POLICY) -> str:
+                  policy=DEFAULT_POLICY, star: bool = False,
+                  tags: str = "") -> str:
         """Add an entry. kind="login" keeps the classic shape (username +
         password + required origins); kind="secret" stores one arbitrary
-        hidden value (API key, token, private key…) with optional origins.
+        hidden value (API key, token, private key…) with optional origins;
+        kind="note" stores an encrypted secure note with optional origins.
         The positional signature stays compatible with phase-1 callers.
         """
         description = _clean_description(description)
         notes = str(notes)
+        tags_str = str(tags or "")
         clean_policy = normalize_policy(policy)
         if kind == "login":
             if username is None or password is None:
@@ -901,6 +1024,9 @@ class PasswordVault:
             canon = _clean_origins(origins) if origins else []
             secret_value = str(secret)
             username = password = None
+        elif kind == "note":
+            canon = _clean_origins(origins) if origins else []
+            username = password = secret_value = None
         else:
             raise VaultError(f"unknown entry kind: {kind!r}")
         now = utc_now()
@@ -917,10 +1043,14 @@ class PasswordVault:
                 "description": description, "origins": canon,
                 "notes": notes, "created": now, "updated": now,
             }
+            if star:
+                entry["star"] = True
+            if tags_str:
+                entry["tags"] = tags_str
             if kind == "login":
                 entry["username"] = username
                 entry["password"] = password
-            else:
+            elif kind == "secret":
                 entry["secret"] = secret_value
             entries[eid] = entry
             result["id"] = eid
@@ -930,9 +1060,10 @@ class PasswordVault:
 
     def update_entry(self, entry_id, *, description=KEEP, origins=KEEP,
                      username=KEEP, password=KEEP, notes=KEEP,
-                     secret=KEEP, policy=KEEP) -> bool:
-        """Update fields of one entry. Kind is immutable: the login and
-        secret field sets differ, so changing shape means delete + re-add.
+                     secret=KEEP, policy=KEEP, star=KEEP,
+                     trashed=KEEP, tags=KEEP) -> bool:
+        """Update fields of one entry. Kind is immutable: the login, secret,
+        and note field sets differ, so changing shape means delete + re-add.
         """
         found = {}
 
@@ -952,7 +1083,7 @@ class PasswordVault:
             if origins is not KEEP:
                 if origins:
                     new["origins"] = _clean_origins(origins)
-                elif kind == "secret":
+                elif kind in ("secret", "note"):
                     new["origins"] = []
                 else:
                     raise VaultError("login entries need at least one origin")
@@ -972,12 +1103,48 @@ class PasswordVault:
                 new["secret"] = str(secret)
             if notes is not KEEP:
                 new["notes"] = str(notes)
+            if star is not KEEP:
+                new["star"] = bool(star)
+            if trashed is not KEEP:
+                new["trashed"] = bool(trashed)
+            if tags is not KEEP:
+                new["tags"] = str(tags or "")
             entry.update(new)
+            if not entry.get("star"):
+                entry.pop("star", None)
+            if not entry.get("trashed"):
+                entry.pop("trashed", None)
+            if not entry.get("tags"):
+                entry.pop("tags", None)
             entry["updated"] = utc_now()
             found["ok"] = True
 
         self._mutate(apply)
         return bool(found)
+
+    def trash_entry(self, entry_id: str) -> bool:
+        return self.update_entry(entry_id, trashed=True)
+
+    def restore_entry(self, entry_id: str) -> bool:
+        return self.update_entry(entry_id, trashed=False)
+
+    def toggle_star(self, entry_id: str) -> bool:
+        found = {}
+
+        def apply(blob):
+            entry = blob["entries"].get(entry_id)
+            if entry is None:
+                return
+            if entry.get("star"):
+                entry.pop("star", None)
+                found["star"] = False
+            else:
+                entry["star"] = True
+                found["star"] = True
+            entry["updated"] = utc_now()
+
+        self._mutate(apply)
+        return bool(found.get("star", False))
 
     def delete_entry(self, entry_id) -> bool:
         found = {}
@@ -992,16 +1159,12 @@ class PasswordVault:
     # ── reads ───────────────────────────────────────────────────────────
 
     @_serialized
-    def list_entries(self) -> list:
+    def list_entries(self, *, include_trashed: bool = False) -> list:
         """Public metadata only: id, description, origins, timestamps.
 
         Works while locked (reads the disposable cache). Never contains
-        usernames, passwords, or notes.
+        usernames, passwords, or notes. Trashed entries are hidden by default.
         """
-        # Check before touching the lock file: on a machine with no vault
-        # the directory itself does not exist, and os.open(O_CREAT) cannot
-        # create parents. Missing vault must surface as VaultNotInitialized,
-        # never as FileNotFoundError.
         if not os.path.isfile(self._blob_path):
             raise VaultNotInitialized("no vault exists yet")
         with _FileLock(self._lock_path, exclusive=False):
@@ -1012,8 +1175,10 @@ class PasswordVault:
                 blob, _ = self._decrypt_current(kdf, nonce, ciphertext)
                 # Read the source of truth without extending the unlock timer:
                 # automatic UI refreshes are not user activity.
-                return [_public_view(eid, entry)
-                        for eid, entry in blob["entries"].items()]
+                views = [_public_view(eid, entry)
+                         for eid, entry in blob["entries"].items()]
+                return views if include_trashed else [
+                    v for v in views if not v.get("trashed")]
             if self.cache_warning:
                 raise VaultError("metadata cache unavailable; unlock to read entries")
             try:
@@ -1027,6 +1192,8 @@ class PasswordVault:
             raise VaultError("metadata cache is not valid JSON")
         out = []
         for entry in _validate_cache(cache)["entries"]:
+            if not include_trashed and entry.get("trashed"):
+                continue
             item = dict(entry)
             item.setdefault("policy", DEFAULT_POLICY)
             out.append(item)
@@ -1199,5 +1366,73 @@ class PasswordVault:
         if entry["kind"] == "login":
             return {"kind": "login", "username": entry["username"],
                     "password": entry["password"], "notes": entry["notes"]}
+        if entry["kind"] == "note":
+            return {"kind": "note", "notes": entry["notes"]}
         return {"kind": "secret", "secret": entry["secret"],
                 "notes": entry["notes"]}
+
+    # ── cloud sync snapshot & cross-product backup ──────────────────────
+
+    @_serialized
+    def get_sync_snapshot(self) -> dict:
+        """Return decrypted local entries + sync_links for 3-way cloud sync."""
+        self._require_unlocked()
+        with _FileLock(self._lock_path, exclusive=False):
+            kdf, nonce, ciphertext = _split_vault_file(self._read_raw())
+            blob, _ = self._decrypt_current(kdf, nonce, ciphertext)
+        entries = []
+        for eid, entry in blob["entries"].items():
+            if entry.get("trashed"):
+                continue
+            entries.append({"id": eid, **dict(entry)})
+        links = {k: dict(v) for k, v in (blob.get("sync_links") or {}).items()}
+        return {"entries": entries, "links": links}
+
+    @_serialized
+    def apply_sync_result(self, entries: list[dict], links: dict) -> None:
+        """Atomically persist merged entries and sync_links from cloud sync."""
+        def apply(blob):
+            existing_trashed = {
+                eid: dict(e) for eid, e in blob["entries"].items()
+                if e.get("trashed")
+            }
+            new_entries: dict[str, dict] = {}
+            now = utc_now()
+            for item in entries:
+                eid = item.get("id") or ("cred_" + secrets.token_hex(6))
+                if not _valid_id(eid):
+                    eid = "cred_" + secrets.token_hex(6)
+                while eid in new_entries:
+                    eid = "cred_" + secrets.token_hex(6)
+                kind = item["kind"]
+                rec = {
+                    "kind": kind,
+                    "policy": normalize_policy(item.get("policy")),
+                    "description": _clean_description(item["description"]),
+                    "origins": _clean_origins(item["origins"]) if item.get("origins") else [],
+                    "notes": str(item.get("notes") or ""),
+                    "created": str(item.get("created") or now),
+                    "updated": str(item.get("updated") or now),
+                }
+                if item.get("star"):
+                    rec["star"] = True
+                if item.get("tags"):
+                    rec["tags"] = str(item["tags"])
+                if kind == "login":
+                    rec["username"] = str(item.get("username") or "")
+                    rec["password"] = str(item.get("password") or "")
+                elif kind == "secret":
+                    rec["secret"] = str(item.get("secret") or "")
+                _validate_entry(eid, rec)
+                new_entries[eid] = rec
+            for eid, rec in existing_trashed.items():
+                if eid not in new_entries:
+                    new_entries[eid] = rec
+            _validate_sync_links(links)
+            blob["entries"] = new_entries
+            if links:
+                blob["sync_links"] = {k: dict(v) for k, v in links.items()}
+            else:
+                blob.pop("sync_links", None)
+
+        self._mutate(apply)

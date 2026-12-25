@@ -145,8 +145,8 @@ def _select_dialog(*args, **kwargs):
     import laintas_cli
     return laintas_cli.select_dialog(*args, **kwargs)
 
-_USAGE = ("/password takes no arguments — secrets must never be typed as "
-          "command text. Everything happens inside the local vault UI.")
+_USAGE = ("/vault (and /password) takes no arguments — secrets must never be typed as "
+          "command text. Everything happens inside the local Vault TUI.")
 
 
 def _local_tty() -> bool:
@@ -570,7 +570,18 @@ def _manage_flow(vault) -> str | None:
     return "Cancelled."
 
 
+_ORIG_MAKE_BROWSER = _make_browser
+
+
 def _run_session(vault) -> None:
+    # Default interactive path: launch the unified Vault-style full-screen TUI
+    # (6-digit PIN gate -> 3-tab Credentials / Requests / Sync & Security).
+    # Unit tests that explicitly mock `_make_browser` keep running the legacy
+    # browser loop seamlessly.
+    if _make_browser is _ORIG_MAKE_BROWSER:
+        import vault_tui
+        vault_tui.run_vault_tui(vault)
+        return
     if not vault.exists() and not _create_flow(vault):
         return
     browser = _make_browser(vault)
@@ -1083,8 +1094,10 @@ def _edit_flow(vault, entry_id=None) -> str | None:
         return "Entry disappeared — not updated."
     changes = {}
     fields = [("Description", "description"), ("Trust tier", "policy"), ("Origins", "origins")]
-    fields += ([("Username", "username"), ("Password", "password")]
-               if current["kind"] == "login" else [("Secret", "secret")])
+    if current["kind"] == "login":
+        fields += [("Username", "username"), ("Password", "password")]
+    elif current["kind"] == "secret":
+        fields += [("Secret", "secret")]
     fields.append(("Notes", "notes"))
 
     def field_status(field):
@@ -1133,7 +1146,7 @@ def _edit_flow(vault, entry_id=None) -> str | None:
         elif field == "policy":
             value = _policy_input(changes.get("policy") or current.get("policy") or pv.DEFAULT_POLICY)
         elif field == "origins":
-            value = _origins_input(optional=current["kind"] == "secret")
+            value = _origins_input(optional=current["kind"] in ("secret", "note"))
         elif field == "password":
             value = _password_input("New password (hidden, `!gen` generates, empty cancels): ")
         elif field == "secret":

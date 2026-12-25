@@ -26,7 +26,10 @@ Like .laintas/commands.py, the Python hooks file is mtime-cached for zero-restar
 
 from __future__ import annotations
 
+import ast
+import functools
 import json
+import operator
 import os
 import re
 import shlex
@@ -49,52 +52,70 @@ PYTHON_HOOKS_PATH = paths.account_path("PYTHON_HOOKS_FILE")
 # ── Module-level cache ────────────────────────────────────────────────────
 _hooks_config: list[dict] | None = None
 _hooks_config_mtime: float = 0.0
+_hooks_config_cache_key: tuple | None = None
 _python_hooks: dict | None = None
 _python_hooks_mtime: float = 0.0
+_python_hooks_cache_key: tuple | None = None
 _python_hooks_lock = threading.Lock()
 _lock = threading.RLock()
 
 
-def _load_config(force: bool = False) -> list[dict]:
-    """Load hooks config from disk, mtime-cached."""
-    global _hooks_config, _hooks_config_mtime
-    with _lock:
-        if not force and CONFIG_PATH.exists():
-            try:
-                mtime = CONFIG_PATH.stat().st_mtime
-                if _hooks_config is not None and mtime == _hooks_config_mtime:
-                    return _hooks_config
-                _hooks_config_mtime = mtime
-            except OSError:
-                pass
+def _stat_key(path) -> tuple | None:
+    """Identity of a file for cache validation; None when it is missing."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ("error",)
+    return (st.st_mtime_ns, st.st_size, st.st_ino)
 
-        if not CONFIG_PATH.exists():
+
+def _load_config(force: bool = False) -> list[dict]:
+    """Load hooks config from disk, cached by config + trust file identity."""
+    global _hooks_config, _hooks_config_mtime, _hooks_config_cache_key
+    with _lock:
+        config_key = _stat_key(CONFIG_PATH)
+        if config_key is None:
             _write_default_config()
             _hooks_config = []
+            _hooks_config_cache_key = None
+            return _hooks_config
+
+        cache_key = (str(CONFIG_PATH), config_key, trust_store.trust_file_sig())
+        if not force and _hooks_config is not None and cache_key == _hooks_config_cache_key:
             return _hooks_config
 
         if not paths.ensure_private_file(CONFIG_PATH):
             _hooks_config = []
+            _hooks_config_cache_key = cache_key
             return _hooks_config
 
         try:
             with open(CONFIG_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
-                _hooks_config = data.get("hooks", [])
+                loaded = data.get("hooks", [])
             elif isinstance(data, list):
-                _hooks_config = data
+                loaded = data
             else:
-                _hooks_config = []
+                loaded = []
+            if not isinstance(loaded, list):
+                loaded = []
+            # Any enabled hook (including condition-only entries) requires trust
+            # approval so untrusted configs cannot run expressions or processes.
             if any(isinstance(hook, dict) and hook.get("enabled", True)
-                   and (hook.get("argv") or hook.get("command") or hook.get("exec"))
-                   for hook in _hooks_config):
+                   for hook in loaded):
                 trust = trust_store.extension_status(
                     "hooks", "config", CONFIG_PATH)
                 if not trust.get("trusted"):
-                    _hooks_config = []
+                    loaded = []
+            _hooks_config = loaded
+            _hooks_config_cache_key = (
+                str(CONFIG_PATH), _stat_key(CONFIG_PATH), trust_store.trust_file_sig())
         except (OSError, json.JSONDecodeError):
             _hooks_config = []
+            _hooks_config_cache_key = None
         return _hooks_config
 
 
@@ -134,24 +155,35 @@ def _write_default_config() -> None:
 
 def _load_python_hooks() -> dict:
     """Load ~/.laintas/hooks.py dynamically. mtime-cached."""
-    global _python_hooks, _python_hooks_mtime
+    global _python_hooks, _python_hooks_cache_key
     with _python_hooks_lock:
-        if not PYTHON_HOOKS_PATH.exists():
+        hooks_key = _stat_key(PYTHON_HOOKS_PATH)
+        if hooks_key is None:
+            _python_hooks = None
+            _python_hooks_cache_key = None
             return {}
+        # The cache check runs BEFORE ensure_private_file() and the trust
+        # lookup: both files' identities are in the key, so a change to the
+        # hooks file or to the trust file re-runs the full check below —
+        # including a trust revocation, which must take effect immediately.
+        cache_key = (str(PYTHON_HOOKS_PATH), hooks_key,
+                     trust_store.trust_file_sig())
+        if _python_hooks is not None and cache_key == _python_hooks_cache_key:
+            return _python_hooks
+
         if not paths.ensure_private_file(PYTHON_HOOKS_PATH):
             return {}
 
         trust = trust_store.extension_status(
             "hooks", "python", PYTHON_HOOKS_PATH)
         if not trust.get("trusted"):
+            # Cache the untrusted result under the same key: it is only
+            # reused while neither the hooks file nor the trust file moved.
+            _python_hooks = {}
+            _python_hooks_cache_key = cache_key
             return {}
 
         try:
-            mtime = PYTHON_HOOKS_PATH.stat().st_mtime
-            if _python_hooks is not None and mtime == _python_hooks_mtime:
-                return _python_hooks
-            _python_hooks_mtime = mtime
-
             with open(PYTHON_HOOKS_PATH, "r", encoding="utf-8") as f:
                 src = f.read()
             ns: dict = {}
@@ -166,32 +198,150 @@ def _load_python_hooks() -> dict:
                     hooks[hook_name] = fn
 
             _python_hooks = hooks
+            _python_hooks_cache_key = cache_key
             return hooks
         except Exception:
             return {}
 
 
-def _eval_condition(condition: str, ctx: dict) -> bool:
-    """Evaluate a simple condition expression against the context.
+_SAFE_CONDITION_FUNCS: dict[str, Callable] = {
+    "len": len,
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+}
 
-    Supports: ==, !=, >, <, >=, <=, 'in', 'not in', 'contains', boolean vars.
-    Uses the context dict as the namespace.
+_SAFE_CONDITION_TYPES: dict[str, type] = {
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+}
+
+_CMP_OPS: dict[type[ast.cmpop], Callable[[Any, Any], bool]] = {
+    ast.Eq: operator.eq,
+    ast.NotEq: operator.ne,
+    ast.Lt: operator.lt,
+    ast.LtE: operator.le,
+    ast.Gt: operator.gt,
+    ast.GtE: operator.ge,
+    ast.In: lambda a, b: a in b,
+    ast.NotIn: lambda a, b: a not in b,
+    ast.Is: operator.is_,
+    ast.IsNot: operator.is_not,
+}
+
+_UNARY_OPS: dict[type[ast.unaryop], Callable[[Any], Any]] = {
+    ast.Not: operator.not_,
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+
+@functools.lru_cache(maxsize=64)
+def _parse_condition(condition: str) -> ast.Expression:
+    """Parse a hook condition into a validated AST once."""
+    if len(condition) > 512:
+        raise ValueError("condition too long")
+    return ast.parse(condition, mode="eval")
+
+
+def _eval_ast_node(node: ast.AST, ns: dict[str, Any], depth: int = 0) -> Any:
+    """Pure-AST evaluator with zero attribute access or arbitrary callables."""
+    if depth > 32:
+        raise ValueError("condition too deeply nested")
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, ns, depth + 1)
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, (str, int, float, bool, type(None))):
+            return node.value
+        raise ValueError("unsupported constant type")
+    if isinstance(node, ast.Name):
+        if node.id in ns:
+            return ns[node.id]
+        raise KeyError(node.id)
+    if isinstance(node, ast.BoolOp):
+        if isinstance(node.op, ast.And):
+            val: Any = True
+            for item in node.values:
+                val = _eval_ast_node(item, ns, depth + 1)
+                if not val:
+                    return val
+            return val
+        if isinstance(node.op, ast.Or):
+            val = False
+            for item in node.values:
+                val = _eval_ast_node(item, ns, depth + 1)
+                if val:
+                    return val
+            return val
+        raise ValueError("unsupported boolean op")
+    if isinstance(node, ast.UnaryOp):
+        op = _UNARY_OPS.get(type(node.op))
+        if op is None:
+            raise ValueError("unsupported unary op")
+        return op(_eval_ast_node(node.operand, ns, depth + 1))
+    if isinstance(node, ast.Compare):
+        left = _eval_ast_node(node.left, ns, depth + 1)
+        for op_node, comp in zip(node.ops, node.comparators):
+            fn = _CMP_OPS.get(type(op_node))
+            if fn is None:
+                raise ValueError("unsupported comparison op")
+            right = _eval_ast_node(comp, ns, depth + 1)
+            if not fn(left, right):
+                return False
+            left = right
+        return True
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        vals = [_eval_ast_node(elt, ns, depth + 1) for elt in node.elts]
+        if isinstance(node, ast.Tuple):
+            return tuple(vals)
+        if isinstance(node, ast.Set):
+            return set(vals)
+        return vals
+    if isinstance(node, ast.Call):
+        if not isinstance(node.func, ast.Name) or node.keywords:
+            raise ValueError("unsupported call")
+        fname = node.func.id
+        if fname == "isinstance" and len(node.args) == 2:
+            target = _eval_ast_node(node.args[0], ns, depth + 1)
+            t_node = node.args[1]
+            if isinstance(t_node, ast.Name) and t_node.id in _SAFE_CONDITION_TYPES:
+                return isinstance(target, _SAFE_CONDITION_TYPES[t_node.id])
+            if isinstance(t_node, ast.Tuple) and all(
+                isinstance(e, ast.Name) and e.id in _SAFE_CONDITION_TYPES
+                for e in t_node.elts
+            ):
+                return isinstance(
+                    target, tuple(_SAFE_CONDITION_TYPES[e.id] for e in t_node.elts))
+            raise ValueError("unsupported isinstance target")
+        fn = _SAFE_CONDITION_FUNCS.get(fname)
+        if fn is None or len(node.args) != 1:
+            raise ValueError("unsupported call")
+        return fn(_eval_ast_node(node.args[0], ns, depth + 1))
+    raise ValueError(f"disallowed AST node: {type(node).__name__}")
+
+
+def _eval_condition(condition: str, ctx: dict) -> bool:
+    """Evaluate a simple condition expression against the context without eval().
+
+    Supports: ==, !=, >, <, >=, <=, 'in', 'not in', 'and', 'or', 'not',
+    safe scalar conversions (len/str/int/float/bool/isinstance), and context vars.
     """
     if not condition:
         return True
 
-    # Allow simple Python expressions in a safe namespace
-    safe_ns = {k: v for k, v in ctx.items()
-               if isinstance(v, (str, int, float, bool, type(None)))}
-    safe_ns["__builtins__"] = {
+    safe_ns: dict[str, Any] = {
         "True": True, "False": False, "None": None,
-        "len": len, "str": str, "int": int, "float": float, "bool": bool,
-        "isinstance": isinstance,
     }
+    for k, v in ctx.items():
+        if isinstance(v, (str, int, float, bool, type(None))):
+            safe_ns[k] = v
 
     try:
-        result = eval(condition, {"__builtins__": safe_ns["__builtins__"]}, safe_ns)
-        return bool(result)
+        tree = _parse_condition(condition)
+        return bool(_eval_ast_node(tree, safe_ns))
     except Exception:
         return False
 
@@ -292,9 +442,11 @@ def trigger(hook_type: str, ctx: dict = None) -> tuple[bool, list[str]]:
 
 def reload() -> dict:
     """Force-reload hooks config and Python hooks. Returns status info."""
-    global _hooks_config, _python_hooks
+    global _hooks_config, _hooks_config_cache_key, _python_hooks, _python_hooks_cache_key
     _hooks_config = None
+    _hooks_config_cache_key = None
     _python_hooks = None
+    _python_hooks_cache_key = None
     config = _load_config(force=True)
     py = _load_python_hooks()
     return {

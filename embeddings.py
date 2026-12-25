@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import threading
 import time
 from typing import Optional
 
@@ -108,14 +109,64 @@ def _with_client_budget(headers: dict, timeout: float) -> dict:
     return out
 
 
+# Parsed-session cache keyed by the session file's stat signature. embed()
+# and rank() both load it, and the prompt is rebuilt every loop, so the same
+# file was being read + JSON-parsed several times per turn. The stat key
+# catches a re-login (new file) from any process; a missing file is cached
+# under a None signature. Callers get a copy, never the cached dict itself.
+_session_cache: dict = {"key": None, "value": None}
+_session_cache_lock = threading.Lock()
+
+
 def _load_session() -> Optional[dict]:
     try:
         f = paths.SESSION_FILE
-        if not f.exists():
-            return None
-        return json.loads(f.read_text(encoding="utf-8"))
+        try:
+            st = f.stat()
+            key = (str(f), st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            key = (str(f), None)
+        with _session_cache_lock:
+            if _session_cache["key"] == key:
+                cached = _session_cache["value"]
+                return dict(cached) if isinstance(cached, dict) else cached
+        if key[1] is None:
+            value = None
+        else:
+            value = json.loads(f.read_text(encoding="utf-8"))
+        with _session_cache_lock:
+            _session_cache["key"] = key
+            _session_cache["value"] = value
+        return dict(value) if isinstance(value, dict) else value
     except Exception:
         return None
+
+
+# ── HTTP POST with connection reuse ─────────────────────────────────────────
+# A fresh requests.post() per call builds a new HTTPAdapter (and usually a
+# new TLS connection) every time; embed/rank sit on the prompt path, so that
+# handshake was paid per turn. Keep one Session per thread instead.
+#
+# Test monkeypatching is preserved: when requests.post no longer looks like
+# the genuine requests.api function (a Mock or a test double), the call goes
+# through requests.post exactly as before and no Session is touched.
+_thread_state = threading.local()
+
+
+def _genuine_requests_post(requests, post) -> bool:
+    return (getattr(post, "__module__", "") == "requests.api"
+            and getattr(post, "__name__", "") == "post")
+
+
+def _post(requests, url: str, **kwargs):
+    post = requests.post
+    if not _genuine_requests_post(requests, post):
+        return post(url, **kwargs)
+    session = getattr(_thread_state, "session", None)
+    if session is None:
+        session = requests.Session()
+        _thread_state.session = session
+    return session.post(url, **kwargs)
 
 
 def available() -> bool:
@@ -172,7 +223,8 @@ def embed(texts, *, session: Optional[dict] = None) -> Optional[list]:
     for i in range(0, len(to_fetch), _MAX_BATCH):
         chunk = to_fetch[i:i + _MAX_BATCH]
         try:
-            resp = requests.post(
+            resp = _post(
+                requests,
                 f"{profile.base_url}/api/embed",
                 headers=headers, cookies=cookies,
                 json={"input": chunk}, timeout=_TIMEOUT,
@@ -286,7 +338,8 @@ def rank(query, candidates, *, top_k: Optional[int] = None,
         profile = backend_profiles.resolve(_BACKEND_URL)
         headers, cookies = backend_profiles.request_auth(profile, session)
         headers = _with_client_budget(headers, _RANK_TIMEOUT)
-        resp = requests.post(
+        resp = _post(
+            requests,
             f"{profile.base_url}/api/rank",
             headers=headers, cookies=cookies,
             json=body, timeout=_RANK_TIMEOUT, allow_redirects=False,

@@ -904,11 +904,77 @@ def _request_existing_shutdown(host: str, port: int) -> bool:
     return status == 200
 
 
+_MAX_BODY_BYTES = 2 * 1024 * 1024
+_SESSION_COOKIE = "laintas_com_token"
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "com/1.1"
 
     def log_message(self, fmt, *args):
         sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+    def _allowed_hosts(self) -> set[str]:
+        hosts = {"127.0.0.1", "localhost", "::1", "[::1]"}
+        if HOST and HOST not in ("0.0.0.0", "::"):
+            hosts.add(HOST.lower())
+        return hosts
+
+    def _server_port(self) -> int:
+        try:
+            return int(self.server.server_address[1])
+        except Exception:
+            return int(PORT)
+
+    def _trusted_host(self) -> bool:
+        raw_host = (self.headers.get("Host") or "").strip().lower()
+        if not raw_host:
+            return True
+        if raw_host.startswith("["):
+            host = raw_host.split("]", 1)[0] + "]"
+        else:
+            host = raw_host.split(":", 1)[0]
+        if host in self._allowed_hosts():
+            return True
+        self._json(421, {"error": "host not allowed"})
+        return False
+
+    def _same_origin(self) -> bool:
+        site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if site in ("same-origin", "none"):
+            return True
+        if site in ("cross-site", "same-site"):
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if not origin:
+            return True
+        try:
+            parsed = urlparse(origin)
+        except ValueError:
+            return False
+        host = (parsed.hostname or "").lower()
+        if host not in self._allowed_hosts():
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return port == self._server_port()
+
+    def _cookie(self, name: str) -> str:
+        raw = self.headers.get("Cookie") or ""
+        for part in raw.split(";"):
+            key, _, value = part.strip().partition("=")
+            if key == name:
+                return value
+        return ""
+
+    def _authorized_post(self) -> bool:
+        if not _control_token:
+            return True
+        header = self.headers.get("Authorization") or ""
+        if header.startswith("token ") and secrets.compare_digest(header[6:].strip(), _control_token):
+            return True
+        if secrets.compare_digest(self._cookie(_SESSION_COOKIE), _control_token):
+            return True
+        return False
 
     def _json(self, status: int, body) -> None:
         raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -924,7 +990,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
             return {}
-        if length <= 0:
+        if length <= 0 or length > _MAX_BODY_BYTES:
             return {}
         try:
             data = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -938,8 +1004,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self) -> None:
+        if not self._trusted_host():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
+        if path.startswith("/api/") and not self._same_origin():
+            return self._json(403, {"error": "cross-site request refused"})
         if path == "/api/health":
             app = app_bridge_config()
             host = host_bridge_config()
@@ -1003,8 +1073,23 @@ class Handler(BaseHTTPRequestHandler):
         return self._static(path)
 
     def do_POST(self) -> None:
+        if not self._trusted_host():
+            return
+        if not self._same_origin():
+            return self._json(403, {"error": "cross-site request refused"})
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return self._json(415, {"error": "Content-Type must be application/json"})
         parsed = urlparse(self.path)
         path = parsed.path
+        if path != "/api/control/shutdown" and not self._authorized_post():
+            return self._json(403, {"error": "unauthorized"})
+        try:
+            raw_len = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            raw_len = 0
+        if raw_len > _MAX_BODY_BYTES:
+            return self._json(413, {"error": "request body too large"})
         body = self._read_json()
         if path == "/api/chat":
             message = body.get("message")
@@ -1178,9 +1263,10 @@ class Handler(BaseHTTPRequestHandler):
         style, state = parts
         if style not in (PRESETS.get("styles") or []) or state not in ("idle", "working", "success"):
             return self._json(404, {"error": "not found"})
+        preset_root = PRESET_DIR.resolve()
         for ext, mime in ((".png", "image/png"), (".svg", "image/svg+xml")):
             path = (PRESET_DIR / style / f"{state}{ext}").resolve()
-            if str(path).startswith(str(PRESET_DIR.resolve())) and path.is_file():
+            if path.is_relative_to(preset_root) and path.is_file():
                 data = path.read_bytes()
                 self.send_response(200)
                 self.send_header("Content-Type", mime)
@@ -1196,14 +1282,19 @@ class Handler(BaseHTTPRequestHandler):
             self._json(404, {"error": "not found"})
             return
         relative = path.lstrip("/")
+        static_root = STATIC.resolve()
         target = (STATIC / relative).resolve()
-        if not str(target).startswith(str(STATIC.resolve())) or not target.is_file():
+        if not target.is_relative_to(static_root) or not target.is_file():
             self._json(404, {"error": "not found"})
             return
         data = target.read_bytes()
         self.send_response(200)
         self.send_header("Content-Type", MIME.get(target.suffix.lower(), "application/octet-stream"))
         self.send_header("Cache-Control", "no-cache")
+        if _control_token and target.name == "index.html":
+            self.send_header(
+                "Set-Cookie",
+                f"{_SESSION_COOKIE}={_control_token}; Path=/; SameSite=Strict; HttpOnly")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

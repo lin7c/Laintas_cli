@@ -164,13 +164,18 @@ def _atomic_write_json_if_changed(
 
 
 def write_json_atomically(dest, serialized: SerializedJson) -> None:
-    """Write *serialized* to *dest* through a fsynced temp file and a rename."""
+    """Write *serialized* to *dest* through a fsynced 0o600 temp file and a rename."""
     tmp = dest.with_name(f".{dest.name}.{uuid.uuid4().hex}.tmp")
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             serialized.write_to(f)
             f.flush()
             os.fsync(f.fileno())
+        try:
+            os.chmod(str(tmp), 0o600)
+        except OSError:
+            pass
         os.replace(str(tmp), str(dest))
     finally:
         try:

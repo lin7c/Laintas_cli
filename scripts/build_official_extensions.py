@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT))
 from extension_manager import create_publication_archive, read_manifest  # noqa: E402
 
 
-OFFICIAL_NAMES = ("ai-pow", "blindpick", "canvas", "issues", "swebench", "whatsapp")
+OFFICIAL_NAMES = ("ai-pow", "ai-acc", "blindpick", "canvas", "issues", "project", "swebench", "whatsapp")
 
 
 def main() -> None:

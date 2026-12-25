@@ -55,6 +55,52 @@ def _rank_cache_put(key: tuple, result: list) -> None:
             _rank_cache.popitem(last=False)
 
 
+# rank_local() result cache, same discipline as _rank_cache: bounded, locked,
+# keyed by (task, catalog fingerprint, k). rank_local runs on the prompt path
+# every loop; without this it re-tokenized the whole catalog per rebuild.
+_local_rank_cache: "OrderedDict[tuple, list]" = OrderedDict()
+
+
+def _local_rank_cache_get(key: tuple):
+    with _rank_cache_lock:
+        if key not in _local_rank_cache:
+            return None
+        _local_rank_cache.move_to_end(key)
+        return list(_local_rank_cache[key])
+
+
+def _local_rank_cache_put(key: tuple, result: list) -> None:
+    with _rank_cache_lock:
+        _local_rank_cache[key] = list(result)
+        _local_rank_cache.move_to_end(key)
+        while len(_local_rank_cache) > _RANK_CACHE_MAX:
+            _local_rank_cache.popitem(last=False)
+
+
+# Per-text token sets, bounded LRU. The catalog texts are constant within a
+# run, so tokenizing them once instead of on every rank_local() call removes
+# the regex + alias scan from the prompt-rebuild hot path.
+_TOKENS_CACHE_MAX = 256
+_tokens_cache: "OrderedDict[str, frozenset]" = OrderedDict()
+_tokens_cache_lock = threading.Lock()
+
+
+def _tokens_cached(text: str) -> frozenset:
+    key = str(text or "")
+    with _tokens_cache_lock:
+        hit = _tokens_cache.get(key)
+        if hit is not None:
+            _tokens_cache.move_to_end(key)
+            return hit
+    result = frozenset(_tokens(key))
+    with _tokens_cache_lock:
+        _tokens_cache[key] = result
+        _tokens_cache.move_to_end(key)
+        while len(_tokens_cache) > _TOKENS_CACHE_MAX:
+            _tokens_cache.popitem(last=False)
+    return result
+
+
 def _skill_text(meta) -> str:
     name = getattr(meta, "name", "") or ""
     desc = getattr(meta, "description", "") or ""
@@ -100,12 +146,12 @@ def _tokens(text: str) -> set:
 
 def _local_lexical(task: str, items: list, k: int) -> list:
     """Offline fallback: token overlap. items: [(name, text)]."""
-    q = _tokens(task)
+    q = _tokens_cached(task)
     if not q:
         return []
     scored = []
     for name, text in items:
-        overlap = len(q & _tokens(text))
+        overlap = len(q & _tokens_cached(text))
         if overlap > 0:
             scored.append((name, float(overlap), "lexical"))
     scored.sort(key=lambda t: t[1], reverse=True)
@@ -166,8 +212,16 @@ def rank_local(task: str, *, k: int = 3) -> list:
         metas = skills.get_all_metadata()
     except Exception:
         return []
+    if not metas:
+        return []
     items = [(name, _skill_text(meta)) for name, meta in metas.items()]
-    return _local_lexical(q, items, k)
+    key = (q, _catalog_fingerprint(items), int(k))
+    _cached = _local_rank_cache_get(key)
+    if _cached is not None:
+        return _cached
+    result = _local_lexical(q, items, k)
+    _local_rank_cache_put(key, result)
+    return result
 
 
 def annotate_catalog(task: str, base_catalog: str, *,

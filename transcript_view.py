@@ -41,6 +41,17 @@ DIFF_TOOLS = ("fs.write", "fs.edit", "fs.multi_edit")
 _EXTRA_KEYS = ("completed", "status", "count", "error", "via")
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*\x07")
+_WS_RE = re.compile(r"\s+")
+_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+# Hoisted: these used to be imported inside cell_len() on every call, and
+# cell_len() is called per character on render paths.
+try:
+    from rich.cells import cell_len as _rich_cell_len
+    from rich.cells import get_character_cell_size as _char_cell_size
+except Exception:  # pragma: no cover - rich is a hard dependency in practice
+    _rich_cell_len = None
+    _char_cell_size = None
 
 
 def strip_ansi(text: str) -> str:
@@ -52,17 +63,38 @@ def strip_ansi(text: str) -> str:
 
 def cell_len(value: str) -> int:
     """Return terminal display-cell width (CJK/emoji aware)."""
-    try:
-        from rich.cells import cell_len as _cell_len
-        return _cell_len(str(value or ""))
-    except Exception:
-        return len(str(value or ""))
+    text = str(value or "")
+    # Printable ASCII is exactly one cell per character — the common case
+    # on every render path, and the only case this shortcut may take:
+    # control characters and ANSI bytes keep the exact rich behaviour.
+    if text.isascii() and text.isprintable():
+        return len(text)
+    if _rich_cell_len is not None:
+        try:
+            return _rich_cell_len(text)
+        except Exception:
+            return len(text)
+    return len(text)
 
 
 def crop_cells(value: str, width: int, *, middle: bool = False) -> str:
     """Crop plain text to exactly a display-cell budget without splitting glyphs."""
     value = str(value or "")
     width = max(0, int(width))
+    if value.isascii() and value.isprintable():
+        # One cell per character, so cropping is plain slicing.
+        if len(value) <= width:
+            return value
+        if width <= 0:
+            return ""
+        if width == 1:
+            return "…"
+        if not middle:
+            return value[:width - 1] + "…"
+        left_budget = (width - 1) // 2
+        right_budget = width - 1 - left_budget
+        tail = value[len(value) - right_budget:] if right_budget else ""
+        return value[:left_budget] + "…" + tail
     if cell_len(value) <= width:
         return value
     if width <= 0:
@@ -75,7 +107,10 @@ def crop_cells(value: str, width: int, *, middle: bool = False) -> str:
         kept = []
         used = 0
         for char in chars:
-            cells = max(0, cell_len(char))
+            if _char_cell_size is not None:
+                cells = max(0, _char_cell_size(char))
+            else:
+                cells = max(0, cell_len(char))
             if used + cells > budget:
                 break
             kept.append(char)
@@ -119,8 +154,8 @@ def compact_tool_line(display_name: str, hint: str, meta: str, width: int,
                       hint_middle: bool = True) -> tuple:
     """Fit a compact tool row, preserving status metadata before command prose."""
     name = str(display_name or "tool")
-    hint = re.sub(r"\s+", " ", str(hint or "")).strip()
-    meta = re.sub(r"\s+", " ", str(meta or "")).strip()
+    hint = _WS_RE.sub(" ", str(hint or "")).strip()
+    meta = _WS_RE.sub(" ", str(meta or "")).strip()
     fixed = 5 + cell_len(name) + (2 if hint else 0) + (2 if meta else 0)
     available = max(8, int(width or 80) - fixed)
     if meta:
@@ -249,7 +284,7 @@ def tool_meta(event: dict) -> str:
 
     def _cause() -> str:
         text = str(extra.get("error") or output or "").strip()
-        return re.sub(r"\s+", " ", text).replace("[", "\\[")
+        return _WS_RE.sub(" ", text).replace("[", "\\[")
 
     meta = ""
     if name == "terminal.send" and ok:
@@ -382,6 +417,29 @@ def bg_print(console, markup_text: str, width: int = 0) -> None:
         console.print(text, highlight=False)
 
 
+def _bg_print_group(console, markup_lines: list) -> None:
+    """Print several markup lines as one ``bg_print`` batch.
+
+    Each line still becomes its own padded, surface-styled Text (the exact
+    rendering ``bg_print`` produces), but the console sees a single print
+    call for the whole block instead of one per line.
+    """
+    from rich.console import Group
+    from rich.text import Text
+    width = console.width or 80
+    texts = []
+    for markup_text in markup_lines:
+        try:
+            text = Text.from_markup(markup_text)
+        except Exception:
+            text = Text(markup_text)
+        text.set_length(width)
+        text.stylize("surface")
+        texts.append(text)
+    with terminal_theme.authored_styles():
+        console.print(Group(*texts), highlight=False)
+
+
 def print_markdown(console, content: str, markdown_cls=None) -> bool:
     """Render Markdown, degrading to plain text instead of raising.
 
@@ -412,12 +470,11 @@ def emit_simple_diff(console, diff_text: str, depth: int = 0, cap: int = 30) -> 
     from rich.markup import escape
     if cap <= 0:
         cap = 30
-    hunk = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
     changed = []          # (style, mark, lineno, text)
     adds = dels = 0
     old_no = new_no = 0
     for line in str(diff_text).splitlines():
-        match = hunk.match(line)
+        match = _HUNK_RE.match(line)
         if match:
             old_no, new_no = int(match.group(1)), int(match.group(2))
             continue
@@ -437,26 +494,29 @@ def emit_simple_diff(console, diff_text: str, depth: int = 0, cap: int = 30) -> 
     total = len(changed)
     inner = "  " * depth + "  "
 
-    def _print_entry(style, mark, no, text):
+    def _entry_line(style, mark, no, text):
         if len(text) > 96:
             text = text[:95] + "…"
-        bg_print(console, f"{inner}[muted]{no:>4}[/muted] "
-                 f"[{style}]{mark}{escape(text)}[/{style}]")
+        return (f"{inner}[muted]{no:>4}[/muted] "
+                f"[{style}]{mark}{escape(text)}[/{style}]")
 
-    bg_print(console, f"{inner}[accent]▍[/accent] [success]+{adds}[/success] "
-                      f"[error]−{dels}[/error]")
+    lines = [f"{inner}[accent]▍[/accent] [success]+{adds}[/success] "
+             f"[error]−{dels}[/error]"]
     if total <= cap:
-        for style, mark, no, text in changed:
-            _print_entry(style, mark, no, text)
+        shown = changed
+        hidden = 0
     else:
         half = cap // 2
         hidden = total - cap
-        for style, mark, no, text in changed[:half]:
-            _print_entry(style, mark, no, text)
-        bg_print(console, f"{inner}     [muted]… {hidden} more change(s) "
-                          f"{symbols.BULLET} /detail on for full[/muted]")
+        shown = changed[:half]
+    for style, mark, no, text in shown:
+        lines.append(_entry_line(style, mark, no, text))
+    if hidden:
+        lines.append(f"{inner}     [muted]… {hidden} more change(s) "
+                     f"{symbols.BULLET} /detail on for full[/muted]")
         for style, mark, no, text in changed[-half:]:
-            _print_entry(style, mark, no, text)
+            lines.append(_entry_line(style, mark, no, text))
+    _bg_print_group(console, lines)
 
 
 class TranscriptRenderer:
@@ -602,7 +662,7 @@ class TranscriptRenderer:
         dropping it silently would make a replayed turn look emptier than the
         turn actually was."""
         from rich.markup import escape
-        first = re.sub(r"\s+", " ", content).strip()
+        first = _WS_RE.sub(" ", content).strip()
         self._plain(
             f"  [muted]{symbols.INFO} context {symbols.BULLET} "
             f"{escape(crop_cells(first, max(20, self._width - 16)))}[/muted]")
@@ -662,9 +722,10 @@ class TranscriptRenderer:
         fold_limit = self._fold_limit()
         output = str(event.get("content") or "")
         if name == "shell.exec" and output and fold_limit > 0:
-            lines = [ln for ln in strip_ansi(output).split("\n") if ln.strip()]
+            clean = strip_ansi(output)
+            lines = [ln for ln in clean.split("\n") if ln.strip()]
             if len(lines) > fold_limit:
-                for line in fold_lines(strip_ansi(output), fold_limit):
+                for line in fold_lines(clean, fold_limit):
                     self._emit(f"    [muted]{escape(line)}[/muted]")
         if event.get("diff"):
             self.diff(str(event["diff"]))

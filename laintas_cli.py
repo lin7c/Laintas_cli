@@ -1787,7 +1787,7 @@ import extension_runtime         # hot-loaded project extension runtime
 import workgraph                 # unified objective/plan/steps/workflow state
 import hooks as hooks_mod        # trusted Python hooks + argv hooks
 import backend_profiles          # backend trust domains + credential isolation
-import model_route               # /model route: backend-served vs. direct provider key
+import model_route               # /active: local model activation & direct provider calls
 import auto_routing              # /model routing: the auto model's preferences
 import trust_store               # workspace trust for executable customization
 import usage_tracker             # local AI token/cost accounting (/usage)
@@ -3909,16 +3909,18 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("/fg", "Return to the command detached from term0 with Ctrl+]", "Basics"),
     CommandSpec(
         "/messages", "Read notifications and startup notices", "Basics",
-        "/messages [list|read <n>|seen|dismiss <n>|clear|send <text>]",
+        "/messages [list|read <n>|seen|dismiss <n>|clear|receivers|send [--to NAME] <text>|reply <n> <text>]",
         aliases=("/msg",),
-        subcommands=("list", "read", "seen", "dismiss", "clear", "send"),
+        subcommands=("list", "read", "seen", "dismiss", "clear", "receivers", "send", "reply"),
         completion_descriptions=(
             ("list", "Print every message without marking any read"),
             ("read", "Print one message in full and mark it read"),
             ("seen", "Mark every message read"),
             ("dismiss", "Remove one message"),
             ("clear", "Remove every message"),
-            ("send", "Post a note to your own Laintas inbox"),
+            ("receivers", "List account receivers and instance IDs"),
+            ("reply", "Reply to the original MCP sender by message number"),
+            ("send", "Send to your inbox or --to NAME [--any | --instance ID] <text>"),
         ),
         help_text=(
             "Startup advisories - usage tips, the training-data opt-in, an "
@@ -3975,19 +3977,32 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             ("clean", "Prune stale rules whose target no longer exists"),
         )),
     CommandSpec(
-        "/password", "Open the local password vault", "Account & Session",
-        "/password",
+        "/vault", "Open Laintas Vault (local encrypted vault & cloud sync)", "Account & Session",
+        "/vault",
+        aliases=("/password",),
         help_text=(
-            "Opens a local interactive vault on this terminal. Entries are "
-            "either logins (username + password for an approved site) or "
-            "secrets (a single key/token in any format, multi-line supported). "
-            "Descriptions and approved origins are visible to the AI "
-            "assistant; usernames, passwords, secret values, and notes stay "
-            "encrypted and never enter the chat. Takes no arguments — secrets "
-            "must never be typed as command text. The AI can list entries "
-            "(password.list) and request a protected fill (password.fill); "
-            "fills require a trusted credential broker and fail closed when "
-            "none is deployed.")),
+            "Opens Laintas Vault on this local terminal with a 6-digit PIN lock "
+            "gate (legacy passphrase vaults supported via Tab) and a 3-tab TUI: "
+            "Credentials (logins, API keys, secure notes, stars, trash), Cloud "
+            "Vault MCP Requests, and Sync & Security (optional 3-way encrypted "
+            "sync with vault.laintas.com, auto-lock, PIN change, CSV import, and "
+            "encrypted backups). Takes no arguments — secrets never enter chat "
+            "history, terminal mirrors, or model context. Alias: /password.")),
+    CommandSpec(
+        "/active", "Manage activated provider API keys (Local & Cloud TUI)", "Account & Session",
+        "/active",
+        aliases=("/activate",),
+        help_text=(
+            "Opens the full-screen Laintas Activation TUI on this local terminal "
+            "with separate Local and Cloud modes (switch with Tab): Local manages "
+            "direct provider keys on this machine (integrating with /vault "
+            "encryption, $ENV_VAR, or local 0600 file; exposed as "
+            "local/<slug>/<model> in /model when Local activation is ON); Cloud "
+            "manages Laintas hosted keys at laintas.com/api/keys (sealed "
+            "AES-256-GCM by the gateway; exposed as key/<slug>/<model> across "
+            "all Laintas products when Cloud activation is ON). Takes no "
+            "arguments so keys never enter history, mirrors, or model context. "
+            "Alias: /activate.")),
     CommandSpec(
         "/training", "Manage training-data sharing (cloud) and capture (local)",
         "Account & Session",
@@ -4045,9 +4060,10 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "/extensions", "Install, manage, and publish community extensions",
         "Account & Session",
-        "/extensions [list|available [all|official|community]|search <keyword>|install <src>|publish <name>|remove <name>|trust <name>|untrust <name>|info <name>|create <name>|pack <name>]",
-        subcommands=("list", "available", "search", "install", "publish", "remove", "trust", "untrust", "info", "create", "pack"),
+        "/extensions [market|list|available [all|official|community]|search <keyword>|install <src>|publish <name>|remove <name>|trust <name>|untrust <name>|info <name>|create <name>|pack <name>]",
+        subcommands=("market", "list", "available", "search", "install", "publish", "remove", "trust", "untrust", "info", "create", "pack"),
         completion_descriptions=(
+            ("market", "Browse the extension catalog in the interactive browser"),
             ("list", "List installed extensions"),
             ("available", "Browse installable official and community extensions"),
             ("search", "Search the extension marketplace"),
@@ -4118,8 +4134,8 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "/app", "Run a registered application in its own sub-terminal with its own agent",
         "Agents & Terminals",
-        "/app [list|available [all|official|community]|search <keyword>|install <src>|remove <name>|start <name>|stop <name>|trust <name>|revoke <name>|log <name>]",
-        subcommands=("list", "available", "search", "install", "remove",
+        "/app [market|list|available [all|official|community]|search <keyword>|install <src>|remove <name>|start <name>|stop <name>|trust <name>|revoke <name>|log <name>]",
+        subcommands=("market", "list", "available", "search", "install", "remove",
                      "start", "stop", "trust", "revoke", "log"),
         completion_descriptions=(
             ("list", "List registered applications and their state"),
@@ -4164,7 +4180,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec(
         "/handoff", "Create a task checkpoint for the next account",
         "Agents & Terminals",
-        "/handoff [list|new <title>|accept <id>|show <id>|claim <id>|release <id>|note <id> <text>|close <id>|reopen <id>|sync [id]|send <helpwo|laintas-ai>|export <id> [file]|import <token|file>|remote|fetch <remote-path>]",
+        "/handoff [list|new <title>|accept <id>|show <id>|claim <id>|release <id>|note <id> <text>|close <id>|reopen <id>|sync [id]|send <receiver> [--any | --instance ID]|export <id> [file]|import <token|file>|remote|fetch <remote-path>]",
         subcommands=("list", "new", "show", "claim", "release", "note", "close",
                      "reopen", "sync", "send", "export", "import", "remote", "fetch", "accept"),
         completion_descriptions=(
@@ -4178,7 +4194,7 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
             ("close", "Mark it handed over and done"),
             ("reopen", "Undo a close"),
             ("sync", "Merge with the shared copy through Laintas storage"),
-            ("send", "Hand this conversation to Helpwow or Laintas AI as a context envelope"),
+            ("send", "Hand this conversation to a product or named MCP receiver"),
             ("export", "Render it as one string to send over any channel"),
             ("import", "Take a handoff somebody pasted or mailed you"),
             ("remote", "List handoffs other machines shared for this repository"),
@@ -4262,17 +4278,14 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     )),
     CommandSpec("/work", "Inspect or resume unified WorkGraph state", "Planning & Tasks", "/work [status|list|resume|history]", subcommands=("status", "list", "resume", "history")),
     CommandSpec("/workflow", "Run a multi-phase workflow", "Planning & Tasks", "/workflow {start|status|advance|approve|end|list}", subcommands=("start", "status", "advance", "approve", "end", "list")),
-    CommandSpec("/model", "Select the chat model: backend models or your own provider key", "Config & Tools", "/model [terminal|@agent] [id|reset] | aux [off|on|status|id|reset] | routing [everyday|complex <id|off>|candidates <id,…|all>|reset] | route [<route> [model] [window]|list] | add [provider] [key|$VAR] [model] [name] | remove <route>",
-        subcommands=("aux", "routing", "reset", "clear", "default", "route", "add", "remove"),
+    CommandSpec("/model", "Select the chat model (backend or activated via /active)", "Config & Tools", "/model [terminal|@agent] [id|reset] | aux [off|on|status|id|reset] | routing [everyday|complex <id|off>|candidates <id,…|all>|reset]",
+        subcommands=("aux", "routing", "reset", "clear", "default"),
         completion_descriptions=(
             ("aux", "Enable, disable or select the model for auxiliary AI calls"),
             ("routing", "Auto model: which models it may pick, and one for everyday or complex tasks"),
             ("reset", "Clear this terminal's model override (use gateway auto-routing)"),
             ("clear", "Clear this terminal's model override (use gateway auto-routing)"),
             ("default", "Clear this terminal's model override (use gateway auto-routing)"),
-            ("route", "Choose who serves the chat: the backend or your own provider key"),
-            ("add", "Add your own provider key as a direct model route"),
-            ("remove", "Delete a provider route and its stored key"),
         )),
     CommandSpec("/config", "View or set runtime configuration", "Config & Tools", "/config [<key>|<prefix> [<value>]|import <file>|export <file>|reset]"),
     CommandSpec("/web", "Inspect web search and fetch: engines, proxy, cookies, diagnostics",
@@ -4403,13 +4416,6 @@ def _cached_candidates(key: str, loader) -> list[tuple[str, str]]:
         rows = []
     _ARG_COMPLETION_CACHE[key] = (now, rows)
     return rows
-
-
-def _model_key_env_candidates() -> list[tuple[str, str]]:
-    """`$VAR` for environment variables that look like API keys (names only)."""
-    return [(f"${name}", "read the key from this environment variable")
-            for name in sorted(os.environ)
-            if re.search(r"(API_?KEY|_KEY)$", name)][:20]
 
 
 def _static_candidates(*pairs: tuple[str, str]):
@@ -4652,23 +4658,11 @@ _ARG_COMPLETIONS: dict[str, tuple] = {
         # Model ids are deliberately NOT completed here: the id list is a
         # network fetch and is already served by the interactive selector that
         # bare `/model` opens, so TAB only offers structural targets —
-        # terminals, the `aux` axis and `reset`.
+        # terminals, the `aux` axis, `routing` and `reset`.
         ((), _terminal_candidates(include_primary=True, stationed_only=True)),
         ((), _static_candidates(("aux", "Pick the compaction/critic/memory model"),
-                                ("route", "Who serves the chat: the backend or your key"),
-                                ("add", "Add your own provider key"),
-                                ("remove", "Delete a provider route and its key"))),
-        (("route",), _cached_provider("model_routes", lambda: [
-            (model_route.DEFAULT_ROUTE, "served by the backend (default)"),
-            *[(route.name, f"{route.spec.label} {symbols.BULLET} {route.model}")
-              for route in model_route.list_routes()],
-            ("list", "Routes and which one is active"),
-        ])),
-        (("remove",), _cached_provider("model_routes_rm", lambda: [
-            (route.name, route.base_url) for route in model_route.list_routes()])),
-        # Every position after `add`, with a `<slot>` hint row in each.
-        *((("add", *("*",) * depth), lambda f, p: _model_add_arg_candidates(f, p))
-          for depth in range(6)),
+                                ("routing", "Configure auto-routing preferences"),
+                                ("reset", "Clear this terminal's override"))),
         (("aux",), _static_candidates(
             ("off", "Stop auxiliary AI calls; keep the selected model for later"),
             ("on", "Resume auxiliary AI calls with the saved model"),
@@ -6066,8 +6060,8 @@ def _rprompt_current_value(slot_id: str):
     if slot_id == "mode":
         return _rprompt_current_mode_choice()
     if slot_id == "model":
-        value = str(model_route.active_model() or _status_cache.get("model")
-                    or get_selected_model() or "auto")
+        raw_sel = str(_status_cache.get("model") or get_selected_model() or "auto")
+        value = str(model_route.active_model(raw_sel) or raw_sel)
         return "auto" if value in ("", "auto", "auto-routing") else value
     if slot_id == "effort":
         return str(get_runtime_config("reasoning_effort") or "none")
@@ -7070,8 +7064,8 @@ def _sync_status_context() -> None:
             model = str(agent.base_model)
             model_source = "agent"
         else:
-            model = (model_route.active_model() or get_selected_model()
-                     or _status_cache.get("model", ""))
+            raw_sel = get_selected_model() or _status_cache.get("model", "")
+            model = (model_route.active_model(raw_sel) or raw_sel)
             model_source = "default"
         _update_status_cache(
             agent=str(agent.name or agent.id),
@@ -7421,25 +7415,22 @@ _prompt_session: Optional[PromptSession] = None
 
 def _is_password_command(text: str) -> bool:
     words = (text or "").split(maxsplit=1)
-    return bool(words) and words[0].lower() == "/password"
+    return bool(words) and words[0].lower() in ("/vault", "/password")
 
 
-def _carries_model_key(text: str) -> bool:
-    """`/model add <provider> <key> …` — a provider key typed inline.
-
-    A `$VAR` reference is not a secret; any other word in the key slot is.
-    """
-    words = (text or "").split()
-    if len(words) < 4 or words[0].lower() != "/model" or words[1].lower() != "add":
-        return False
-    key_slot = 4 if words[2].lower() == "custom" else 3
-    return len(words) > key_slot and not words[key_slot].startswith("$")
+def _is_active_command(text: str) -> bool:
+    words = (text or "").split(maxsplit=1)
+    return bool(words) and words[0].lower() in ("/active", "/activate")
 
 
 def _is_private_command(text: str) -> bool:
     """Lines that must never be written to the history file or debug record."""
     words = (text or "").split(maxsplit=1)
-    return _is_password_command(text) or bool(words and words[0].lower() == "/private") or _carries_model_key(text)
+    return (
+        _is_password_command(text)
+        or _is_active_command(text)
+        or bool(words and words[0].lower() == "/private")
+    )
 
 
 class _PrivateCommandHistory(FileHistory):
@@ -8117,6 +8108,8 @@ def _model_supply_label(provider_id: str) -> str:
         return "laintas-model"
     if provider_id == "my-keys":
         return "Activated"
+    if provider_id == "local-keys":
+        return "Activated · Local"
     if provider_id == "my-devices":
         return "Compute"
     if provider_id == "org":
@@ -8134,6 +8127,10 @@ def _model_display_name(model_id: str) -> str:
     unchanged everywhere it is stored or sent."""
     model_id = str(model_id or "")
     if model_id.startswith("key/"):
+        rest = "/".join(model_id.split("/")[2:])
+        if rest:
+            return rest
+    if model_id.startswith("local/"):
         rest = "/".join(model_id.split("/")[2:])
         if rest:
             return rest
@@ -8446,27 +8443,21 @@ def fetch_available_models(
     raise RuntimeError(last_error or "No model endpoint responded")
 
 
-def show_model_selector(models: list[dict], current: str = "", *,
-                        routes: Optional[list] = None,
-                        active_route: str = "") -> Optional[dict]:
+def show_model_selector(models: list[dict], current: str = "") -> Optional[dict]:
     """Interactive model selector. Returns the complete model row or None.
 
     Prepends an ``auto`` virtual entry at the start of the list. When the user
     selects it, returns ``{"id": "auto", "provider": ""}`` so the caller
     can set the terminal to auto-routing mode.
 
-    *routes* (model_route.DirectRoute) are listed after the backend's models;
-    picking one returns ``{"route": name}``. While one of them is
-    *active_route*, it — not a backend model — carries the current mark.
+    Both Cloud Activated models (``key/<slug>/<model>`` from the backend) and
+    Local Activated models (``local/<slug>/<model>`` from ``/active``) appear
+    as regular rows in *models*.
 
     Auto-routing preferences are configured separately with /model routing.
     """
-    routes = list(routes or [])
-    if not models and not routes:
+    if not models:
         return None
-    on_route = bool(active_route) and active_route != model_route.DEFAULT_ROUTE
-    if on_route:
-        current = "\0"          # no backend row is current
     labels = []
     sel_idx = 0
     # Prepend the auto-routing virtual entry at the start of the list,
@@ -8507,17 +8498,6 @@ def show_model_selector(models: list[dict], current: str = "", *,
         details.append(f"Model: {escape(row[0])}\nSupply: {escape(row[1]) or '(not specified)'}"
                        + (f"\nTier: {escape(row[3])}" if row[3] else "")
                        + ("\n\nCurrently selected." if row[2].strip() else ""))
-    route_start = len(labels)
-    for route in routes:
-        mark = " *" if route.name == active_route else "  "
-        blocked = model_route.policy_refusal(route)
-        note = f"[red]{escape(blocked)}[/red]" if blocked else "[dim]your key, direct[/dim]"
-        labels.append((f"{mark}[cyan]{escape(route.model or '(no model)')}[/cyan]",
-                       f"{escape(route.name)} {symbols.BULLET} {escape(route.spec.label)} {note}"))
-        details.append(f"Route: {escape(route.name)}\nModel: {escape(route.model or '(no model)')}\n"
-                       f"Provider: {escape(route.spec.label)}\n\n{note}")
-        if route.name == active_route:
-            sel_idx = len(labels) - 1
     chosen = select_dialog(
         labels,
         title="Models",
@@ -8535,8 +8515,6 @@ def show_model_selector(models: list[dict], current: str = "", *,
     index = labels.index(chosen)
     if index == 0:
         return {"id": "auto", "provider": ""}
-    if index >= route_start:
-        return {"route": routes[index - route_start].name}
     return models[index - model_start]
 
 
@@ -11034,15 +11012,18 @@ def _call_backend_stream_impl(
     headers, cookies = backend_profiles.request_auth(backend_profile, session)
     request_url = f"{backend_url}/api/chat/stream"
     request_body = payload
-    # `/model route <route>`: the chat model is served by the user's own
-    # provider key instead of the backend. Only this call is rerouted; the
-    # response is the same OpenAI SSE stream the gateway passes through, so
-    # everything below stays one implementation. The Laintas session never
-    # travels this path — the provider gets its own key and nothing else.
-    direct_route, direct_note = model_route.resolve() if use_direct_route else (None, "")
+    # Local activated model (`local/<slug>/<model>` configured via `/active`)
+    # or explicit `LAINTAS_MODEL_ROUTE` env override: the chat model is served
+    # directly by the user's own provider key instead of the backend. Only this
+    # call is rerouted; the response is the same OpenAI SSE stream the gateway
+    # passes through, so everything below stays one implementation. The Laintas
+    # session never travels this path — the provider gets its own key only.
+    direct_route, direct_note = (
+        model_route.resolve(selected_model) if use_direct_route else (None, "")
+    )
     if direct_note:
         return {"reply": f"Request refused: {direct_note}. "
-                         f"Use /model route {model_route.DEFAULT_ROUTE} to go through the backend.",
+                         "Use /active to manage your keys or /model reset to use Laintas.",
                 "tool_calls": [], "done": True, "error": True, "error_code": "model_route"}
     if direct_route is not None:
         request_url, request_body, headers = model_route.build_request(direct_route, payload)
@@ -14751,7 +14732,7 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
         (name,): _arg_rule(0, name)
         for name in (
             "/cwd", "/fg", "/progress", "/scan", "/login", "/max",
-            "/tools", "/snapshots", "/continue", "/password",
+            "/tools", "/snapshots", "/continue", "/vault", "/active",
         )
     },
     # /private was in the zero-argument set above, which rejected every
@@ -14784,7 +14765,7 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     ("/handoff", "ls"): _arg_rule(1, "/handoff list"),
     ("/handoff", "help"): _arg_rule(1, "/handoff help"),
     ("/messages",): _arg_rule(
-        2, "/messages [list|read <n>|seen|dismiss <n>|clear|send <text>]"),
+        2, "/messages [list|read <n>|seen|dismiss <n>|clear|receivers|send [--to NAME] <text>|reply <n> <text>]"),
     ("/messages", "send"): _arg_rule(2, "/messages send <text>"),
     # `new` and `note` carry free text, so they stay unconstrained; the leaves
     # below take an id and nothing else, and saying so turns a typo into a
@@ -14795,10 +14776,11 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     ("/handoff", "close"): _arg_rule(2, "/handoff close <id>"),
     ("/handoff", "reopen"): _arg_rule(2, "/handoff reopen <id>"),
     ("/handoff", "sync"): _arg_rule(2, "/handoff sync [id]"),
-    ("/handoff", "send"): _arg_rule(2, "/handoff send <helpwo|laintas-ai>"),
+    ("/handoff", "send"): _arg_rule(4, "/handoff send <receiver> [--any | --instance ID]"),
     ("/handoff", "export"): _arg_rule(3, "/handoff export <id> [file]"),
     ("/handoff", "remote"): _arg_rule(1, "/handoff remote"),
     ("/handoff", "fetch"): _arg_rule(2, "/handoff fetch <remote-path>"),
+    ("/messages", "receivers"): _arg_rule(1, "/messages receivers"),
     ("/messages", "list"): _arg_rule(1, "/messages list"),
     ("/messages", "seen"): _arg_rule(1, "/messages seen"),
     ("/messages", "clear"): _arg_rule(1, "/messages clear"),
@@ -14813,8 +14795,9 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     # its rule is deliberately looser than its siblings'.
     ("/training", "local"): _arg_rule(
         3, "/training local [status|on|off|purge|export <file>]"),
-    ("/app",): _arg_rule(2, "/app [list|available [all|official|community]|search <keyword>|install <src>|remove <name>|start <name>|stop <name>|trust <name>|revoke <name>]"),
+    ("/app",): _arg_rule(2, "/app [market|list|available [all|official|community]|search <keyword>|install <src>|remove <name>|start <name>|stop <name>|trust <name>|revoke <name>]"),
     ("/app", "list"): _arg_rule(1, "/app list"),
+    ("/app", "market"): _arg_rule(1, "/app market"),
     ("/app", "available"): _arg_rule(
         2, "/app available [all|official|community]"),
     ("/app", "search"): _arg_rule(2, "/app search <keyword>"),
@@ -14870,9 +14853,6 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     ("/model", "reset"): _arg_rule(1, "/model reset"),
     ("/model", "clear"): _arg_rule(1, "/model clear"),
     ("/model", "default"): _arg_rule(1, "/model default"),
-    ("/model", "route"): _arg_rule(4, "/model route [<route> [model] [window]|list|status]"),
-    ("/model", "add"): _arg_rule(6, "/model add [provider] [key|$VAR] [model] [name]  (custom: /model add custom <base-url> <key|$VAR> [model] [name])"),
-    ("/model", "remove"): _arg_rule(2, "/model remove <route>"),
     ("/mode", "act"): _arg_rule(2, "/mode act [always]"),
     ("/mode", "always"): _arg_rule(1, "/mode always"),
     ("/mode", "act-always"): _arg_rule(1, "/mode act-always"),
@@ -15009,6 +14989,7 @@ _SLASH_ARG_RULES: dict[tuple[str, ...], SlashArgRule] = {
     # so even the bare valid forms ("/extensions list",
     # "/extensions trust <name>") raised Usage before the handler ran.
     ("/extensions", "list"): _arg_rule(1, "/extensions list"),
+    ("/extensions", "market"): _arg_rule(1, "/extensions market"),
     ("/extensions", "available"): _arg_rule(
         2, "/extensions available [all|official|community]"),
     ("/extensions", "search"): _arg_rule(
@@ -15083,7 +15064,7 @@ def _parse_slash_command(cmd: str) -> tuple[str, str, list[str]]:
     raw_args = match.group(2) or ""
     if action in ("/messages", "/msg"):
         subcommand, note = _raw_tail_after_word(raw_args)
-        if subcommand.lower() == "send":
+        if subcommand.lower() in ("send", "reply"):
             return action, raw_args, [action, subcommand, note]
     try:
         args = shlex.split(raw_args) if raw_args else []
@@ -17931,14 +17912,6 @@ def _cmd_model(parts: list, raw_args: str, session: dict) -> None:
     if args and args[0].lower() == "routing":
         _cmd_model_routing(args[1:], session)
         return
-    # Direct provider routes (model_route.py): who serves the chat model of
-    # this CLI terminal. Also offered in the bare `/model` picker below.
-    if args and args[0].lower() == "route":
-        _cmd_model_route(args[1:])
-        return
-    if args and args[0].lower() in ("add", "remove"):
-        _cmd_model_route(args)
-        return
     current_agent = get_current_agent()
     current_terminal = agent_deployment_terminal(current_agent) or "term0"
     target_terminal = current_terminal
@@ -17981,9 +17954,9 @@ def _cmd_model(parts: list, raw_args: str, session: dict) -> None:
             set_terminal_model_selection(
                 "term0", legacy_model, get_selected_provider())
 
-    # The direct route belongs to this CLI terminal, so it is offered — and
-    # left — only when /model aims at the terminal the REPL is running in.
-    routes_apply = target_terminal == current_terminal
+    # Local activated models (`local/<slug>/<model>`, configured in `/active`)
+    # belong to this CLI terminal, so they are offered when aiming at it.
+    local_models_apply = target_terminal == current_terminal
 
     def _apply(model: str, provider: str = "") -> None:
         set_terminal_model_selection(target_terminal, model, provider)
@@ -17991,8 +17964,10 @@ def _cmd_model(parts: list, raw_args: str, session: dict) -> None:
             set_model_selection(model, provider)
         if target_terminal == current_terminal:
             _update_status_cache(model=model)
-        if routes_apply:
-            _leave_direct_route()
+        if (local_models_apply
+                and model_route.selected_name() != model_route.DEFAULT_ROUTE
+                and not os.environ.get(model_route.ENV_OVERRIDE)):
+            model_route.select(model_route.DEFAULT_ROUTE)
 
     if args and args[0].lower() in ("reset", "clear", "default"):
         if len(args) != 1:
@@ -18007,13 +17982,23 @@ def _cmd_model(parts: list, raw_args: str, session: dict) -> None:
             console.print("[yellow]Usage: /model \\[terminal] <model-id>[/yellow]")
             return
         model = args[0]
-        _apply(model)
+        provider = ""
+        if model_route.parse_local_model_id(model) is not None:
+            route_obj, refusal_note = model_route.resolve(model, interactive_vault=False)
+            if route_obj is None and refusal_note and "locked /vault" not in refusal_note:
+                console.print(f"[red]Cannot select {escape(model)}: {escape(refusal_note)}[/red]")
+                return
+            provider = "local-keys"
+        elif model.startswith("key/"):
+            provider = "my-keys"
+        _apply(model, provider)
         console.print(
             f"[green]Model for [bold]{target_terminal}[/bold] set to: "
             f"[bold]{_model_display_name(model)}[/bold][/green]{_model_tier_suffix(model)}")
     else:
         current = str(terminal.model_override or "")
         current_provider = str(terminal.provider_override or "")
+        local_models = model_route.list_active_local_models() if local_models_apply else []
         # _safe_status, not console.status(): the shared console writes through
         # repl_mirror.TeeFile, and console.status's default redirect_stdout=True
         # makes TeeFile feed the Live's own output back into itself — a loop that
@@ -18030,29 +18015,30 @@ def _cmd_model(parts: list, raw_args: str, session: dict) -> None:
             return
         except Exception as e:
             console.print(f"[red]Failed to fetch models: {e}[/red]")
-            if not (routes_apply and model_route.list_routes()):
+            if not local_models:
                 console.print(f"Current model: [bold]{current or 'backend default'}[/bold]")
                 console.print("Usage: /model <model-id>  or  /model reset")
                 return
-            # The backend's list is unavailable; the user's own routes are not.
+            # The backend's list is unavailable; local activated models are not.
             models, endpoint = [], "backend unavailable"
         else:
             # /model already paid for the fetch; reuse it for the Alt+3 cycle.
             _rprompt_refill_model_cache(models)
-        direct_routes = model_route.list_routes() if routes_apply else []
-        if (models or direct_routes) and sys.stdin.isatty():
-            selected = show_model_selector(
-                models, current, routes=direct_routes,
-                active_route=model_route.selected_name())
-            if selected and selected.get("route"):
-                _use_model_route(selected["route"])
-            elif selected:
+        combined_models = [*models, *local_models]
+        if combined_models and sys.stdin.isatty():
+            selected = show_model_selector(combined_models, current)
+            if selected:
                 model_id = selected.get("id", "") if isinstance(selected, dict) else selected
                 provider_id = selected.get("provider", "") if isinstance(selected, dict) else ""
+                if isinstance(selected, dict) and selected.get("blocked"):
+                    console.print(
+                        f"[red]Cannot use {escape(model_id)}: {escape(str(selected['blocked']))}[/red]")
+                    return
                 _apply(model_id, provider_id)
                 info = f"[bold]{_model_display_name(model_id)}[/bold]{_model_tier_suffix(model_id)}"
                 if provider_id:
-                    info += f" ([dim]{_model_supply_label(provider_id)}[/dim])"
+                    supply_lbl = (selected.get("supply") if isinstance(selected, dict) else "") or _model_supply_label(provider_id)
+                    info += f" ([dim]{supply_lbl}[/dim])"
                 console.print(
                     f"[green]Model for [bold]{target_terminal}[/bold] "
                     f"set to: {info}[/green]")
@@ -18076,7 +18062,7 @@ def _cmd_model(parts: list, raw_args: str, session: dict) -> None:
                 "Auto-routing (embedding-based)",
                 "",
             )
-            for idx, m in enumerate(models, start=2):
+            for idx, m in enumerate(combined_models, start=2):
                 marker = "*" if current and m["id"] == current else ""
                 table.add_row(
                     str(idx),
@@ -18087,19 +18073,14 @@ def _cmd_model(parts: list, raw_args: str, session: dict) -> None:
                     m.get("supply") or _model_supply_label(
                         str(m.get("provider") or "")),
                 )
-            if not models:
+            if not combined_models:
                 table.add_row("", "", "(none)", "", "", "")
-            for route in direct_routes:
-                table.add_row(
-                    "", "*" if route.name == model_route.selected_name() else "",
-                    route.model or "(no model)", "",
-                    f"direct route {route.name}", route.spec.label)
             console.print(table)
             console.print(f"Terminal {target_terminal} override: [bold]{_model_display_name(current) if current else '(none)'}[/bold]" +
                           _model_tier_suffix(current) +
                           (f" ([dim]{_model_supply_label(current_provider)}[/dim])"
                            if current_provider else ""))
-            if models and not sys.stdin.isatty():
+            if combined_models and not sys.stdin.isatty():
                 console.print(
                     "[dim]Non-interactive terminal: select explicitly with "
                     "/model <model-id>.[/dim]")
@@ -18110,10 +18091,8 @@ def _cmd_model(parts: list, raw_args: str, session: dict) -> None:
         console.print(
             "[dim]Which models auto may pick, and one for everyday or complex "
             "tasks: [bold]/model routing[/bold].[/dim]")
-        if routes_apply:
-            console.print(
-                "[dim]Your own provider key: [bold]/model add[/bold] (walks you "
-                "through provider, key and model); routes: [bold]/model route list[/bold].[/dim]")
+        console.print(
+            "[dim]Manage your own provider keys (Local & Cloud): [bold]/active[/bold].[/dim]")
 
 
 def _cmd_name(raw_args: str, session: dict, agent_registry: AgentRegistry) -> None:
@@ -18969,10 +18948,14 @@ def _cmd_handoff(parts: list, session: dict) -> None:
             return
 
         if sub == "send":
-            if len(args) != 1 or args[0].lower() not in ("helpwo", "laintas-ai"):
+            if not args or not args[0].strip() or not (
+                    len(args) == 1 or args[1:] == ["--any"] or
+                    (len(args) == 3 and args[1] == "--instance" and args[2])):
                 raise handoff.HandoffError(
-                    "Usage: /handoff send <helpwo|laintas-ai>")
-            target = args[0].lower()
+                    "Usage: /handoff send <receiver> [--any | --instance ID]")
+            target = args[0].strip()
+            options = ({"mode": "any"} if len(args) == 2 else
+                       {"instance_id": args[2]} if len(args) == 3 else {})
             history = getattr(handle_meta_command, "_last_chat_history", None)
             if (not history or not any(
                     isinstance(m, dict) and m.get("role") == "user"
@@ -18984,16 +18967,12 @@ def _cmd_handoff(parts: list, session: dict) -> None:
             try:
                 with _safe_status("[dim]Packing this conversation…[/dim]"):
                     env_id = context_receive.send_context(
-                        session, LAINTAS_BASE, target, history)
+                        session, LAINTAS_BASE, target, history, **options)
             except context_receive.SendError as exc:
                 console.print(f"[red]{escape(str(exc))}[/red]")
                 return
-            label = "Helpwow" if target == "helpwo" else "Laintas AI"
-            console.print(
-                f"[green]Handed this conversation to {label}.[/green] "
-                f"[dim]It waits in your Laintas inbox "
-                f"(laintas-cli:{env_id}) and opens there with its full "
-                f"context.[/dim]")
+            console.print(f"[green]Handed this conversation to {escape(target)}.[/green] "
+                          f"[dim](laintas-cli:{escape(env_id)})[/dim]")
             return
 
         if sub == "export":
@@ -19715,7 +19694,7 @@ def _cmd_backend(parts: list) -> None:
             f"Profile: {escape(profile.name)}\nKind: {escape(profile.kind)}\n"
             f"URL: {escape(profile.base_url)}\nBilling: {escape(profile.billing_label)}\n"
             f"Sends Laintas credentials: {profile.sends_laintas_credentials}\n"
-            f"Model route: {escape(model_route.selected_name())} (/model route)",
+            f"Local activation: {'ON' if model_route.is_local_activated() else 'OFF'} (/active)",
             title="Backend", border_style=(
                 "green" if profile.sends_laintas_credentials else "yellow"),
         ))
@@ -19763,374 +19742,23 @@ def _cmd_backend(parts: list) -> None:
         console.print("[yellow]Usage: /backend \\[status|list|use <name>|config][/yellow]")
 
 
-_MODEL_ROUTE_USAGE = ("Usage: /model route \\[<route> \\[model] \\[window]|list], "
-                      "/model add \\[provider] \\[key|$VAR] \\[model] \\[name], /model remove <route>  "
-                      f"— '{model_route.DEFAULT_ROUTE}' (default) = the backend serves the model")
+def _cmd_active(parts: list) -> None:
+    """/active — full-screen Local & Cloud provider key Activation TUI."""
+    import active_tui
 
+    current_agent = get_current_agent()
+    current_terminal = agent_deployment_terminal(current_agent) or "term0"
 
-def _model_route_row(route) -> str:
-    return (f"{route.spec.label} {symbols.BULLET} {route.model or '(no model)'} "
-            f"{symbols.BULLET} {route.base_url} {symbols.BULLET} key {model_route.key_preview(route)}")
+    def _apply_from_active(model_id: str, provider_id: str) -> None:
+        set_terminal_model_selection(current_terminal, model_id, provider_id)
+        if current_terminal == "term0":
+            set_model_selection(model_id, provider_id)
+        _update_status_cache(model=model_id)
+        if (model_route.selected_name() != model_route.DEFAULT_ROUTE
+                and not os.environ.get(model_route.ENV_OVERRIDE)):
+            model_route.select(model_route.DEFAULT_ROUTE)
 
-
-def _leave_direct_route() -> None:
-    """Choosing a backend model means the backend serves the chat again."""
-    if model_route.selected_name() == model_route.DEFAULT_ROUTE:
-        return
-    if os.environ.get(model_route.ENV_OVERRIDE):
-        console.print(
-            f"[yellow]{model_route.ENV_OVERRIDE} still routes chat to "
-            f"{escape(model_route.selected_name())}; unset it to use this model.[/yellow]")
-        return
-    model_route.select(model_route.DEFAULT_ROUTE)
-    console.print(f"[dim]Model route: back to {model_route.DEFAULT_ROUTE} "
-                  "(the backend serves the model).[/dim]")
-
-
-def _cmd_model_route(args: list) -> None:
-    """/model route|add|remove — who serves the chat model (see model_route.py)."""
-    sub = args[0] if args else ""
-    active = model_route.selected_name()
-
-    if sub in ("", "status") and not (sub == "" and sys.stdin.isatty()):
-        route, note = model_route.resolve()
-        if route is None and not note:
-            console.print(f"Model route: [bold]{model_route.DEFAULT_ROUTE}[/bold] "
-                          f"[dim]— served by backend {get_backend_profile().base_url}[/dim]")
-        elif route is not None:
-            console.print(Panel(
-                f"Route: {route.name}\nProvider: {route.spec.label}\nModel: {route.model}\n"
-                f"URL: {route.base_url}\nKey: {model_route.key_preview(route)}\n"
-                f"Context window: {f'{route.context_window:,}' if route.context_window else 'unknown (/config budget assumed_window)'}\n"
-                f"Thinking: {get_runtime_config('reasoning_effort')}"
-                f"{' (not accepted by this model)' if route.reasoning_unsupported else ''}\n"
-                "Billing: your provider account — not metered by Laintas\n"
-                f"Other services (search, OCR, images…): backend {get_backend_profile().base_url}",
-                title="Model route (direct)", border_style="yellow"))
-        else:
-            console.print(f"[red]{escape(note)}[/red]")
-        return
-
-    if sub == "list":
-        marker = "*" if active == model_route.DEFAULT_ROUTE else " "
-        console.print(f"{marker} [bold]{model_route.DEFAULT_ROUTE}[/bold] [dim]served by the backend[/dim]")
-        for route in model_route.list_routes():
-            marker = "*" if route.name == active else " "
-            blocked = model_route.policy_refusal(route)
-            console.print(f"{marker} [bold]{route.name}[/bold] {escape(_model_route_row(route))}"
-                          + (f" [red]({escape(blocked)})[/red]" if blocked else ""))
-        return
-
-    if sub == "help":
-        console.print(f"[dim]{_MODEL_ROUTE_USAGE}[/dim]")
-        return
-
-    if sub == "add":
-        _model_route_add(args[1:])
-        return
-
-    if sub == "remove":
-        name = args[1] if len(args) > 1 else ""
-        if not name:
-            console.print("[yellow]Usage: /model remove <route>[/yellow]")
-        elif model_route.remove_route(name):
-            console.print(f"[green]Removed model route {name} and its stored key.[/green]")
-        else:
-            console.print(f"[red]Unknown model route: {escape(name)}[/red]")
-        return
-
-    if os.environ.get(model_route.ENV_OVERRIDE):
-        console.print(f"[red]{model_route.ENV_OVERRIDE} currently overrides the selection; unset it first.[/red]")
-        return
-
-    name = sub
-    if not name:
-        routes = {r.name: r for r in model_route.list_routes()}
-        names = [model_route.DEFAULT_ROUTE, *routes]
-        name = choose_record(
-            names, title="Model Route",
-            label=lambda n: f"{symbols.DOT if n == active else symbols.DOT_OPEN} {n}",
-            description=lambda n: (_model_route_row(routes[n]) if n in routes
-                                   else "served by the backend (default)"),
-            selected_index=names.index(active) if active in names else 0,
-        ) or ""
-        if not name:
-            console.print(f"[dim]Unchanged: {active}. /model route {model_route.DEFAULT_ROUTE} "
-                          "returns to the backend.[/dim]")
-            return
-    _use_model_route(name, args[1:])
-
-
-def _use_model_route(name: str, extra: Optional[list] = None) -> bool:
-    """Make *name* the model route of this terminal; False (and why) if it cannot be."""
-    if os.environ.get(model_route.ENV_OVERRIDE):
-        console.print(f"[red]{model_route.ENV_OVERRIDE} currently overrides the selection; unset it first.[/red]")
-        return False
-    if name == model_route.DEFAULT_ROUTE:
-        model_route.select(name)
-        console.print(f"[green]Model route: {name} — the backend serves the model.[/green]")
-        return True
-
-    route = model_route.get_route(name)
-    if route is None:
-        console.print(f"[red]Unknown model route: {escape(name)}[/red] [dim](/model add)[/dim]")
-        return False
-    refusal = model_route.policy_refusal(route)
-    if refusal:
-        console.print(f"[red]Cannot use {escape(name)}: {escape(refusal)}[/red]")
-        return False
-    extra = list(extra or [])
-    window = int(extra.pop()) if extra and extra[-1].isdigit() else 0
-    if extra or window:
-        model_route.set_route_model(name, extra[0] if extra else "", window)
-        route = model_route.get_route(name)
-    model_route.select(name)
-    console.print(f"[green]Model route: {name} — {escape(route.model)} via {escape(route.base_url)}[/green]")
-    console.print(f"[dim]Context window: "
-                  + (f"{route.context_window:,} tokens" if route.context_window else
-                     f"unknown — budgeting with /config budget assumed_window; "
-                     f"set it with /model route {name} {route.model} <tokens>")
-                  + f". Thinking: /config reasoning_effort"
-                  + (" (not accepted by this model)" if route.reasoning_unsupported else "")
-                  + "[/dim]")
-    console.print("[dim]Chat goes directly to this provider with your key; Laintas does not "
-                  "meter it. Search, OCR and images still use the backend.[/dim]")
-    return True
-
-
-_MODEL_ADD_USAGE = ("/model add [provider] [key|$VAR] [model] [name]   "
-                    "(custom: /model add custom <base-url> <key|$VAR> [model] [name])")
-
-
-def _model_add_positions(words: list) -> list[tuple[str, str]]:
-    """The argument slots of `/model add`, given the words after `add`.
-
-    One table for the parser, the Tab completion and the status-bar hint, so
-    what the bar says is always what the parser expects next.
-    """
-    slots = [("provider", ", ".join(model_route.PRESETS))]
-    if words and words[0].casefold() == "custom":
-        slots.append(("base-url", "the provider's OpenAI-compatible base URL, e.g. https://host/v1"))
-    slots += [
-        ("key", "your API key, or $VAR to read it from an environment variable "
-                "(a typed key stays out of the history file)"),
-        ("model", "model id — omit it to choose from the provider's own list"),
-        ("name", "route name — omit it to use the provider name"),
-    ]
-    return slots
-
-
-_MODEL_ADD_CATALOGS: dict = {}
-
-
-def _model_add_catalog(base_url: str, key: str) -> tuple[list, str]:
-    """The provider's model ids for the completion menu, cached per key."""
-    cache_key = (base_url, hashlib.sha256(key.encode()).hexdigest())
-    hit = _MODEL_ADD_CATALOGS.get(cache_key)
-    if hit and time.time() - hit[0] < 300:
-        return hit[1], hit[2]
-    try:
-        models, error = sorted(model_route.fetch_catalog(base_url, key, timeout=6.0)), ""
-    except Exception as exc:
-        models, error = [], str(exc)[:120]
-    _MODEL_ADD_CATALOGS[cache_key] = (time.time(), models, error)
-    return models, error
-
-
-def _model_add_arg_candidates(fragment: str, prior: list) -> list[tuple[str, str]]:
-    """Completion rows for the argument being typed after `/model add`.
-
-    A row shown as `<slot>` is a hint, not a value: it inserts nothing and
-    says what goes here. Every position carries one, so the user always sees
-    what the command expects next without knowing its grammar.
-    """
-    after = prior[1:]
-    slots = _model_add_positions(after)
-    if len(after) >= len(slots):
-        return [("<Enter>", "all set — press Enter to add")] if not fragment else []
-    slot, description = slots[len(after)]
-    if slot == "provider":
-        # The choices say it themselves; a hint row here was one more
-        # "provider" to pick that picked nothing.
-        return [(name, f"{spec.label} {symbols.BULLET} {spec.base_url or 'your own OpenAI-compatible URL'}")
-                for name, spec in model_route.PRESETS.items()]
-    rows = [(f"<{slot}>", description)]
-    if slot == "base-url":
-        rows.append(("https://", "start the URL"))
-    elif slot == "key":
-        rows += _model_key_env_candidates()
-        rows.append(("$", "an environment variable holding the key"))
-    elif slot == "model":
-        preset = after[0].casefold()
-        spec = model_route.PRESETS.get(preset)
-        key = after[-1]
-        if key.startswith("$"):
-            key = os.environ.get(key[1:], "").strip()
-        try:
-            base_url = model_route.normalize_url(
-                after[1] if preset == "custom" else (spec.base_url if spec else ""))
-        except ValueError as exc:
-            return rows + [("<error>", str(exc))]
-        if key and base_url:
-            models, error = _model_add_catalog(base_url, key)
-            if error:
-                rows.append(("<error>", f"key check failed: {error}"))
-            rows += [(model, "from the provider's list") for model in models]
-    elif slot == "name":
-        rows.append((after[0].casefold(), "the provider name (default)"))
-    return rows
-
-
-def _model_add_step(step: int, total: int, text: str) -> None:
-    console.print(f"[bold]Step {step}/{total}[/bold] {text}")
-
-
-def _model_route_add(args: list) -> None:
-    """/model add — save a provider key (and a default model) as a route.
-
-    Every missing argument is asked for in a terminal, with a line saying what
-    it is; outside one, the usage names what is still missing.
-    """
-    import getpass
-    interactive = sys.stdin.isatty()
-    words = list(args)
-    total = 4
-
-    # 1. provider
-    preset = words.pop(0).casefold() if words else ""
-    if preset and preset not in model_route.PRESETS:
-        console.print(f"[red]Unknown provider: {escape(preset)}.[/red] "
-                      f"[dim]Choose one of: {', '.join(model_route.PRESETS)}[/dim]")
-        return
-    if not preset:
-        if not interactive:
-            console.print(f"[yellow]Usage: {escape(_MODEL_ADD_USAGE)}[/yellow]")
-            return
-        console.print("[dim]Add your own model provider: the chat then goes straight to it "
-                      "with your key (Laintas does not meter it). Esc in a list, or Ctrl+C, cancels.[/dim]")
-        _model_add_step(1, total, "Provider — pick who serves the model. "
-                        "Custom = any OpenAI-compatible endpoint.")
-        presets = list(model_route.PRESETS.items())
-        picked = choose_record(presets, title="Step 1/4 · Provider — who serves the model "
-                               "(Custom = any OpenAI-compatible URL)", label=lambda p: p[1].label,
-                               description=lambda p: p[1].base_url or "any OpenAI-compatible URL")
-        if not picked:
-            console.print("[dim]Cancelled; nothing saved.[/dim]")
-            return
-        preset = picked[0]
-    spec = model_route.PRESETS[preset]
-    console.print(f"[dim]Provider: {escape(spec.label)}[/dim]")
-
-    try:
-        # 1b. base URL (custom only)
-        base_url = spec.base_url
-        if preset == "custom":
-            base_url = words.pop(0) if words else ""
-            if not base_url:
-                if not interactive:
-                    console.print("[yellow]Usage: /model add custom <base-url> <key|$VAR> [model] [name][/yellow]")
-                    return
-                console.print("[dim]  The URL that ends before /chat/completions, e.g. "
-                              "https://api.example.com/v1[/dim]")
-                base_url = input("  Base URL: ").strip()
-        base_url = model_route.normalize_url(base_url)
-
-        # 2. key
-        key = words.pop(0) if words else ""
-        if not key:
-            if not interactive:
-                console.print(f"[yellow]Missing the key. Usage: {escape(_MODEL_ADD_USAGE)}[/yellow]")
-                return
-            _model_add_step(2, total, "API key — paste it (hidden), or type $VAR to read "
-                            "it from an environment variable instead of storing it. "
-                            "Empty Enter cancels.")
-            key = getpass.getpass("  API key: ").strip()
-    except (EOFError, KeyboardInterrupt, ValueError) as exc:
-        console.print(f"[red]{escape(str(exc)) or 'Cancelled; nothing saved.'}[/red]")
-        return
-    key_env = key[1:] if key.startswith("$") else ""
-    probe_key = os.environ.get(key_env, "").strip() if key_env else key
-    if not probe_key:
-        console.print(f"[red]{'$' + escape(key_env) + ' is empty or unset' if key_env else 'No key given'}; "
-                      "nothing saved.[/red]")
-        return
-
-    # 3. model — checking the key and listing the models is one request
-    model = words.pop(0) if words else ""
-    console.print(f"[dim]Checking the key with {escape(base_url)}/models …[/dim]")
-    try:
-        catalog = model_route.fetch_catalog(base_url, probe_key)
-    except Exception as exc:
-        console.print(f"[red]Key check failed: {escape(str(exc))}. Nothing saved.[/red]")
-        return
-    console.print(f"[green]Key works[/green] [dim]— {len(catalog)} model(s) listed.[/dim]")
-    if model:
-        if catalog and model not in catalog:
-            console.print(f"[yellow]{escape(model)} is not in the provider's list; saving it "
-                          "anyway (some providers list only part of what they serve).[/yellow]")
-    elif not interactive:
-        sample = ", ".join(sorted(catalog)[:8]) or "(the provider listed none)"
-        console.print(f"[yellow]Missing the model. Available: {escape(sample)}. "
-                      "Run again with the model id after the key.[/yellow]")
-        return
-    else:
-        _model_add_step(3, total, "Model — the one this route calls. Type to search. "
-                        "You can change it later with /model route <name> <model>.")
-        models = sorted(catalog)
-        if models:
-            model = choose_record(models, title="Step 3/4 · Model — type to search; change "
-                                  "it later with /model route <name> <model>",
-                                  label=lambda m: m, search=True) or ""
-        else:
-            try:
-                model = input("  The provider listed no models; model id: ").strip()
-            except (EOFError, KeyboardInterrupt):
-                model = ""
-        if not model:
-            console.print("[dim]Cancelled; nothing saved.[/dim]")
-            return
-
-    # 4. name
-    name = words.pop(0) if words else ""
-    if not name:
-        name = preset
-        if interactive:
-            _model_add_step(4, total, "Route name — how /model lists it. Enter keeps "
-                            f"'{preset}'.")
-            try:
-                name = input(f"  Name [{preset}]: ").strip() or preset
-            except (EOFError, KeyboardInterrupt):
-                console.print("[dim]Cancelled; nothing saved.[/dim]")
-                return
-    if words:
-        console.print(f"[yellow]Unexpected extra arguments. Usage: {escape(_MODEL_ADD_USAGE)}[/yellow]")
-        return
-    replacing = model_route.get_route(name) is not None
-    try:
-        route = model_route.save_route(name, preset, base_url, model,
-                                       key="" if key_env else key, key_env=key_env,
-                                       windows=catalog)
-    except (OSError, ValueError) as exc:
-        console.print(f"[red]{escape(str(exc))}[/red]")
-        return
-    console.print(f"[green]{'Replaced' if replacing else 'Saved'} model route "
-                  f"[bold]{route.name}[/bold]: {escape(route.model)} via {escape(route.base_url)}.[/green]")
-    refusal = model_route.policy_refusal(route)
-    if refusal:
-        console.print(f"[yellow]Note: {escape(refusal)} — it cannot be selected here.[/yellow]")
-        return
-    if interactive and model_route.selected_name() != route.name:
-        choice = choose_record(
-            ["now", "later"], title=f"Use {route.name} now?",
-            label=lambda c: ("Use it now" if c == "now" else "Not now"),
-            description=lambda c: ("the chat goes to this provider from the next message"
-                                   if c == "now" else "keep the current model"))
-        if choice == "now":
-            _use_model_route(route.name)
-            return
-    console.print(f"[dim]Switch to it any time: /model (it is listed at the bottom) "
-                  f"or /model route {route.name}. Back to Laintas: /model route "
-                  f"{model_route.DEFAULT_ROUTE}.[/dim]")
+    active_tui.handle_command(parts, apply_model_cb=_apply_from_active)
 
 
 def _cmd_hooks(parts: list) -> None:
@@ -25804,8 +25432,8 @@ def _cmd_app_marketplace(sub: str, rest: list) -> None:
         return
 
 
-def show_app_manager(agent_registry: AgentRegistry, *, initial_key: str = "") -> None:
-    """Open the interactive /app manager + marketplace TUI."""
+def show_app_manager(agent_registry: AgentRegistry, *, initial_key: str = "", market: bool = False) -> None:
+    """Open the interactive /app manager TUI (catalog only when market=True)."""
     import resource_tuis
 
     key = initial_key
@@ -25816,6 +25444,7 @@ def show_app_manager(agent_registry: AgentRegistry, *, initial_key: str = "") ->
             get_log_text=_app_log_text,
             stop_app=_close_app_subterminal,
             app_launches=_APP_LAUNCHES,
+            load_marketplace=market,
             initial_key=key,
         ).run()
         if not isinstance(outcome.value, tuple) or len(outcome.value) != 2:
@@ -25845,7 +25474,7 @@ def show_app_manager(agent_registry: AgentRegistry, *, initial_key: str = "") ->
 
 
 def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
-    """/app [manager|list|available|search|install|remove|start|stop|trust|revoke|log]
+    """/app [manager|market|list|available|search|install|remove|start|stop|trust|revoke|log]
 
     Any application described by a manifest (bundled com, ~/.laintas/apps/*.json,
     or the project's .laintas/apps/*.json) runs the way Helpwow does: in its
@@ -25861,6 +25490,12 @@ def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
             show_app_manager(agent_registry)
             return
         sub = "list"
+    if sub == "market":
+        if sys.stdin.isatty():
+            show_app_manager(agent_registry, market=True)
+            return
+        _cmd_app_marketplace("available", [])
+        return
     rest = parts[2:]
     name = rest[0] if rest else ""
     manifests, problems = app_host.discover_manifests(os.getcwd())
@@ -25903,7 +25538,7 @@ def _cmd_app(parts: list, agent_registry: AgentRegistry) -> None:
                             title=f"/app log {name}", border_style="cyan"))
         return
     if sub not in ("start", "stop", "trust", "revoke"):
-        console.print("[yellow]Usage: /app \\[list|available|search|install|"
+        console.print("[yellow]Usage: /app \\[market|list|available|search|install|"
                       "remove|start <name>|stop <name>|trust <name>|"
                       "revoke <name>|log <name>][/yellow]")
         return
@@ -28541,8 +28176,8 @@ def _cmd_version(action: str, parts: list) -> None:
         handle_version_command(parts)
 
 
-def show_extensions_manager(mgr, session: dict, *, initial_key: str = "") -> None:
-    """Open the interactive /extensions manager + marketplace TUI."""
+def show_extensions_manager(mgr, session: dict, *, initial_key: str = "", market: bool = False) -> None:
+    """Open the interactive /extensions manager TUI (catalog only when market=True)."""
     import resource_tuis
 
     key = initial_key
@@ -28550,6 +28185,7 @@ def show_extensions_manager(mgr, session: dict, *, initial_key: str = "") -> Non
         outcome = resource_tuis.build_extensions_browser(
             mgr=mgr,
             observer_health=lambda: extension_runtime.get_runtime().observer_health(),
+            load_marketplace=market,
             initial_key=key,
         ).run()
         if not isinstance(outcome.value, tuple) or len(outcome.value) != 2:
@@ -28599,6 +28235,13 @@ def _cmd_extensions(parts: list, session: dict) -> None:
             show_extensions_manager(mgr, session)
             return
         sub = "list"
+
+    if sub == "market":
+        if sys.stdin.isatty():
+            show_extensions_manager(mgr, session, market=True)
+            return
+        sub = "available"
+        rest = []
 
     if sub == "list":
         entries = mgr.list_installed()
@@ -28833,7 +28476,7 @@ def _cmd_extensions(parts: list, session: dict) -> None:
             console.print(f"[red]{exc}[/red]")
         return
 
-    console.print("[yellow]Usage: /extensions [list|available|search|install|publish|remove|trust|untrust|info|create|pack][/yellow]")
+    console.print("[yellow]Usage: /extensions [market|list|available|search|install|publish|remove|trust|untrust|info|create|pack][/yellow]")
 
 
 def _print_message(item, position: int, *, full: bool = True) -> None:
@@ -29222,8 +28865,48 @@ def _cmd_messages(parts: list, session: dict = None) -> None:
         console.print(f"[green]Dismissed {escape(title)}.[/green]")
         return
 
+    if action == "reply":
+        key, text = _raw_tail_after_word(argument)
+        if not key or not text.strip():
+            raise SlashCommandUsageError("Usage: /messages reply <n|key> <text>")
+        item = _resolve_message(key)
+        reply_id = official_messages.reply_id(item.key) if item else None
+        if not reply_id:
+            console.print("[red]No sender for this message.[/red]")
+            return
+        title, body = _split_note_text(text)
+        ok, line = official_messages.send_note(session or official_messages.remembered_session(),
+                                               LAINTAS_BASE, title=title, body=body, delivery={"replyTo": reply_id})
+        console.print(escape(line), style="green" if ok else "red")
+        return
+
+    if action == "receivers":
+        try:
+            rows = official_messages.receiver_directory(session or official_messages.remembered_session(), LAINTAS_BASE)
+            for row in rows:
+                console.print(escape(f"{row['name']}  {row.get('instanceId', '')}"))
+        except Exception:
+            console.print("[red]Receiver directory unavailable. Check your sign-in.[/red]")
+        return
+
     if action == "send":
         text = argument.strip()
+        if text == "--to" or re.match(r"^--to(?:\s|=)", text):
+            match = re.fullmatch(
+                r'--to\s+(?:"([^"]+)"|(\S+))\s+(?:(--any)\s+|--instance\s+(\S+)\s+)?(.+)',
+                text, re.DOTALL)
+            if not match or match[5].startswith("--") or not match[5].strip():
+                raise SlashCommandUsageError('Usage: /messages send --to NAME [--any | --instance ID] <text>')
+            delivery = {"to": match[1] or match[2]}
+            if match[3]:
+                delivery["mode"] = "any"
+            if match[4]:
+                delivery["instanceId"] = match[4]
+            title, body = _split_note_text(match[5])
+            ok, line = official_messages.send_note(session or official_messages.remembered_session(),
+                                                   LAINTAS_BASE, title=title, body=body, delivery=delivery)
+            console.print(escape(line), style="green" if ok else "red")
+            return
         if not text:
             raise SlashCommandUsageError(
                 "Usage: /messages send <text>, or "
@@ -29243,7 +28926,7 @@ def _cmd_messages(parts: list, session: dict = None) -> None:
         return
 
     raise SlashCommandUsageError(
-        "Usage: /messages [list|read <n>|seen|dismiss <n>|clear|send <text>]")
+        "Usage: /messages [list|read <n>|seen|dismiss <n>|clear|receivers|send [--to NAME] <text>|reply <n> <text>]")
 
 
 def _show_mailbox() -> None:
@@ -29324,13 +29007,20 @@ def _handle_meta_command_impl(cmd: str, agent_registry: AgentRegistry, session: 
         else:
             private_files.handle_command(parts[1:])
 
-    elif action == "/password":
-        # Local interactive vault UI. Never takes secret arguments; all
-        # secrets are read from /dev/tty inside the UI so they cannot become
-        # chat history, mirror events, or model-visible tool input.
+    elif action in ("/vault", "/password"):
+        # Local interactive Vault TUI (PIN gate -> 3-tab Credentials / Requests /
+        # Sync & Security). Never takes secret arguments; all secrets are read
+        # from /dev/tty inside the UI so they cannot enter chat history, mirror
+        # events, or model-visible tool input.
         import password_vault_ui as _pv_ui
         with terminal_arbiter.hold("password-vault", TermMode.EXTERNAL, timeout=10.0):
             _pv_ui.handle_command(parts[1:])
+
+    elif action in ("/active", "/activate"):
+        # Local & Cloud provider key Activation TUI (mirrors laintas.com/activate
+        # and /vault). Takes no arguments so keys never enter history or mirrors.
+        with terminal_arbiter.hold("active-keys", TermMode.EXTERNAL, timeout=10.0):
+            _cmd_active(parts[1:])
 
     elif action == "/handoff":
         _cmd_handoff(parts, session)
@@ -29592,9 +29282,8 @@ def handle_meta_command(cmd: str, agent_registry: AgentRegistry, session: dict,
             # stores raw command text and exception strings.
             console.print("[red]Password vault unavailable. No diagnostic contents were recorded.[/red]")
             return False
-        if _carries_model_key(cmd):
-            console.print(f"[red]/model add failed ({escape(type(exc).__name__)}); "
-                          "the command line was not recorded because it holds a key.[/red]")
+        if _is_active_command(cmd):
+            console.print("[red]Activation UI unavailable. No diagnostic contents were recorded.[/red]")
             return False
         try:
             action = (cmd or "").strip().split(maxsplit=1)[0]
@@ -33149,7 +32838,8 @@ def main():
         headers, cookies = backend_profiles.request_auth(profile, session)
         try:
             resp = requests.request(method, f"{profile.base_url}{path}", json=body,
-                                    headers=headers, cookies=cookies, timeout=20)
+                                    headers=headers, cookies=cookies, timeout=20,
+                                    allow_redirects=False)
         except requests.RequestException as exc:
             return {"ok": False, "status": 0, "data": {}, "error": type(exc).__name__}
         try:
@@ -33429,7 +33119,6 @@ def main():
     # terminals alias to their terminal id.
     if args.depth > 0 and not _restore_app_conversation:
         try:
-            import agent_persistence
             raw_id = (os.environ.get("LAINTAS_TERMINAL_ID")
                       or args.terminal_name
                       or f"depth{args.depth}")
@@ -34358,7 +34047,15 @@ def main():
                 continue
             if (_is_injected_line
                     and _is_password_command(user_input)):
-                console.print("[yellow]/password can only be opened from the "
+                console.print("[yellow]/vault and /password can only be opened from the "
+                              "local terminal; remote and injected entry is "
+                              "disabled by design.[/yellow]")
+                if injected_done is not None:
+                    injected_done.set()
+                continue
+            if (_is_injected_line
+                    and _is_active_command(user_input)):
+                console.print("[yellow]/active can only be opened from the "
                               "local terminal; remote and injected entry is "
                               "disabled by design.[/yellow]")
                 if injected_done is not None:

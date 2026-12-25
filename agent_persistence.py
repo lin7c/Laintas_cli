@@ -78,18 +78,24 @@ def _canonical_history(history: list) -> list:
         import context_kernel as kernel
     except Exception:
         return history
+    # canonicalize_item does from_wire + normalize in one deepcopy pass;
+    # fall back to the two-step composition on an older kernel.
+    canonicalize = getattr(kernel, "canonicalize_item", None)
     out = []
     for item in history:
         if not isinstance(item, dict):
             out.append(item)
             continue
         try:
-            converted = kernel.from_wire(item)
+            if canonicalize is not None:
+                converted = canonicalize(item)
+            else:
+                converted = kernel.normalize_item(kernel.from_wire(item))
             if (isinstance(converted, dict)
                     and converted.get("reasoning_content")
                     and not converted.get("reasoning")):
                 converted["reasoning"] = converted.pop("reasoning_content")
-            out.append(kernel.normalize_item(converted))
+            out.append(converted)
         except Exception:
             out.append(item)
     return out
@@ -129,6 +135,18 @@ def save_agent_state(agent: "AgentInfo") -> bool:
         history = history[-_MAX_HISTORY_TURNS:]
     history = _canonical_history(history)
 
+    # Turn-only bookkeeping stays out of the snapshot: the budget rows
+    # carry a full original/compressed copy of the prompt per block, and
+    # both keys are rewritten by the next turn's budget pass anyway.
+    import copy as _copy
+    raw_state = getattr(agent, "state", {}) or {}
+    try:
+        state = _copy.deepcopy(dict(raw_state))
+    except Exception:
+        state = dict(raw_state)
+    for _key in ("_budget_rows", "_budget_window"):
+        state.pop(_key, None)
+
     data = {
         "schema_version": 2,
         "id": agent.id,
@@ -144,7 +162,7 @@ def save_agent_state(agent: "AgentInfo") -> bool:
         "base_provider": getattr(agent, "base_provider", ""),
         "chat_history": history,
         "history_form": "canonical",
-        "state": dict(getattr(agent, "state", {}) or {}),
+        "state": state,
         "profile": _serialize_profile(getattr(agent, "profile", None)),
         "assignment_history": list(
             getattr(agent, "assignment_history", []) or [])[-100:],

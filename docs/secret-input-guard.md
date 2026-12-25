@@ -12,14 +12,14 @@ covering history and tool results. Authentication headers are outside this scan.
 
 The English refusal is:
 
-> Message not sent: possible password or API key detected. Remove it and try again. Use /password for credentials or /model for model keys.
+> Message not sent: possible password or API key detected. Remove it and try again. Use /vault for credentials or /active for model keys.
 
 Missing dependencies or detector failures refuse sending with:
 
 > Message not sent: local security check unavailable. Please try again.
 
-Explicit local `/password` and `/model add` management retain their private input
-paths and history exclusions. No automatic credential import or filling is added.
+Explicit local `/vault` (alias `/password`) and `/active` management retain their
+private `/dev/tty` TUI input paths and history exclusions. No automatic credential import or filling is added.
 Generic hashes, addresses, and email are not treated as credentials just because
 they have high entropy. Standalone passwords without identifying context may be
 missed; binary image/audio content is not inspected.

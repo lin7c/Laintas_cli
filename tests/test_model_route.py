@@ -1,4 +1,4 @@
-"""`/model route` (and the /model picker): the chat model served by the backend or by the user's key.
+"""Local activation (`model_route.py`), explicit `local/<slug>/<model>` routing, and `/model` integration.
 
 The direct route reuses the gateway stream parser, so the end-to-end test drives
 the real `_call_backend_stream_impl` against a local OpenAI-compatible server
@@ -78,6 +78,8 @@ class ModelRouteTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         home = Path(self.tmp.name)
+        model_route._READ_CACHE.clear()
+        model_route.clear_vault_session_cache()
         self.patches = [
             mock.patch.object(paths, "MODEL_PROVIDERS_FILE", home / "model_providers.json"),
             mock.patch.object(paths, "MODEL_KEYS_FILE", home / "model_keys.json"),
@@ -92,21 +94,22 @@ class ModelRouteTests(unittest.TestCase):
         self.patches.append(policy_patch)
 
     def tearDown(self):
-        # Reverse order: a later patch of the same attribute must be undone
-        # first, or the attribute is "restored" to the earlier mock for good.
         for patcher in reversed(self.patches):
             patcher.stop()
+        model_route._READ_CACHE.clear()
+        model_route.clear_vault_session_cache()
         self.tmp.cleanup()
 
     def _select(self, name):
         return mock.patch.dict(os.environ, {model_route.ENV_OVERRIDE: name})
 
-    # ── storage and selection ──────────────────────────────────────────────
+    # ── storage, master switch, and explicit local/<slug>/<model> ─────────
 
     def test_default_route_is_the_backend(self):
         with mock.patch.object(model_route.terminal_preferences, "get", return_value=""):
             self.assertEqual(model_route.selected_name(), "laintas")
             self.assertEqual(model_route.resolve(), (None, ""))
+            self.assertFalse(model_route.is_local_activated())
 
     def test_key_is_kept_out_of_the_route_list(self):
         model_route.save_route("ds", "custom", "https://api.deepseek.com/v1", "deepseek-chat", key="sk-secret-abcdef")
@@ -118,12 +121,12 @@ class ModelRouteTests(unittest.TestCase):
         self.assertEqual(model_route.key_preview(route), "sk-…cdef")
 
     def test_reserved_and_plaintext_urls_are_refused(self):
-        for name in ("laintas", "add", "list"):
+        for name in ("laintas", "add", "list", "local", "cloud"):
             with self.assertRaises(ValueError):
                 model_route.save_route(name, "openai", "", "m", key="k")
         with self.assertRaises(ValueError):
             model_route.save_route("x", "custom", "http://example.com/v1", "m", key="k")
-        model_route.save_route("local", "custom", "http://127.0.0.1:8000/v1", "m", key="k")
+        model_route.save_route("local-srv", "custom", "http://127.0.0.1:8000/v1", "m", key="k")
 
     def test_env_key_reference(self):
         model_route.save_route("oa", "openai", "", "gpt-x", key_env="MY_OA_KEY")
@@ -139,6 +142,50 @@ class ModelRouteTests(unittest.TestCase):
         self.assertNotIn("sk-secret", paths.MODEL_KEYS_FILE.read_text())
         model_route.terminal_preferences.delete.assert_called_with(model_route.PREF_KEY)
 
+    def test_local_activation_switch_controls_visibility_and_resolution(self):
+        model_route.save_local_source(
+            "ds",
+            label="DeepSeek",
+            preset="deepseek",
+            base_url="https://api.deepseek.com/v1",
+            models=[
+                {"id": "deepseek-chat", "context_window": 128000, "caps": ["chat"], "enabled": True},
+                {"id": "deepseek-embed", "context_window": 0, "caps": ["embedding"], "enabled": True},
+                {"id": "deepseek-off", "context_window": 0, "caps": ["chat"], "enabled": False},
+            ],
+            key="sk-secret-abcdef",
+        )
+        # Master switch starts OFF -> hidden from /model and refused on resolve
+        self.assertFalse(model_route.is_local_activated())
+        self.assertEqual(model_route.list_active_local_models(), [])
+        route, note = model_route.resolve("local/ds/deepseek-chat")
+        self.assertIsNone(route)
+        self.assertIn("switched off", note)
+
+        # Turn ON -> only enabled chat model is exposed as local/ds/deepseek-chat
+        model_route.set_local_activated(True)
+        listed = model_route.list_active_local_models()
+        self.assertEqual([m["id"] for m in listed], ["local/ds/deepseek-chat"])
+        self.assertEqual(listed[0]["provider"], "local-keys")
+        self.assertIn("Activated · Local", listed[0]["supply"])
+
+        route, note = model_route.resolve("local/ds/deepseek-chat")
+        self.assertEqual(note, "")
+        self.assertEqual(route.model, "deepseek-chat")
+        self.assertEqual(route.context_window, 128000)
+
+        # Disabled model is refused
+        route, note = model_route.resolve("local/ds/deepseek-off")
+        self.assertIsNone(route)
+        self.assertIn("disabled", note)
+
+        # Disabled provider hides models and refuses resolve
+        model_route.update_local_source("ds", status="disabled")
+        self.assertEqual(model_route.list_active_local_models(), [])
+        route, note = model_route.resolve("local/ds/deepseek-chat")
+        self.assertIsNone(route)
+        self.assertIn("disabled", note)
+
     def test_unusable_selection_is_reported_not_silently_rerouted(self):
         with self._select("gone"):
             route, note = model_route.resolve()
@@ -149,9 +196,9 @@ class ModelRouteTests(unittest.TestCase):
 
     def test_policy_can_forbid_direct_routes(self):
         model_route.save_route("ds", "custom", "https://api.deepseek.com/v1", "m", key="sk-secret-abcdef")
+        model_route.set_local_activated(True)
         self.policy = {"directModel": "deny", "_org_policy": True}
-        with self._select("ds"):
-            route, note = model_route.resolve()
+        route, note = model_route.resolve("local/ds/m")
         self.assertIsNone(route)
         self.assertIn("organisation policy", note)
 
@@ -183,7 +230,7 @@ class ModelRouteTests(unittest.TestCase):
         self.assertEqual(headers["Authorization"], "Bearer sk-test-1234567890")
         self.assertNotIn("Cookie", headers)
 
-    def test_end_to_end_stream_through_direct_route(self):
+    def test_end_to_end_stream_through_explicit_local_activated_model(self):
         _FakeProvider.received = []
         server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeProvider)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -194,13 +241,16 @@ class ModelRouteTests(unittest.TestCase):
                              ["m-big", "m-small"])
             with self.assertRaises(RuntimeError):
                 model_route.fetch_models(base, "wrong")
-            model_route.save_route("local", "custom", base, "m-big", key="sk-test-1234567890")
+            models = model_route.verify_local_provider(base, "sk-test-1234567890")
+            model_route.save_local_source("my-local", label="LocalSrv", preset="custom",
+                                          base_url=base, models=models, key="sk-test-1234567890")
+            model_route.set_local_activated(True)
             session = {"headers": {"Authorization": "Bearer laintas-session"},
                        "cookies": {"sid": "laintas-cookie"}}
-            with self._select("local"), \
-                    mock.patch.object(laintas_cli.usage_tracker, "record") as record:
+            with mock.patch.object(laintas_cli.usage_tracker, "record") as record:
                 result = laintas_cli._call_backend_stream_impl(
                     session, "read a.txt", "SYS", "/tmp",
+                    model_override="local/my-local/m-big",
                     messages=[{"role": "user", "content": "read a.txt"}],
                     tools_enabled=False)
         finally:
@@ -221,6 +271,7 @@ class ModelRouteTests(unittest.TestCase):
         self.assertEqual(billing.get("promptTokens"), 120)
         self.assertEqual(billing.get("billingDomain"), "direct")
         self.assertFalse(record.call_args.kwargs["official"])
+        self.assertEqual(result["_budget"]["contextWindow"], 200000)
 
     # ── thinking gear and context window ──────────────────────────────────
 
@@ -242,11 +293,11 @@ class ModelRouteTests(unittest.TestCase):
         model_route.set_route_model("or", "", 64000)
         self.assertEqual(model_route.get_route("or").context_window, 64000)
 
-    def test_live_model_is_the_direct_one(self):
+    def test_live_model_strips_local_prefix_for_status(self):
         import agent_loop
-        model_route.save_route("or", "custom", "https://openrouter.ai/api/v1", "vendor/model-x", key="k")
-        with self._select("or"):
+        with mock.patch.object(laintas_cli, "get_selected_model", return_value="local/or/vendor/model-x"):
             self.assertEqual(agent_loop._live_status_model(), "vendor/model-x")
+        self.assertEqual(laintas_cli._model_display_name("local/or/vendor/model-x"), "vendor/model-x")
 
     def _serve(self):
         _FakeProvider.received = []
@@ -260,48 +311,42 @@ class ModelRouteTests(unittest.TestCase):
         base = self._serve()
         catalog = model_route.fetch_catalog(base, "sk-test-1234567890")
         self.assertEqual(catalog, {"m-small": 0, "m-big": 200000})
-        model_route.save_route("local", "custom", base, "m-small",
+        model_route.save_route("srv", "custom", base, "m-small",
                                key="sk-test-1234567890", windows=catalog)
-        with self._select("local"), \
-                mock.patch.object(laintas_cli, "get_runtime_config",
-                                  side_effect=lambda k: "high" if k == "reasoning_effort" else 0), \
+        model_route.set_local_activated(True)
+        with mock.patch.object(laintas_cli, "get_runtime_config",
+                               side_effect=lambda k: "high" if k == "reasoning_effort" else 0), \
                 mock.patch.object(laintas_cli.usage_tracker, "record"):
             result = laintas_cli._call_backend_stream_impl(
-                {}, "hi", "SYS", "/tmp", tools_enabled=False)
+                {}, "hi", "SYS", "/tmp",
+                model_override="local/srv/m-small",
+                tools_enabled=False)
         self.assertFalse(result.get("error"), result)
         sent = [r["body"] for r in _FakeProvider.received]
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0]["reasoning_effort"], "high")
         self.assertNotIn("reasoning_effort", sent[1])
-        self.assertTrue(model_route.get_route("local").reasoning_unsupported)
-
-    def test_window_reaches_the_loop(self):
-        base = self._serve()
-        model_route.save_route("local", "custom", base, "m-big",
-                               key="sk-test-1234567890", windows={"m-big": 200000})
-        with self._select("local"), mock.patch.object(laintas_cli.usage_tracker, "record"):
-            result = laintas_cli._call_backend_stream_impl(
-                {}, "hi", "SYS", "/tmp", tools_enabled=False)
-        self.assertEqual(result["_budget"]["contextWindow"], 200000)
+        self.assertTrue(model_route.get_route("srv").reasoning_unsupported)
 
     def test_blocked_route_refuses_the_turn(self):
         model_route.save_route("ds", "custom", "https://api.deepseek.com/v1", "m", key="sk-secret-abcdef")
+        model_route.set_local_activated(True)
         self.policy = {"directModel": "deny"}
-        with self._select("ds"), mock.patch.object(laintas_cli.requests, "post") as post:
+        with mock.patch.object(laintas_cli.requests, "post") as post:
             result = laintas_cli._call_backend_stream_impl(
-                {}, "hi", "SYS", "/tmp", tools_enabled=False)
+                {}, "hi", "SYS", "/tmp",
+                model_override="local/ds/m",
+                tools_enabled=False)
         post.assert_not_called()
         self.assertTrue(result["error"])
         self.assertEqual(result["error_code"], "model_route")
 
+    # ── /model cleanup: parasitic route|add|remove are gone, /active owns BYOK ─
 
-    # ── /model: the route lives in the model command and its picker ────────
-
-    def _model_command(self, *, fetched=None, fetch_error=None):
-        """Patch just enough of the REPL for `_cmd_model` on term0."""
+    def _model_command(self, *, fetched=None, fetch_error=None, current_override="glm-5.3"):
         store = {}
         prefs = model_route.terminal_preferences
-        terminal = mock.Mock(stationed_agent_id="primary", model_override="glm-5.3",
+        terminal = mock.Mock(stationed_agent_id="primary", model_override=current_override,
                              provider_override="")
         stack = [
             mock.patch.object(prefs, "get", side_effect=lambda k, d=None: store.get(k, d)),
@@ -326,170 +371,77 @@ class ModelRouteTests(unittest.TestCase):
     def _run_model(self, *args):
         laintas_cli._cmd_model(["/model", *args], " ".join(args), {})
 
-    def test_backend_no_longer_owns_the_route(self):
-        with mock.patch.object(laintas_cli, "_cmd_model_route") as route:
-            laintas_cli._cmd_backend(["/backend", "model", "ds"])
-        route.assert_not_called()
+    def test_parasitic_model_byok_subcommands_are_removed(self):
+        model_spec = next(s for s in laintas_cli.COMMAND_SPECS if s.name == "/model")
+        for removed in ("route", "add", "remove"):
+            self.assertNotIn(removed, model_spec.subcommands)
+            self.assertNotIn(("/model", removed), laintas_cli._SLASH_ARG_RULES)
+        self.assertFalse(hasattr(laintas_cli, "_cmd_model_route"))
+        self.assertFalse(hasattr(laintas_cli, "_model_route_add"))
 
-    def test_model_route_selects_and_returns(self):
-        model_route.save_route("ds", "custom", "https://api.deepseek.com/v1", "deepseek-chat", key="sk-secret-abcdef")
-        store = self._model_command()
-        self._run_model("route", "ds")
-        self.assertEqual(store.get(model_route.PREF_KEY), "ds")
-        self._run_model("route", "laintas")
-        self.assertNotIn(model_route.PREF_KEY, store)
+        # /active is registered as a private zero-arg command
+        active_spec = next(s for s in laintas_cli.COMMAND_SPECS if s.name == "/active")
+        self.assertIn("/activate", active_spec.aliases)
+        self.assertIn(("/active",), laintas_cli._SLASH_ARG_RULES)
+        self.assertTrue(laintas_cli._is_private_command("/active"))
+        self.assertTrue(laintas_cli._is_private_command("/activate"))
+        self.assertTrue(laintas_cli._is_private_command("/vault"))
 
-    def test_model_remove_is_a_top_level_word(self):
-        model_route.save_route("ds", "custom", "https://api.deepseek.com/v1", "deepseek-chat", key="sk-secret-abcdef")
-        self._model_command()
-        self._run_model("remove", "ds")
-        self.assertIsNone(model_route.get_route("ds"))
+    def test_picker_lists_local_activated_models_only_when_switch_is_on(self):
+        model_route.save_local_source(
+            "ds", label="DeepSeek", preset="deepseek",
+            base_url="https://api.deepseek.com/v1",
+            models=[{"id": "deepseek-chat", "context_window": 128000, "caps": ["chat"], "enabled": True}],
+            key="sk-secret-abcdef",
+        )
+        # Switch OFF: only auto + backend model appear
+        self._model_command(fetched=[{"id": "kimi-k2.7-code", "provider": ""}])
+        seen_off = {}
+        with mock.patch.object(laintas_cli.sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(laintas_cli, "select_dialog",
+                                  side_effect=lambda labels, **kw: (seen_off.setdefault("labels", labels), None)[1]):
+            self._run_model()
+        self.assertEqual(len(seen_off["labels"]), 2)
 
-    def test_choosing_a_backend_model_leaves_the_direct_route(self):
-        model_route.save_route("ds", "custom", "https://api.deepseek.com/v1", "deepseek-chat", key="sk-secret-abcdef")
-        store = self._model_command()
-        store[model_route.PREF_KEY] = "ds"
-        self._run_model("kimi-k2.7-code")
-        self.assertNotIn(model_route.PREF_KEY, store)
-        laintas_cli.set_terminal_model_selection.assert_called_with(
-            "term0", "kimi-k2.7-code", "")
-
-    def test_picker_lists_routes_after_backend_models(self):
-        model_route.save_route("ds", "custom", "https://api.deepseek.com/v1", "deepseek-chat", key="sk-secret-abcdef")
-        store = self._model_command(fetched=[{"id": "kimi-k2.7-code", "provider": ""}])
-        store[model_route.PREF_KEY] = "ds"
-        seen = {}
+        # Switch ON: local/ds/deepseek-chat appears with Activated · Local tag & stripped display name
+        model_route.set_local_activated(True)
+        self._model_command(
+            fetched=[{"id": "kimi-k2.7-code", "provider": ""}],
+            current_override="local/ds/deepseek-chat",
+        )
+        seen_on = {}
 
         def pick(labels, **kwargs):
-            seen["labels"], seen["index"] = labels, kwargs.get("selected_index")
+            seen_on["labels"], seen_on["index"] = labels, kwargs.get("selected_index")
             return labels[-1]
 
         with mock.patch.object(laintas_cli.sys.stdin, "isatty", return_value=True), \
                 mock.patch.object(laintas_cli, "select_dialog", side_effect=pick):
             self._run_model()
-        # auto, backend model, route; settings stay under /model routing.
-        self.assertEqual(len(seen["labels"]), 3)
-        self.assertFalse(any("auto-routing settings" in label for label in seen["labels"]))
-        self.assertIn("deepseek-chat", seen["labels"][2][0])
-        self.assertEqual(seen["index"], 2)                # the active route is current
-        self.assertTrue(seen["labels"][2][0].startswith(" *"))
-        self.assertFalse(seen["labels"][0][0].startswith(" *"))
-        self.assertFalse(seen["labels"][1][0].startswith(" *"))
-        self.assertEqual(store.get(model_route.PREF_KEY), "ds")
+        self.assertEqual(len(seen_on["labels"]), 3)
+        self.assertIn("deepseek-chat", seen_on["labels"][2][0])
+        self.assertNotIn("local/ds/", seen_on["labels"][2][0])
+        self.assertIn("Activated · Local", seen_on["labels"][2][1])
+        self.assertEqual(seen_on["index"], 2)
+        laintas_cli.set_terminal_model_selection.assert_called_with(
+            "term0", "local/ds/deepseek-chat", "local-keys")
 
-    def test_picker_offers_routes_when_the_backend_list_fails(self):
-        model_route.save_route("ds", "custom", "https://api.deepseek.com/v1", "deepseek-chat", key="sk-secret-abcdef")
-        store = self._model_command(fetch_error=RuntimeError("offline"))
+    def test_picker_offers_local_activated_models_when_backend_fails_offline(self):
+        model_route.save_local_source(
+            "ds", label="DeepSeek", preset="deepseek",
+            base_url="https://api.deepseek.com/v1",
+            models=[{"id": "deepseek-chat", "context_window": 0, "caps": ["chat"], "enabled": True}],
+            key="sk-secret-abcdef",
+        )
+        model_route.set_local_activated(True)
+        self._model_command(fetch_error=RuntimeError("offline"))
         with mock.patch.object(laintas_cli.sys.stdin, "isatty", return_value=True), \
                 mock.patch.object(laintas_cli, "select_dialog",
                                   side_effect=lambda labels, **_: labels[-1]):
             self._run_model()
-        self.assertEqual(store.get(model_route.PREF_KEY), "ds")
+        laintas_cli.set_terminal_model_selection.assert_called_with(
+            "term0", "local/ds/deepseek-chat", "local-keys")
 
-    # ── /model add: positional arguments, hints, and keeping the key private ─
-
-    def _serve_catalog(self):
-        server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeProvider)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        self.addCleanup(server.shutdown)
-        return f"http://127.0.0.1:{server.server_address[1]}/v1"
-
-    def _add(self, *args, tty=False):
-        with mock.patch.object(laintas_cli.sys.stdin, "isatty", return_value=tty):
-            laintas_cli._cmd_model(["/model", "add", *args], "add " + " ".join(args), {})
-
-    def test_add_takes_everything_inline(self):
-        base = self._serve_catalog()
-        self._model_command()
-        self._add("custom", base, "sk-test-1234567890", "m-big", "mine")
-        route = model_route.get_route("mine")
-        self.assertEqual((route.model, route.base_url), ("m-big", base))
-        self.assertEqual(route.context_window, 200000)
-        self.assertEqual(model_route.api_key(route), "sk-test-1234567890")
-
-    def test_add_defaults_the_name_to_the_provider(self):
-        base = self._serve_catalog()
-        self._model_command()
-        self._add("custom", base, "sk-test-1234567890", "m-small")
-        self.assertEqual(model_route.get_route("custom").model, "m-small")
-
-    def test_add_refuses_a_bad_key_and_saves_nothing(self):
-        base = self._serve_catalog()
-        self._model_command()
-        self._add("custom", base, "wrong-key", "m-big", "mine")
-        self.assertIsNone(model_route.get_route("mine"))
-
-    def test_add_without_a_terminal_names_what_is_missing(self):
-        base = self._serve_catalog()
-        self._model_command()
-        with mock.patch.object(laintas_cli.console, "print") as out:
-            self._add("custom", base, "sk-test-1234567890")
-        said = " ".join(str(c.args[0]) for c in out.call_args_list)
-        self.assertIn("Missing the model", said)
-        self.assertIn("m-big", said)
-        self.assertEqual(model_route.list_routes(), [])
-        with mock.patch.object(laintas_cli.console, "print") as out:
-            self._add("nosuch")
-        self.assertIn("Unknown provider", str(out.call_args_list[0].args[0]))
-
-    def test_add_env_reference_stores_no_key(self):
-        base = self._serve_catalog()
-        self._model_command()
-        with mock.patch.dict(os.environ, {"FAKE_PROVIDER_KEY": "sk-test-1234567890"}):
-            self._add("custom", base, "$FAKE_PROVIDER_KEY", "m-big", "envy")
-        self.assertEqual(model_route.key_preview(model_route.get_route("envy")),
-                         "$FAKE_PROVIDER_KEY")
-        self.assertNotIn("envy", json.loads(paths.MODEL_KEYS_FILE.read_text()))
-
-    def test_add_line_with_a_key_stays_out_of_history(self):
-        private = laintas_cli._is_private_command
-        self.assertTrue(private("/model add openai sk-live-123 gpt-5"))
-        self.assertTrue(private("/model add custom https://h/v1 sk-live-123"))
-        self.assertFalse(private("/model add custom https://h/v1"))
-        self.assertFalse(private("/model add openai $OPENAI_API_KEY gpt-5"))
-        self.assertFalse(private("/model add openai"))
-        self.assertTrue(private("/password"))
-
-    def _rows(self, *prior):
-        return dict(laintas_cli._dynamic_arg_candidates("/model", list(prior), ""))
-
-    def test_every_add_position_shows_a_hint_row(self):
-        self.assertEqual(sorted(self._rows("add")), ["claude", "custom", "openai"])
-        self.assertIn("<key>", self._rows("add", "openai"))
-        self.assertIn("$", self._rows("add", "openai"))
-        self.assertIn("<base-url>", self._rows("add", "custom"))
-        self.assertIn("<key>", self._rows("add", "custom", "https://h/v1"))
-        self.assertIn("<name>", self._rows("add", "openai", "k", "m"))
-        self.assertIn("openai", self._rows("add", "openai", "k", "m"))
-        self.assertIn("<Enter>", self._rows("add", "openai", "k", "m", "n"))
-
-    def test_model_position_lists_the_providers_models(self):
-        base = self._serve_catalog()
-        rows = self._rows("add", "custom", base, "sk-test-1234567890")
-        self.assertIn("<model>", rows)
-        self.assertIn("m-big", rows)
-        self.assertIn("m-small", rows)
-        bad = self._rows("add", "custom", base, "wrong-key")
-        self.assertIn("key check failed", bad["<error>"])
-
-    def test_tab_offers_key_variables_but_not_tokens(self):
-        with mock.patch.dict(os.environ, {"OPENAI_API_KEY": "x", "SOME_TOKEN": "y"}):
-            rows = self._rows("add", "openai")
-        self.assertIn("$OPENAI_API_KEY", rows)
-        self.assertNotIn("$SOME_TOKEN", rows)
-
-    def test_hint_rows_insert_nothing(self):
-        completer = laintas_cli.MetaCompleter()
-        from prompt_toolkit.document import Document
-        text = "/model add "
-        items = list(completer.get_completions(Document(text, len(text)), None))
-        self.assertEqual(sorted(c.display_text for c in items),
-                         ["claude", "custom", "openai"])
-        text = "/model add openai "
-        items = list(completer.get_completions(Document(text, len(text)), None))
-        hint = [c for c in items if c.display_text == "<key>"]
-        self.assertEqual(len(hint), 1)
-        self.assertEqual(hint[0].text, "")
 
 if __name__ == "__main__":
     unittest.main()

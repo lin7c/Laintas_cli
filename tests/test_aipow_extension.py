@@ -105,6 +105,8 @@ class ObserveContractTests(unittest.TestCase):
     """`ctx.on` itself, independent of AI-PoW."""
 
     def _load(self, capabilities, body):
+        import paths as _paths
+        import trust_store
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         directory = Path(tmp.name) / "watcher"
@@ -113,6 +115,12 @@ class ObserveContractTests(unittest.TestCase):
             "schemaVersion": 2, "name": "watcher", "version": "1.0.0",
             "entrypoint": "main.py", "capabilities": capabilities}))
         (directory / "main.py").write_text(body)
+        trust_patcher = mock.patch.object(_paths, "TRUST_FILE", Path(tmp.name) / "trust.json")
+        trust_patcher.start()
+        self.addCleanup(trust_patcher.stop)
+        trust_store.trust_extension(
+            "runtime", "watcher", directory / "main.py",
+            related_paths=extension_runtime.related_trust_paths(directory))
         runtime = extension_runtime.ExtensionRuntime()
         patcher = mock.patch.object(extension_runtime, "_extension_roots",
                                     return_value=[Path(tmp.name)])
@@ -174,9 +182,18 @@ class ObserveContractTests(unittest.TestCase):
 
 class TargetTests(unittest.TestCase):
     def setUp(self):
+        import paths as _paths
+        import trust_store
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ext_dir = ROOT / "extensions" / "ai-pow"
         runtime = extension_runtime.ExtensionRuntime()
-        with mock.patch.object(extension_runtime, "_extension_roots",
-                               return_value=[ROOT / "extensions"]):
+        with mock.patch.object(_paths, "TRUST_FILE", Path(tmp.name) / "trust.json"), \
+                mock.patch.object(extension_runtime, "_extension_roots",
+                                  return_value=[ROOT / "extensions"]):
+            trust_store.trust_extension(
+                "runtime", "ai-pow", ext_dir / "main.py",
+                related_paths=extension_runtime.related_trust_paths(ext_dir))
             loaded, message = runtime.load("ai-pow")
         self.assertTrue(loaded, message)
         self.addCleanup(runtime.unload, "ai-pow")
@@ -222,6 +239,15 @@ class RoutingTests(unittest.TestCase):
         self.runtime = extension_runtime.ExtensionRuntime()
         self.console = RecordingConsole()
         self.runtime.configure(console=self.console)
+        import paths as _paths
+        import trust_store
+        trust_patch = mock.patch.object(_paths, "TRUST_FILE", self.home / "trust.json")
+        trust_patch.start()
+        self.addCleanup(trust_patch.stop)
+        ext_dir = ROOT / "extensions" / "ai-pow"
+        trust_store.trust_extension(
+            "runtime", "ai-pow", ext_dir / "main.py",
+            related_paths=extension_runtime.related_trust_paths(ext_dir))
         patcher = mock.patch.object(extension_runtime, "_extension_roots",
                                     return_value=[ROOT / "extensions"])
         patcher.start()
@@ -448,13 +474,20 @@ class RoutingTests(unittest.TestCase):
 class LauncherTests(unittest.TestCase):
     def test_laintas_pow_serves_the_standalone_cli(self):
         import laintas_cli
+        import paths as _paths
+        import trust_store
         with tempfile.TemporaryDirectory() as tmp:
             root = make_repo(Path(tmp) / "repo")
+            ext_dir = ROOT / "extensions" / "ai-pow"
             runtime = extension_runtime.ExtensionRuntime()
-            with mock.patch.object(extension_runtime, "_runtime", runtime), \
+            with mock.patch.object(_paths, "TRUST_FILE", Path(tmp) / "trust.json"), \
+                    mock.patch.object(extension_runtime, "_runtime", runtime), \
                     mock.patch.object(extension_runtime, "_extension_roots",
                                       return_value=[ROOT / "extensions"]), \
                     mock.patch("sys.stdout") as out:
+                trust_store.trust_extension(
+                    "runtime", "ai-pow", ext_dir / "main.py",
+                    related_paths=extension_runtime.related_trust_paths(ext_dir))
                 code = laintas_cli._run_pow_command(["--cwd", root, "init", "--no-hook"])
                 self.assertEqual(code, 0)
                 module = runtime.loaded_module("ai-pow")

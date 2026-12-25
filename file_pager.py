@@ -39,6 +39,7 @@ outgoing request lives in agent_loop.
 from __future__ import annotations
 
 import ast
+import bisect
 import os
 import re
 import threading
@@ -146,6 +147,11 @@ _TS_BOUNDARY = re.compile(
     r"^(?:export |function |class |interface |type |const |async function )")
 _MD_BOUNDARY = re.compile(r"^#{1,3} ")
 
+_PY_BOUNDARY_B = re.compile(rb"^(?:@|def |class |async def )")
+_TS_BOUNDARY_B = re.compile(
+    rb"^(?:export |function |class |interface |type |const |async function )")
+_MD_BOUNDARY_B = re.compile(rb"^#{1,3} ")
+
 
 def _boundary_re(path: str):
     ext = os.path.splitext(path)[1].lower()
@@ -155,6 +161,17 @@ def _boundary_re(path: str):
         return _TS_BOUNDARY
     if ext in (".md", ".markdown"):
         return _MD_BOUNDARY
+    return None
+
+
+def _boundary_re_bytes(path: str):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".py":
+        return _PY_BOUNDARY_B
+    if ext in (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"):
+        return _TS_BOUNDARY_B
+    if ext in (".md", ".markdown"):
+        return _MD_BOUNDARY_B
     return None
 
 
@@ -169,27 +186,27 @@ def build_page_table(path: str, page_chars: int) -> list:
     Deterministic for a given (file content, page_chars): the same inputs give
     byte-identical pages, which is what lets a page number be quoted later.
     """
+    # One binary pass collects both the per-line widths and the structural
+    # boundary lines. This used to open the file twice -- once in binary for
+    # widths, once decoded for boundaries -- doubling the read on every
+    # first open of a large file. The boundary patterns are pure ASCII, so
+    # matching them against raw bytes gives the same lines.
+    boundary_b = _boundary_re_bytes(path)
+    widths: list = []
+    starts: list = []
     try:
         with open(path, "rb") as fh:
-            widths = [len(raw) for raw in fh]
+            for raw in fh:
+                widths.append(len(raw))
+                if boundary_b is not None and boundary_b.match(raw):
+                    starts.append(len(widths))
     except OSError:
         return []
     total = len(widths)
     if total == 0:
         return []
 
-    boundary = _boundary_re(path)
-    starts: Optional[list] = None
-    if boundary is not None:
-        starts = []
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                for no, line in enumerate(fh, 1):
-                    if boundary.match(line):
-                        starts.append(no)
-        except OSError:
-            starts = None
-    start_set = set(starts or ())
+    start_set = set(starts)
 
     pages: list = []
     line = 1
@@ -241,6 +258,57 @@ _TS_INDEX = re.compile(
     r"|(?:const|let)\s+(?P<const>\w+)\s*[:=][^=])")
 
 
+#: Parsed Python symbol index per (path, fingerprint): the full sorted
+#: [(lineno, entry), ...] list, so a page turn slices it with bisect
+#: instead of re-reading and re-parsing the whole file for every stub.
+#: Bounded like the body cache; a stale entry is keyed out by the
+#: fingerprint, never served for a changed file.
+_PY_INDEX_CACHE: "dict[tuple, list]" = {}
+_PY_INDEX_CACHE_LOCK = threading.Lock()
+MAX_PY_INDEX_FILES = 32
+
+
+def _py_symbol_index(path: str, text: Optional[str] = None) -> list:
+    """Every def/class in the file as sorted (lineno, entry) pairs.
+
+    Only statement nodes are visited: definitions live in statement
+    bodies, so descending into every expression subtree (the old
+    ast.walk) bought nothing but traversal cost on large files.
+    """
+    key = (path, fingerprint(path))
+    with _PY_INDEX_CACHE_LOCK:
+        hit = _PY_INDEX_CACHE.get(key)
+        if hit is not None:
+            return hit
+    if text is None:
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            return []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    entries: list = []
+    stack = [tree]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef)):
+            line = int(getattr(node, "lineno", 0) or 0)
+            kind = "class" if isinstance(node, ast.ClassDef) else "def"
+            entries.append((line, f"{kind} {node.name} {line}"))
+        stack.extend(child for child in ast.iter_child_nodes(node)
+                     if isinstance(child, ast.stmt))
+    entries.sort()
+    with _PY_INDEX_CACHE_LOCK:
+        _PY_INDEX_CACHE[key] = entries
+        while len(_PY_INDEX_CACHE) > MAX_PY_INDEX_FILES:
+            _PY_INDEX_CACHE.pop(next(iter(_PY_INDEX_CACHE)), None)
+    return entries
+
+
 def index_entries(path: str, start: int, end: int) -> list:
     """What this line range DEFINES, as "kind name line" strings.
 
@@ -249,28 +317,17 @@ def index_entries(path: str, start: int, end: int) -> list:
     anchor.
     """
     ext = os.path.splitext(path)[1].lower()
+    if ext == ".py":
+        index = _py_symbol_index(path)
+        lo = bisect.bisect_left(index, (start, ""))
+        hi = bisect.bisect_right(index, (end, "\U0010ffff"))
+        return [e for _, e in index[lo:hi][:MAX_INDEX_ENTRIES]]
     try:
-        text = open(path, "r", encoding="utf-8", errors="replace").read()
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
     except OSError:
         return []
     entries: list = []
-    if ext == ".py":
-        try:
-            tree = ast.parse(text)
-        except SyntaxError:
-            tree = None
-        if tree is not None:
-            for node in ast.walk(tree):
-                if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                         ast.ClassDef)):
-                    continue
-                line = int(getattr(node, "lineno", 0) or 0)
-                if not (start <= line <= end):
-                    continue
-                kind = "class" if isinstance(node, ast.ClassDef) else "def"
-                entries.append((line, f"{kind} {node.name} {line}"))
-            entries.sort()
-            return [e for _, e in entries[:MAX_INDEX_ENTRIES]]
     lines = text.splitlines()
     for no in range(start, min(end, len(lines)) + 1):
         line = lines[no - 1]
@@ -385,10 +442,11 @@ def note_page_delivered(entry: dict, path: str, page: int) -> int:
     key = str(page)
     reads[key] = int(reads.get(key, 0)) + 1
     entry["page"] = page
-    if not entry.get("stubs", {}).get(key):
-        span = entry["pages"][page - 1]
+    pages = entry.get("pages") or []
+    if pages and 1 <= page <= len(pages) and not entry.get("stubs", {}).get(key):
+        span = pages[page - 1]
         entry.setdefault("stubs", {})[key] = render_stub(
-            path, page, len(entry["pages"]), span[0], span[1],
+            path, page, len(pages), span[0], span[1],
             index_entries(path, span[0], span[1]))
     return reads[key]
 
@@ -564,11 +622,24 @@ def note_window(state: dict, path: str, start: int, end: int) -> int:
     return streak
 
 
-def walk_notice(path: str, start: int, streak: int, page_chars: int) -> str:
+def walk_notice(path: str, start: int, streak: int, page_chars: int,
+                state: Optional[dict] = None) -> str:
     """What to tell a caller that is turning pages by hand."""
     if streak < WALK_NOTICE_AFTER:
         return ""
-    pages = build_page_table(path, page_chars_for(page_chars))
+    pages = None
+    if isinstance(state, dict):
+        # Reuse the table this agent already built for the file when it is
+        # still the table for the current version and page size; rebuilding
+        # it here would re-read the whole file just to word a notice.
+        entry = (state.get("_pager") or {}).get(path)
+        if (isinstance(entry, dict) and entry.get("pages")
+                and tuple(entry.get("fp") or ()) == tuple(fingerprint(path))
+                and int(entry.get("page_chars") or 0)
+                == page_chars_for(page_chars)):
+            pages = entry["pages"]
+    if pages is None:
+        pages = build_page_table(path, page_chars_for(page_chars))
     if not pages:
         return ""
     page = page_of_line(pages, start)

@@ -1,0 +1,1 @@
+{"author":{"name":"laintas"},"capabilities":["fs.read","fs.write","shell"],"description":"SSH: connect to saved hosts with passwords from the /password vault -- enter a remote laintas-cli, attach it as a child terminal, or open a plain shell","entrypoint":"main.py","license":"MIT","minCliVersion":"1.31.0","name":"ssh","schemaVersion":2,"version":"0.1.0"}

@@ -37,6 +37,16 @@ from typing import Optional
 _SHELL_WRAPPERS = {"sh", "bash", "zsh", "dash", "ksh", "ash", "busybox"}
 _WRAPPER_STRING_FLAGS = {"-c", "--command"}
 
+
+def _is_wrapper_string_flag(word: str) -> bool:
+    """True for `-c`, `--command`, or combined short flags containing `c` (e.g. `-lc`, `-ec`)."""
+    if word in _WRAPPER_STRING_FLAGS:
+        return True
+    if (len(word) >= 2 and word.startswith("-") and not word.startswith("--")
+            and word[1:].isalpha() and "c" in word[1:]):
+        return True
+    return False
+
 # Commands that consume a shell script on stdin. `echo "rm -rf /" | sh` is the
 # canonical form of this trick.
 _STDIN_SHELLS = _SHELL_WRAPPERS | {"eval"}
@@ -45,14 +55,18 @@ _STDIN_SHELLS = _SHELL_WRAPPERS | {"eval"}
 # not `nohup`. The parser already looks inside interpreters (`sh -c …`); these are
 # the same idea from the other direction, and were the other half of the hole —
 # a rule that reads only the first word sees `nohup` and waves the payload past.
-#
-# Only prefixes with one calling convention are here: their own flags start with
-# `-`, and the command begins at the first word that is neither a flag nor (for
-# `env`) a VAR=value assignment. Prefixes that take a positional argument before
-# the command — `timeout 5 …`, `xargs -n1 …` — are deliberately excluded: their
-# duration/count word cannot be told from a command word without per-tool
-# knowledge, and guessing wrong there would hide a command rather than surface it.
-_TRANSPARENT_PREFIXES = {"nohup", "command", "exec", "setsid", "env"}
+_TRANSPARENT_PREFIXES = {"nohup", "command", "exec", "setsid", "env", "sudo", "nice", "time", "stdbuf", "timeout"}
+
+# Short/long options that consume a following separate value argument for
+# prefixes that we unwrap structurally.
+_PREFIX_VALUE_FLAGS: dict[str, set[str]] = {
+    "sudo": {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U",
+             "--user", "--group", "--chdir", "--host", "--prompt", "--role", "--type"},
+    "nice": {"-n", "--adjustment"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+}
 
 
 def _prefix_payload(program: str, rest: list) -> str:
@@ -62,11 +76,30 @@ def _prefix_payload(program: str, rest: list) -> str:
     for re-analysis, because an extra command inspected is safe while a command
     skipped is the bypass this closes.
     """
-    for idx, word in enumerate(rest):
+    value_flags = _PREFIX_VALUE_FLAGS.get(program, set())
+    idx = 0
+    n = len(rest)
+    saw_timeout_duration = False
+    while idx < n:
+        word = rest[idx]
+        if word == "--":
+            idx += 1
+            break
         if word.startswith("-"):
-            continue                       # the prefix's own option
-        if program == "env" and _ASSIGNMENT_RE.match(word):
-            continue                       # `env FOO=bar cmd` — assignment, not the command
+            if word in value_flags and idx + 1 < n:
+                idx += 2
+                continue
+            idx += 1
+            continue
+        if program in ("env", "sudo") and _ASSIGNMENT_RE.match(word):
+            idx += 1
+            continue
+        if program == "timeout" and not saw_timeout_duration:
+            saw_timeout_duration = True
+            idx += 1
+            continue
+        return " ".join(rest[idx:])
+    if idx < n:
         return " ".join(rest[idx:])
     return ""
 
@@ -123,7 +156,8 @@ def _split_tokens(text: str) -> tuple:
     operators = []
     i, n = 0, len(text)
     quote = None          # None | "'" | '"'
-    depth = 0             # $( … ) nesting
+    in_backtick = False   # ` … ` command substitution
+    depth = 0             # $( … ) / <( … ) nesting
 
     def flush():
         if current:
@@ -151,10 +185,27 @@ def _split_tokens(text: str) -> tuple:
             i += 1
             continue
 
+        if in_backtick:
+            current.append(ch)
+            if ch == "\\" and i + 1 < n:
+                current.append(text[i + 1])
+                i += 2
+                continue
+            if ch == "`":
+                in_backtick = False
+            i += 1
+            continue
+
         if ch == "\\" and i + 1 < n:
             current.append(ch)
             current.append(text[i + 1])
             i += 2
+            continue
+
+        if ch == "`":
+            in_backtick = True
+            current.append(ch)
+            i += 1
             continue
 
         if ch in ("'", '"'):
@@ -163,10 +214,16 @@ def _split_tokens(text: str) -> tuple:
             i += 1
             continue
 
-        if ch == "$" and i + 1 < n and text[i + 1] == "(":
+        if ch in ("$", "<", ">") and i + 1 < n and text[i + 1] == "(":
             depth += 1
             current.append(text[i:i + 2])
             i += 2
+            continue
+
+        if ch == "(" and depth > 0:
+            depth += 1
+            current.append(ch)
+            i += 1
             continue
 
         if ch == ")" and depth > 0:
@@ -176,6 +233,22 @@ def _split_tokens(text: str) -> tuple:
             continue
 
         if depth == 0:
+            if ch == "#" and not current:
+                # Shell comment runs to end of line.
+                while i < n and text[i] != "\n":
+                    i += 1
+                continue
+            if ch == "(" and not current:
+                operators.append("(")
+                tokens.append("(")
+                i += 1
+                continue
+            if ch == ")":
+                flush()
+                operators.append(")")
+                tokens.append(")")
+                i += 1
+                continue
             two = text[i:i + 2]
             if two in ("&&", "||", ";;"):
                 flush()
@@ -201,7 +274,7 @@ def _split_tokens(text: str) -> tuple:
     return tokens, operators
 
 
-_OPERATORS = {"&&", "||", ";;", ";", "|", "&", "\n"}
+_OPERATORS = {"&&", "||", ";;", ";", "|", "&", "\n", "(", ")"}
 
 
 _HEREDOC_START_RE = re.compile(
@@ -227,13 +300,46 @@ def _is_quoted_at(line: str, index: int) -> bool:
     return quote is not None
 
 
+def _strip_shell_comment(line: str) -> str:
+    """Return *line* up to the first unquoted shell `#` comment."""
+    quote = None
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == 0 or line[i - 1] in " \t;|&({"):
+            return line[:i]
+        i += 1
+    return line
+
+
 def _heredoc_starts(line: str) -> list:
     """Every heredoc opened on ``line`` as (delimiter, strip_tabs, expands)."""
+    code = _strip_shell_comment(line)
     specs = []
-    for match in _HEREDOC_START_RE.finditer(line):
-        if line[match.start():match.start() + 3] == "<<<":
+    for match in _HEREDOC_START_RE.finditer(code):
+        if code[match.start():match.start() + 3] == "<<<":
             continue          # herestring: its word is data on one line
-        if _is_quoted_at(line, match.start()):
+        if _is_quoted_at(code, match.start()):
             continue
         delim = match.group("delim")
         # `<<'EOF'`, `<<"EOF"` and `<<\EOF` all suppress expansion; a bare
@@ -341,7 +447,121 @@ def _unquote(word: str) -> tuple:
 
 
 def _has_substitution(word: str) -> bool:
-    return "$(" in word or "`" in word
+    extracted, malformed = _extract_nested_commands(word)
+    return bool(extracted) or malformed
+
+
+def _extract_nested_commands(word: str) -> tuple[list[str], bool]:
+    """Extract live command/process substitutions (`$(...)`, `` `...` ``, `<(...)`, `>(...)`).
+
+    Respects single quotes (which suppress all expansion), double quotes (which
+    allow `$(...)` and backticks), and nested parentheses. Returns
+    ``(inner_commands, malformed)`` where ``malformed`` is True if an unclosed
+    substitution was found so callers can fail closed with ``RISK_UNRESOLVED``.
+    """
+    extracted: list[str] = []
+    malformed = False
+    i, n = 0, len(word)
+    quote = None
+
+    while i < n:
+        ch = word[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "'" and quote is None:
+            quote = "'"
+            i += 1
+            continue
+        if ch == '"':
+            quote = None if quote == '"' else '"'
+            i += 1
+            continue
+
+        # Arithmetic expansion $(( ... )): scan inside for nested $(...) rather
+        # than treating the arithmetic expression itself as a shell command.
+        if word[i:i + 3] == "$((":
+            i += 3
+            continue
+
+        # $( ... ) anywhere outside single quotes; <( ... ) and >( ... ) outside all quotes.
+        is_cmd_sub = (ch == "$" and i + 1 < n and word[i + 1] == "(")
+        is_proc_sub = (quote is None and ch in ("<", ">") and i + 1 < n and word[i + 1] == "(")
+        if is_cmd_sub or is_proc_sub:
+            start = i + 2
+            j = start
+            depth = 1
+            inner_q = None
+            while j < n and depth > 0:
+                c = word[j]
+                if inner_q == "'":
+                    if c == "'":
+                        inner_q = None
+                    j += 1
+                    continue
+                if inner_q == '"':
+                    if c == "\\" and j + 1 < n:
+                        j += 2
+                        continue
+                    if c == '"':
+                        inner_q = None
+                    j += 1
+                    continue
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c in ("'", '"'):
+                    inner_q = c
+                    j += 1
+                    continue
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                j += 1
+            if depth == 0:
+                inner = word[start:j].strip()
+                if inner:
+                    extracted.append(inner)
+                i = j + 1
+            else:
+                malformed = True
+                break
+            continue
+
+        # Backtick command substitution `...` outside single quotes.
+        if ch == "`":
+            start = i + 1
+            j = start
+            found = False
+            while j < n:
+                if word[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if word[j] == "`":
+                    found = True
+                    break
+                j += 1
+            if found:
+                inner = word[start:j].replace("\\`", "`").strip()
+                if inner:
+                    extracted.append(inner)
+                i = j + 1
+            else:
+                malformed = True
+                break
+            continue
+
+        i += 1
+
+    return extracted, malformed
 
 
 def _expand_known(word: str, variables: dict) -> tuple:
@@ -413,13 +633,36 @@ def analyze(command: str, *, _depth: int = 0) -> Analysis:
     for group, from_pipe in zip(groups, piped_into):
         words = list(group)
 
+        # Strip shell grouping delimiters (`{ cmd; }`) and bare `!` negation.
+        while words and words[0] in ("{", "!"):
+            words.pop(0)
+        while words and words[-1] == "}":
+            words.pop()
+        if not words:
+            continue
+
         # Leading VAR=value assignments are environment, not the command.
+        nested_payloads: list[str] = []
         while words and _ASSIGNMENT_RE.match(words[0]):
             name, _, value = words[0].partition("=")
             clean, _ = _unquote(value)
-            if not _has_substitution(value):
+            sub_cmds, malformed = _extract_nested_commands(value)
+            if sub_cmds or malformed:
+                risks.add(RISK_SUBSTITUTION)
+                nested_payloads.extend(sub_cmds)
+                if malformed:
+                    risks.add(RISK_UNRESOLVED)
+            else:
                 variables[name] = clean
             words.pop(0)
+
+        for payload in nested_payloads:
+            if _depth < 4:
+                inner = analyze(payload, _depth=_depth + 1)
+                segments.extend(inner.segments)
+                risks |= inner.risks
+            else:
+                risks.add(RISK_UNRESOLVED)
 
         if not words:
             continue
@@ -432,12 +675,18 @@ def analyze(command: str, *, _depth: int = 0) -> Analysis:
         if head_raw != head and _VAR_RE.search(head_raw):
             seg_risks.add(RISK_INDIRECT)
 
-        if _has_substitution(expanded):
+        head_subs, head_malformed = _extract_nested_commands(expanded)
+        if head_subs or head_malformed:
             # The command word is produced by a subshell. Its output is not
             # knowable here, so the honest answer is "unknown", not "harmless".
             seg_risks.add(RISK_SUBSTITUTION)
             seg_risks.add(RISK_UNRESOLVED)
             program = UNRESOLVED
+            for sub_cmd in head_subs:
+                if _depth < 4:
+                    inner = analyze(sub_cmd, _depth=_depth + 1)
+                    segments.extend(inner.segments)
+                    risks |= inner.risks
         elif unknown_var:
             seg_risks.add(RISK_INDIRECT)
             seg_risks.add(RISK_UNRESOLVED)
@@ -446,10 +695,15 @@ def analyze(command: str, *, _depth: int = 0) -> Analysis:
             program = _program_name(head)
 
         rest = []
+        arg_subs: list[str] = []
         for word in words[1:]:
             expanded_word, _ = _expand_known(word, variables)
-            if _has_substitution(expanded_word):
+            sub_cmds, sub_malformed = _extract_nested_commands(expanded_word)
+            if sub_cmds or sub_malformed:
                 seg_risks.add(RISK_SUBSTITUTION)
+                if sub_malformed:
+                    seg_risks.add(RISK_UNRESOLVED)
+                arg_subs.extend(sub_cmds)
                 rest.append(expanded_word)
                 continue
             clean, _ = _unquote(expanded_word)
@@ -461,12 +715,22 @@ def analyze(command: str, *, _depth: int = 0) -> Analysis:
                                 program=program, risks=seg_risks))
         risks |= seg_risks
 
+        # Recursively analyse every command/process substitution in arguments so
+        # `echo $(rm -rf /)` and `cat <(rm -rf /)` surface the inner command.
+        for sub_cmd in arg_subs:
+            if _depth < 4:
+                inner = analyze(sub_cmd, _depth=_depth + 1)
+                segments.extend(inner.segments)
+                risks |= inner.risks
+            else:
+                risks.add(RISK_UNRESOLVED)
+
         # ── Look inside shell wrappers ──────────────────────────────────────
         payloads: list = []
 
         if program in _SHELL_WRAPPERS:
             for idx, word in enumerate(rest):
-                if word in _WRAPPER_STRING_FLAGS and idx + 1 < len(rest):
+                if _is_wrapper_string_flag(word) and idx + 1 < len(rest):
                     payloads.append(rest[idx + 1])
                     break
 

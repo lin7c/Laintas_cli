@@ -36,7 +36,15 @@ _MAX_CANDIDATES = 180
 # list, keyed by cwd (scope) + a cheap directory fingerprint (name/mtime/size of
 # each *.md). Any add/remove/edit — including a background mem_extract write —
 # changes the fingerprint and invalidates the cache, so recall stays correct.
-_entries_cache: dict = {"key": None, "entries": None}
+#
+# Bounded LRU rather than a single slot: concurrent sub-agents work in
+# different cwds / on different mem_types, and a single slot meant they evicted
+# each other's snapshot on every loop and re-read the whole store — the same
+# failure _rank_cache below was restructured to avoid. Locked because the
+# check-and-store is not atomic.
+_ENTRIES_CACHE_MAX = 8
+_entries_cache: "OrderedDict[tuple, list]" = OrderedDict()
+_entries_cache_lock = threading.Lock()
 
 # Ranking-result cache. The task is constant within a run and the memory set
 # rarely changes, so this collapses the every-loop prompt rebuild into at most
@@ -70,7 +78,7 @@ def _dir_fingerprint() -> object:
     unique sentinel on error so the cache is bypassed (safe) rather than stale."""
     try:
         sig = []
-        with os.scandir(paths.MEMORY_DIR) as it:
+        with os.scandir(memory_system.MEMORY_DIR) as it:
             for de in it:
                 name = de.name
                 if not name.endswith(".md") or name == "MEMORY.md":
@@ -86,15 +94,21 @@ def _dir_fingerprint() -> object:
 def _current_entries(mem_type, fingerprint) -> list:
     """Return [(entry, body)] for visible memories, cached per (cwd, fingerprint)."""
     key = (os.getcwd(), mem_type, fingerprint)
-    if _entries_cache["key"] == key and _entries_cache["entries"] is not None:
-        return _entries_cache["entries"]
+    with _entries_cache_lock:
+        hit = _entries_cache.get(key)
+        if hit is not None:
+            _entries_cache.move_to_end(key)
+            return hit
     entries = []
     for entry in memory_system.list_memories(mem_type):
         data = memory_system.read_memory(entry["name"])
         if data:
             entries.append((entry, data["body"]))
-    _entries_cache["key"] = key
-    _entries_cache["entries"] = entries
+    with _entries_cache_lock:
+        _entries_cache[key] = entries
+        _entries_cache.move_to_end(key)
+        while len(_entries_cache) > _ENTRIES_CACHE_MAX:
+            _entries_cache.popitem(last=False)
     return entries
 
 
@@ -119,11 +133,12 @@ def recall(query: str, *, mem_type: str = None, k: int = 5,
         return []
 
     fingerprint = _dir_fingerprint()
-    entries = _current_entries(mem_type, fingerprint)
-    if not entries:
+    all_entries = _current_entries(mem_type, fingerprint)
+    if not all_entries:
         return []
 
     # Cap candidates to the gateway's per-request limit; keep the most important.
+    entries = all_entries
     if len(entries) > _MAX_CANDIDATES:
         entries = sorted(
             entries,
@@ -131,12 +146,17 @@ def recall(query: str, *, mem_type: str = None, k: int = 5,
             reverse=True,
         )[:_MAX_CANDIDATES]
 
-    by_name = {e.get("name", ""): (e, b) for e, b in entries}
-
-    cache_key = (q, mem_type, int(k), fingerprint, len(by_name))
+    # The rank cache is checked before by_name is built: on a hit (the common
+    # case — the prompt is rebuilt every loop with the same query) the dict
+    # construction is pure waste. len(by_name) is the number of distinct
+    # names, which a set gives directly, so the cache key is unchanged.
+    cache_key = (os.getcwd(), bool(local_only), q, mem_type, int(k), fingerprint,
+                 len({e.get("name", "") for e, _b in entries}))
     _cached = _rank_cache_get(cache_key)
     if _cached is not None:
         return _cached
+
+    by_name = {e.get("name", ""): (e, b) for e, b in entries}
 
     candidates = [(name, _text_of(entry, body))
                   for name, (entry, body) in by_name.items()]
@@ -146,8 +166,9 @@ def recall(query: str, *, mem_type: str = None, k: int = 5,
         q, candidates, top_k=k, session=session)
 
     if ranked is None:
-        # Endpoint unreachable → local lexical fallback.
-        result = _lexical_fallback(q, mem_type, k)
+        # Endpoint unreachable → local lexical fallback over the entries
+        # already loaded above (the full set, not the capped candidates).
+        result = _lexical_fallback(q, mem_type, k, entries=all_entries)
     else:
         out = []
         for name, score in ranked:
@@ -256,7 +277,44 @@ def relevant_block(query: str, *, k: int = 5, session: Optional[dict] = None,
     return "\n".join(lines)
 
 
-def _lexical_fallback(query: str, mem_type: str, k: int) -> list:
+def _search_in_memory(query: str, entries: list, limit: int) -> list:
+    """memory_system.search_memories() scored over already-loaded entries.
+
+    search_memories() itself re-lists and re-reads the entire store, which
+    threw away the (entry, body) pairs recall() had just loaded and paid the
+    full scan a second time on the fallback path. This reproduces its
+    scoring, result shape, sorting and search-signal side effect exactly,
+    over the in-memory pairs.
+    """
+    query_terms = memory_system._tokenize_query(query)
+    ranked = []
+    for entry, body in entries:
+        searchable = (
+            f"{entry.get('name', '')} {entry.get('description', '')} {body}"
+        ).lower()
+        hits = sum(1 for term in query_terms if term in searchable)
+        if query_terms and hits == 0:
+            continue
+        score = hits * 10.0 + float(entry.get("importance", 0.5))
+        ranked.append({
+            **entry,
+            "body_preview": body[:500],
+            "score": round(score, 3),
+        })
+    ranked.sort(
+        key=lambda item: (item["score"], item.get("mtime", 0)), reverse=True)
+    out = ranked[:max(1, min(int(limit or 10), 50))]
+    signals = getattr(memory_system, "mem_signals", None)
+    if signals is not None and str(query or "").strip():
+        try:
+            signals.on_search(query, out)
+        except Exception:
+            pass
+    return out
+
+
+def _lexical_fallback(query: str, mem_type: str, k: int,
+                      entries: Optional[list] = None) -> list:
     """Local ranking: lexical overlap first, then what has earned its keep.
 
     ``search_memories`` scores ``hits * 10 + importance``, so whole-point gaps
@@ -265,8 +323,12 @@ def _lexical_fallback(query: str, mem_type: str, k: int) -> list:
     outvotes an actual term match.
     """
     try:
-        results = memory_system.search_memories(
-            query, mem_type=mem_type, limit=max(k, _BUDGET_MAX_HITS))
+        if entries is not None:
+            results = _search_in_memory(
+                query, entries, limit=max(k, _BUDGET_MAX_HITS))
+        else:
+            results = memory_system.search_memories(
+                query, mem_type=mem_type, limit=max(k, _BUDGET_MAX_HITS))
     except Exception:
         return []
     for r in results:

@@ -1,0 +1,1 @@
+{"author":{"name":"laintas"},"capabilities":["fs.read","fs.write","model","shell"],"description":"AI-acc: external AI annotations for a codebase, generated with the session's own model and browsed as a static reader site; annotations never enter the source files","entrypoint":"main.py","license":"MIT","minCliVersion":"1.31.0","name":"ai-acc","schemaVersion":2,"version":"0.1.0"}

@@ -341,6 +341,56 @@ class AppTuiTests(unittest.TestCase):
             self.assertTrue(res_inst.close)
             self.assertEqual(res_inst.value, ("install", "laintas/board"))
 
+    def test_app_browser_local_mode_never_fetches_marketplace(self):
+        resource_tuis._MARKET_CATALOG_CACHE.clear()
+        m_user = self._manifest("notes", scope="user")
+        loader = mock.Mock(return_value=[])
+        with mock.patch.object(app_host, "discover_manifests", return_value=({"notes": m_user}, [])), \
+                mock.patch.object(app_host, "is_trusted", return_value=True):
+            browser = resource_tuis.build_app_browser(
+                cwd="/tmp",
+                get_terminal=lambda n: None,
+                get_log_text=lambda n: "",
+                stop_app=lambda n: True,
+                marketplace_loader=loader,
+                load_marketplace=False,
+            )
+            items = list(browser.load_items())
+            self.assertEqual([i.key for i in items], ["notes"])
+            loader.assert_not_called()
+            detail = "\n".join(line.text for line in browser.load_detail(items[0]).lines)
+            self.assertIn("/app market", detail)
+
+    def test_app_browser_market_mode_shows_loading_row(self):
+        resource_tuis._MARKET_CATALOG_CACHE.clear()
+        gate = threading.Event()
+
+        def _blocked():
+            gate.wait(5)
+            return []
+
+        with mock.patch.object(app_host, "discover_manifests", return_value=({}, [])):
+            browser = resource_tuis.build_app_browser(
+                cwd="/tmp",
+                get_terminal=lambda n: None,
+                get_log_text=lambda n: "",
+                stop_app=lambda n: True,
+                marketplace_loader=_blocked,
+                load_marketplace=True,
+            )
+            try:
+                keys = [i.key for i in browser.load_items()]
+                self.assertIn("market:loading", keys)
+            finally:
+                gate.set()
+
+    def test_app_market_subcommand_opens_market_browser_on_tty(self):
+        with mock.patch.object(laintas_cli.sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(laintas_cli, "show_app_manager") as show:
+            laintas_cli._cmd_app(["/app", "market"], mock.Mock())
+        show.assert_called_once()
+        self.assertTrue(show.call_args.kwargs.get("market"))
+
 
 class ExtensionsTuiTests(unittest.TestCase):
     def test_extensions_browser_lists_installed_and_market_with_disclosure_untrust_and_remove(self):
@@ -432,6 +482,51 @@ class ExtensionsTuiTests(unittest.TestCase):
         r2 = actions["remove"].handler(by_key["beta"])
         self.assertTrue(r2.refresh)
         mgr.uninstall.assert_called_once_with("beta")
+
+    def test_extensions_browser_local_mode_never_fetches_marketplace(self):
+        resource_tuis._MARKET_CATALOG_CACHE.clear()
+        mgr = mock.Mock()
+        mgr.list_installed.return_value = [
+            {"name": "alpha", "version": "1.0.0", "trusted": True, "scope": "global", "source": "official", "description": "Alpha ext"},
+        ]
+        mgr.disclosure.return_value = {}
+        browser = resource_tuis.build_extensions_browser(
+            mgr=mgr, observer_health=lambda: {}, load_marketplace=False)
+        items = list(browser.load_items())
+        self.assertEqual([i.key for i in items], ["alpha"])
+        mgr.list_available.assert_not_called()
+        detail = "\n".join(line.text for line in browser.load_detail(items[0]).lines)
+        self.assertIn("/extensions market", detail)
+
+    def test_extensions_browser_market_mode_shows_loading_row(self):
+        resource_tuis._MARKET_CATALOG_CACHE.clear()
+        gate = threading.Event()
+        mgr = mock.Mock()
+        mgr.list_installed.return_value = []
+
+        def _blocked(source="all"):
+            gate.wait(5)
+            return []
+
+        mgr.list_available.side_effect = _blocked
+        browser = resource_tuis.build_extensions_browser(
+            mgr=mgr, observer_health=lambda: {}, load_marketplace=True)
+        try:
+            keys = [i.key for i in browser.load_items()]
+            self.assertIn("market:loading", keys)
+        finally:
+            gate.set()
+
+    def test_extensions_market_subcommand_opens_market_browser_on_tty(self):
+        import extension_manager
+        import extension_runtime
+        with mock.patch.object(extension_manager, "ExtensionManager", return_value=mock.Mock()), \
+                mock.patch.object(extension_runtime, "get_runtime", return_value=mock.Mock()), \
+                mock.patch.object(laintas_cli.sys.stdin, "isatty", return_value=True), \
+                mock.patch.object(laintas_cli, "show_extensions_manager") as show:
+            laintas_cli._cmd_extensions(["/extensions", "market"], {})
+        show.assert_called_once()
+        self.assertTrue(show.call_args.kwargs.get("market"))
 
 
 if __name__ == "__main__":

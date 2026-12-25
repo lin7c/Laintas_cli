@@ -153,6 +153,7 @@ class BackgroundStartupTests(unittest.TestCase):
         self.config_path = Path(self._tmp.name) / "mcp.json"
         self.config_path.write_text(json.dumps({"servers": {}}), encoding="utf-8")
         self.mgr = mc.MCPManager()
+        self.addCleanup(self.mgr.shutdown)
         startup_mail.clear()
         self.addCleanup(startup_mail.clear)
         patches = [
@@ -189,7 +190,7 @@ class BackgroundStartupTests(unittest.TestCase):
             self.assertTrue(done_event.wait(timeout=2.0))
 
         self.assertEqual(set(order[:2]), {"search", "storage"})
-        self.assertEqual(order[-1], "media")
+        self.assertCountEqual(order[2:], ["media", "vault"])
         self.assertTrue(any(n == "storage" and ok for n, ok, _ in completed))
         self.assertTrue(any(n == "search" and ok for n, ok, _ in completed))
 

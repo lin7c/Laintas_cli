@@ -18,6 +18,7 @@ from __future__ import annotations
 import importlib.util
 import inspect
 import json
+import os
 import re
 import sys
 import threading
@@ -55,6 +56,19 @@ def _is_unmanaged(relative: Path) -> bool:
     return any(part in UNMANAGED_DIRECTORIES for part in relative.parts)
 
 
+def walk_managed_files(directory: Path):
+    """Yield every file under *directory*, pruning UNMANAGED_DIRECTORIES.
+
+    os.walk with the prune applied in place never descends into a
+    node_modules/.auth/.git tree at all, where rglob("*") enumerated the
+    whole tree first and let the caller filter afterwards.
+    """
+    for root, dirs, files in os.walk(directory, followlinks=False):
+        dirs[:] = sorted(d for d in dirs if d not in UNMANAGED_DIRECTORIES)
+        for name in sorted(files):
+            yield Path(root) / name
+
+
 def related_trust_paths(directory: Path) -> tuple[Path, ...]:
     """Everything besides main.py that the trust hash must cover.
 
@@ -72,15 +86,29 @@ def related_trust_paths(directory: Path) -> tuple[Path, ...]:
     only `UNMANAGED_DIRECTORIES`.
     """
     seen: dict[str, Path] = {}
-    for path in sorted(directory.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        if path.name == "main.py" and path.parent == directory:
-            continue
-        relative = path.relative_to(directory)
-        if _is_unmanaged(relative) or path.suffix in {".pyc", ".pyo"}:
-            continue
-        seen[str(path)] = path
+    for root, dirs, files in os.walk(directory, followlinks=False):
+        root_path = Path(root)
+        kept_dirs = []
+        for d in sorted(dirs):
+            if d in UNMANAGED_DIRECTORIES:
+                continue
+            dpath = root_path / d
+            if dpath.is_symlink():
+                raise ValueError(f"refusing symbolic link inside extension: {dpath}")
+            kept_dirs.append(d)
+        dirs[:] = kept_dirs
+        for name in sorted(files):
+            path = root_path / name
+            if path.is_symlink():
+                raise ValueError(f"refusing symbolic link inside extension: {path}")
+            if not path.is_file():
+                continue
+            if path.name == "main.py" and path.parent == directory:
+                continue
+            relative = path.relative_to(directory)
+            if _is_unmanaged(relative) or path.suffix in {".pyc", ".pyo"}:
+                continue
+            seen[str(path)] = path
     return tuple(seen[key] for key in sorted(seen))
 
 
@@ -102,7 +130,7 @@ def _positional_arity(func: Callable) -> Optional[int]:
 #: Official extensions that ship inside the CLI and are installed by default
 #: (extension_manager.seed_bundled). Still extensions: listed, removable and
 #: disclosed like any other; removing one is remembered.
-BUNDLED_EXTENSIONS: tuple = ("issues",)
+BUNDLED_EXTENSIONS: tuple = ("issues", "project", "ai-acc")
 BUNDLED_ROOT = Path(__file__).resolve().parent / "extensions"
 
 
@@ -116,7 +144,7 @@ def bundled_copy_intact(name: str, directory: Path) -> bool:
         return False
 
     def files(root: Path) -> dict:
-        return {str(p.relative_to(root)): p for p in root.rglob("*")
+        return {str(p.relative_to(root)): p for p in walk_managed_files(root)
                 if p.is_file() and "__pycache__" not in p.parts}
 
     want, have = files(source), files(directory)
@@ -372,20 +400,24 @@ class ExtensionContext:
         if not callable(handler):
             raise TypeError("register_tool(name, handler, spec) needs a callable handler")
         spec = spec or {}
+        try:
+            _sig = inspect.signature(handler)
+        except (ValueError, KeyError, TypeError):
+            _sig = None       # builtin/C handler with no introspectable signature
 
-        def _invoke(params: dict, _ctx, _fn=handler) -> dict:
+        def _invoke(params: dict, _ctx, _fn=handler, _sig=_sig) -> dict:
             args = params or {}
             # Bind BEFORE calling. Wrapping the call in `except TypeError`
             # instead would label a TypeError raised inside the handler's own
             # body as "invalid parameters" — the same mislabelling that let a
             # registration failure look like a compatibility downgrade for as
-            # long as the extension was installed.
-            try:
-                inspect.signature(_fn).bind(**args)
-            except TypeError as exc:
-                return {"ok": False, "error": f"invalid parameters: {exc}"}
-            except (ValueError, KeyError):
-                pass          # builtin/C handler with no introspectable signature
+            # long as the extension was installed. The signature is computed
+            # once at registration, not on every invoke.
+            if _sig is not None:
+                try:
+                    _sig.bind(**args)
+                except TypeError as exc:
+                    return {"ok": False, "error": f"invalid parameters: {exc}"}
             try:
                 out = _fn(**args)
             except Exception as exc:
@@ -410,8 +442,9 @@ class ExtensionContext:
         """
         if self.directory is None:
             raise ValueError("extension directory is unknown")
+        base = self.directory.resolve()
         root = (self.directory / str(subdirectory)).resolve()
-        if not str(root).startswith(str(self.directory.resolve())):
+        if not root.is_relative_to(base):
             raise ValueError("skills directory must be inside the extension")
         if not root.is_dir():
             raise ValueError(f"no skills directory at {subdirectory!r}")
@@ -571,11 +604,11 @@ class ExtensionRuntime:
 
     def emit(self, event: str, payload: dict) -> None:
         """Hand one event to every observer. Never raises."""
-        import private_files
-        if private_files.execution_error():
-            return
         handlers = self._observers.get(event)
         if not handlers:
+            return
+        import private_files
+        if private_files.execution_error():
             return
         for owner, handler in handlers:
             started = time.monotonic()
@@ -651,14 +684,16 @@ class ExtensionRuntime:
                     raise ValueError("missing main.py entrypoint")
 
                 # ── Trust gate ────────────────────────────────────────
-                # Extensions with a signed or lab-verified provenance skip
-                # the hash check.  Legacy extensions (no "install" block)
-                # are allowed through for backward compatibility.
+                # Every executable extension must be approved in trust_store
+                # unless it is a byte-for-byte intact copy of a bundled
+                # extension shipped inside the CLI itself. Self-declared
+                # manifest fields ("install.trustedBy") are never trusted on
+                # their own because an untrusted repository controls them.
                 install_meta = manifest.get("install") or {}
                 trusted_by = str(install_meta.get("trustedBy") or "")
-                if trusted_by == "bundled" and not bundled_copy_intact(name, directory):
-                    trusted_by = ""
-                if install_meta and trusted_by not in ("ed25519", "evolution-lab", "bundled"):
+                is_bundled = (trusted_by == "bundled"
+                              and bundled_copy_intact(name, directory))
+                if not is_bundled:
                     import trust_store as _ts
                     related = related_trust_paths(directory)
                     status = _ts.extension_status(

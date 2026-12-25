@@ -40,6 +40,11 @@ def capture_before(tool_name: str, arguments: dict, cwd: str) -> dict:
     if tool_name not in _FILE_MUTATION_TOOLS:
         return {}
     path = _absolute_path(arguments.get("path"), cwd)
+    try:
+        import private_files
+        private_files.check(path, "read")
+    except Exception:
+        return {"path": path, "before": None, "read_error": "private file"}
     content, error = _read_text(path)
     return {"path": path, "before": content, "read_error": error}
 

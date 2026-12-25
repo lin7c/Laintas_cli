@@ -40,6 +40,7 @@ marker-poll path.
 
 from __future__ import annotations
 
+import collections
 import errno
 import fcntl
 import os
@@ -237,7 +238,12 @@ class _Scanner:
         self.returncode = -1
         self.cwd = ""
         self.fullscreen = False
-        self._captured = bytearray()
+        # Captured output as a deque of chunks plus a running length:
+        # trimming a bytearray from the front is an O(N) memmove on every
+        # chunk once the capture is full, which is exactly when a command
+        # is producing the most output.
+        self._captured_chunks: "collections.deque[bytes]" = collections.deque()
+        self._captured_len = 0
         self.last_byte = b"\n"
         #: Tracked private modes the program currently has on (see _MODE_RE).
         self.modes_on: set = set()
@@ -245,6 +251,26 @@ class _Scanner:
     @property
     def done_marker(self) -> bytes:
         return self._done
+
+    @property
+    def captured(self) -> bytes:
+        """Everything captured so far (the newest ``_CAPTURE_LIMIT`` bytes)."""
+        return b"".join(self._captured_chunks)
+
+    def _capture(self, data: bytes) -> None:
+        self._captured_chunks.append(data)
+        self._captured_len += len(data)
+        excess = self._captured_len - _CAPTURE_LIMIT
+        while excess > 0:
+            head = self._captured_chunks[0]
+            if len(head) <= excess:
+                self._captured_chunks.popleft()
+                self._captured_len -= len(head)
+                excess -= len(head)
+            else:
+                self._captured_chunks[0] = head[excess:]
+                self._captured_len -= excess
+                excess = 0
 
     def _hold_back(self, buf: bytes) -> int:
         """Index from which *buf* might be an unfinished integration sequence."""
@@ -264,6 +290,8 @@ class _Scanner:
 
     def _strip_marks(self, data: bytes) -> bytes:
         """Drop every complete sequence of this shell's integration."""
+        if b"\x1b" not in data:
+            return data          # every integration sequence starts with ESC
         out = bytearray()
         i = 0
         while True:
@@ -319,25 +347,25 @@ class _Scanner:
                 self.finished = True
         out = self._strip_marks(shown)
         if out:
-            if _ALT_SCREEN_RE.search(out):
-                self.fullscreen = True
-            for match in _MODE_RE.finditer(out):
-                for part in match.group(1).split(b";"):
-                    mode = int(part)
-                    if mode in _TRACKED_MODES:
-                        if match.group(2) == b"h":
-                            self.modes_on.add(mode)
-                        else:
-                            self.modes_on.discard(mode)
-            self._captured += out
-            if len(self._captured) > _CAPTURE_LIMIT:
-                del self._captured[:len(self._captured) - _CAPTURE_LIMIT]
+            if b"\x1b" in out:
+                # Both private-mode scans only match escape sequences.
+                if _ALT_SCREEN_RE.search(out):
+                    self.fullscreen = True
+                for match in _MODE_RE.finditer(out):
+                    for part in match.group(1).split(b";"):
+                        mode = int(part)
+                        if mode in _TRACKED_MODES:
+                            if match.group(2) == b"h":
+                                self.modes_on.add(mode)
+                            else:
+                                self.modes_on.discard(mode)
+            self._capture(out)
             self.last_byte = out[-1:]
         return out
 
     def text(self) -> str:
         """What the command printed, as plain text for the model."""
-        return clean_output(bytes(self._captured))
+        return clean_output(self.captured)
 
     def modes_off(self) -> bytes:
         """Sequences that switch off whatever tracked mode is still on."""
@@ -511,13 +539,18 @@ def poll_detached(session) -> Optional[AttachResult]:
         if not session.is_alive():
             session._laintas_fg_job = None
             return AttachResult("ended", output=job.scanner.text())
+        # Feed only what arrived since the last poll and advance the
+        # offset, instead of re-joining and re-scanning everything the
+        # command printed since detach (up to the session's whole buffer)
+        # on every prompt turn. The scanner holds back a partial marker
+        # exactly as it does for attached reads, so a done sequence split
+        # across polls still completes.
         text = session.output_from(job.offset)
-        marker = job.scanner.done_marker.decode()
-        if marker not in text:
-            return None
-        # Account for it exactly as an attached run would have.
-        job.scanner.feed(text.encode("utf-8", "replace"))
-        job.offset = session.output_total
+        if not isinstance(text, str):
+            return None     # a mock or foreign session object, not output
+        if text:
+            job.scanner.feed(text.encode("utf-8", "replace"))
+            job.offset = session.output_total
         if not job.scanner.finished:
             return None
         session._laintas_fg_job = None
@@ -771,21 +804,111 @@ def _attach_locked(session, command, hold, write, mirror, forwarder=None):
             if command is None and not scanner.finished:
                 _redraw(fd)
             status = "done" if scanner.finished else None
+
+            def _forward_input(data) -> Optional[str]:
+                """One stdin chunk on its way to the pty; "detached" or None."""
+                if not data:
+                    return "detached"    # our own stdin closed
+                _debug(f"stdin bytes: {data[:40]!r}")
+                cut = data.find(DETACH_KEY)
+                if cut >= 0:
+                    if cut:
+                        _write_all(fd, data[:cut])
+                    return "detached"
+                if not _write_all(fd, data):
+                    pass    # the program is not reading; like a full tty
+                return None
+
+            def _consume_output(chunk) -> Optional[str]:
+                """One pty chunk through the scanner; "done" or None."""
+                session._record_output(chunk)
+                _show(scanner.feed(chunk), write, mirror)
+                if (forwarder is not None and forwarder.pending
+                        and scanner.phase == "run" and not scanner.finished):
+                    # The command owns the terminal now (the start marker
+                    # has passed): an early Ctrl+C lands on it, not on the
+                    # shell's line editor.
+                    forwarder.pending = False
+                    _write_all(fd, b"\x03")
+                return "done" if scanner.finished else None
+
+            # A real TerminalSession exposes a wakeup fd that fires when the
+            # arbiter dispatches input: select on both fds at once and drain
+            # whichever is ready, instead of a 10 ms read timeout on stdin
+            # plus a separate 10 ms select on the pty (a 100 Hz idle loop
+            # that also throttled throughput to one chunk per 10 ms). Fake
+            # sessions in tests expose no usable wakeup fd and keep the
+            # original polling loop below, unchanged.
+            wakeup_fd = getattr(term, "wakeup_fd", None)
+            if not isinstance(wakeup_fd, int) or wakeup_fd < 0:
+                wakeup_fd = None
+            drain_wakeup = getattr(term, "drain_wakeup", None)
             while status is None:
+                if wakeup_fd is not None:
+                    try:
+                        ready, _, _ = select.select(
+                            [fd, wakeup_fd], [], [], 0.25)
+                    except (OSError, ValueError):
+                        status = "ended"
+                        break
+                    if wakeup_fd in ready:
+                        if callable(drain_wakeup):
+                            drain_wakeup()
+                        else:
+                            while True:
+                                try:
+                                    if not os.read(wakeup_fd, 4096):
+                                        break
+                                except (BlockingIOError, InterruptedError,
+                                        OSError):
+                                    break
+                        for _ in range(64):
+                            data = term.read_bytes(timeout=0)
+                            if data is None:
+                                break
+                            status = _forward_input(data)
+                            if status is not None:
+                                break
+                        if status is not None:
+                            break
+                    if fd in ready:
+                        # Bounded drain per turn so a flooding program
+                        # cannot starve stdin handling.
+                        for _ in range(16):
+                            try:
+                                ready_now, _, _ = select.select(
+                                    [fd], [], [], 0)
+                            except (OSError, ValueError):
+                                status = "ended"
+                                break
+                            if not ready_now:
+                                break
+                            try:
+                                chunk = os.read(fd, 65536)
+                            except BlockingIOError:
+                                break
+                            except OSError as exc:
+                                if exc.errno == errno.EIO:
+                                    status = "ended"
+                                else:
+                                    raise
+                                break
+                            if not chunk:
+                                status = "ended"
+                                break
+                            status = _consume_output(chunk)
+                            if status is not None:
+                                break
+                        if status is not None:
+                            break
+                    if not ready and _shell_exited(session):
+                        status = "ended"
+                    continue
                 data = term.read_bytes(timeout=0.01)
                 if data is not None:
-                    if not data:
-                        status = "detached"    # our own stdin closed
+                    status = _forward_input(data)
+                    if status is not None:
                         break
-                    _debug(f"stdin bytes: {data[:40]!r}")
-                    cut = data.find(DETACH_KEY)
-                    if cut >= 0:
-                        if cut:
-                            _write_all(fd, data[:cut])
-                        status = "detached"
-                        break
-                    if not _write_all(fd, data):
-                        pass    # the program is not reading; like a full tty
                 try:
                     ready, _, _ = select.select([fd], [], [], 0.01)
                 except (OSError, ValueError):
@@ -807,17 +930,7 @@ def _attach_locked(session, command, hold, write, mirror, forwarder=None):
                 if not chunk:
                     status = "ended"
                     break
-                session._record_output(chunk)
-                _show(scanner.feed(chunk), write, mirror)
-                if (forwarder is not None and forwarder.pending
-                        and scanner.phase == "run" and not scanner.finished):
-                    # The command owns the terminal now (the start marker
-                    # has passed): an early Ctrl+C lands on it, not on the
-                    # shell's line editor.
-                    forwarder.pending = False
-                    _write_all(fd, b"\x03")
-                if scanner.finished:
-                    status = "done"
+                status = _consume_output(chunk)
     finally:
         if main_thread and old_winch is not None:
             try:

@@ -289,7 +289,7 @@ def merge(cookies: Iterable[dict]) -> int:
 def clear(domain: str = "") -> int:
     """Drop cookies for one domain (and its subdomains), or all of them."""
     if not domain:
-        with _LOCK:
+        with _LOCK, _FileLock(COOKIE_FILE):
             try:
                 existing = len(load(all_egress=True))
                 COOKIE_FILE.unlink()
@@ -297,15 +297,16 @@ def clear(domain: str = "") -> int:
                 return 0
         return existing
     host = domain.lstrip(".").lower()
-    kept, dropped = [], 0
-    for cookie in load(all_egress=True):
-        cookie_host = cookie["domain"].lstrip(".").lower()
-        if cookie_host == host or cookie_host.endswith("." + host):
-            dropped += 1
-        else:
-            kept.append(cookie)
-    if dropped:
-        save(kept)
+    with _LOCK, _FileLock(COOKIE_FILE):
+        kept, dropped = [], 0
+        for cookie in load(all_egress=True):
+            cookie_host = cookie["domain"].lstrip(".").lower()
+            if cookie_host == host or cookie_host.endswith("." + host):
+                dropped += 1
+            else:
+                kept.append(cookie)
+        if dropped:
+            save(kept)
     return dropped
 
 

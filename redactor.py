@@ -24,10 +24,12 @@ module also guards its own IO.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
 import re
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -72,6 +74,13 @@ _SCHEMA_VERSION = 1
 _seen: set[str] = set()
 _SEEN_CAP = 20000
 
+# Texts already proven clean (zero spans after the type filter) are cached
+# by (digest, types): without this, _seen only ever recorded texts WITH
+# spans, so every clean message in the re-sent thread was re-scanned by all
+# patterns on every turn. Bounded LRU, keyed like the scan it skips.
+_clean_cache: "OrderedDict[tuple, None]" = OrderedDict()
+_CLEAN_CACHE_CAP = 4096
+
 
 # ── Detection ──────────────────────────────────────────────────────────────
 def scan_text(text: str) -> list[dict]:
@@ -79,28 +88,42 @@ def scan_text(text: str) -> list[dict]:
     First (most specific) pattern wins a character region."""
     if not text:
         return []
-    taken = [False] * len(text)
     spans: list[dict] = []
+    starts: list[int] = []   # span starts, kept sorted for bisect lookups
     for typ, pattern in _PATTERNS:
         for m in pattern.finditer(text):
             s, e = m.start(), m.end()
             if s >= e:
                 continue
-            if any(taken[s:e]):
+            # Accepted spans are non-overlapping and sorted by start, so
+            # only the neighbours of the insertion point can overlap the
+            # candidate — an O(log K) check instead of a per-character
+            # occupancy array over the whole text.
+            i = bisect.bisect_right(starts, s)
+            if i and spans[i - 1]["end"] > s:
                 continue  # overlaps an earlier, more-specific match
-            for i in range(s, e):
-                taken[i] = True
-            spans.append({"start": s, "end": e, "type": typ, "length": e - s})
-    spans.sort(key=lambda x: x["start"])
+            if i < len(spans) and spans[i]["start"] < e:
+                continue  # overlaps an earlier, more-specific match
+            starts.insert(i, s)
+            spans.insert(i, {"start": s, "end": e, "type": typ, "length": e - s})
     return spans
 
 
 def apply_spans(text: str, spans: list[dict]) -> str:
-    """Replace spans with typed placeholders, right-to-left to keep offsets."""
-    out = text
-    for sp in sorted(spans, key=lambda x: x["start"], reverse=True):
-        out = out[: sp["start"]] + f"<{sp['type']}>" + out[sp["end"]:]
-    return out
+    """Replace spans with typed placeholders in one forward pass."""
+    if not spans:
+        return text
+    parts: list[str] = []
+    cursor = 0
+    for sp in sorted(spans, key=lambda x: x["start"]):
+        s, e = sp["start"], sp["end"]
+        if s < cursor:
+            continue  # inside an earlier span (scan_text output never is)
+        parts.append(text[cursor:s])
+        parts.append(f"<{sp['type']}>")
+        cursor = e
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _reindex_spans(redacted: str, spans: list[dict]) -> list[dict]:
@@ -165,10 +188,18 @@ def scrub_text(text: str, *, enforce: bool = False, capture: bool = True,
         already = digest in _seen
         if not enforce and already:
             return text, []
+        clean_key = (digest, types)
+        if clean_key in _clean_cache:
+            _clean_cache.move_to_end(clean_key)
+            return text, []
 
         spans = scan_text(text)
         if types is not None:
             spans = [sp for sp in spans if sp["type"] in types]
+        if not spans:
+            _clean_cache[clean_key] = None
+            while len(_clean_cache) > _CLEAN_CACHE_CAP:
+                _clean_cache.popitem(last=False)
         if spans and not already:
             if len(_seen) < _SEEN_CAP:
                 _seen.add(digest)

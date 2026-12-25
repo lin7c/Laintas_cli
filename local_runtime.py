@@ -804,6 +804,11 @@ _HOP_BY_HOP = frozenset({
 })
 
 
+_STRIPPED_PROXY_HEADERS = _HOP_BY_HOP | frozenset({
+    "host", "cookie", "authorization", "x-session-token",
+})
+
+
 def proxy_request(port: int, method: str, path: str, headers: dict,
                   body: Optional[bytes]) -> dict:
     """Proxy one request to 127.0.0.1:<port>.
@@ -820,7 +825,7 @@ def proxy_request(port: int, method: str, path: str, headers: dict,
         path = "/" + path
 
     forwarded = {k: v for k, v in (headers or {}).items()
-                 if k.lower() not in _HOP_BY_HOP and k.lower() != "host"}
+                 if k.lower() not in _STRIPPED_PROXY_HEADERS}
     forwarded["Host"] = f"127.0.0.1:{port}"
     # The dev server must not try to satisfy this from a cache we can't see.
     forwarded.pop("If-None-Match", None)

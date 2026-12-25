@@ -949,19 +949,15 @@ def _live_status_model() -> str:
     """Best-effort read of the current model name for the thinking spinner."""
     try:
         import laintas_cli
-        # A direct `/model route` calls its own model; the laintas
-        # selection is not what answers. This name also keys the remembered
-        # context window, so returning the laintas model here would budget a
-        # provider model against somebody else's window.
+        # A direct local activated model (`local/<slug>/<model>`) or route calls
+        # its own model; the laintas selection is not what answers. This name
+        # also keys the remembered context window, so returning the raw prefix
+        # here would budget against the wrong window.
         import model_route
-        direct = model_route.active_model()
+        selected = laintas_cli.get_selected_model()
+        direct = model_route.active_model(selected)
         if direct:
             return direct
-        # Same order the status bar uses. Reading only the cache made the two
-        # disagree: the bar showed the real model while the spinner, finding
-        # the cache empty, fell back to a placeholder. The cache is filled from
-        # a completed response, so it is empty for the whole first turn.
-        selected = laintas_cli.get_selected_model()
         if selected:
             return selected
         return laintas_cli._status_cache.get("model", "") or ""
@@ -2102,13 +2098,16 @@ def unregister_terminal(name: str, *, forget_persisted: bool = True) -> bool:
 
         _terminal_registry.pop(name, None)
         _trigger_scan_cursors.pop(name, None)
-        if info.session is not None:
-            try:
-                info.session.close()
-            except Exception:
-                pass
+        _session_to_close = info.session
         if forget_persisted and name != "term0":
             _forget_persisted_terminal(name)
+    # Close subprocess/PTY outside _registry_lock so slow teardown never
+    # stalls agent/terminal registry lookups across threads.
+    if _session_to_close is not None:
+        try:
+            _session_to_close.close()
+        except Exception:
+            pass
     return True
 
 
@@ -6396,59 +6395,57 @@ def resume_subagent(agent_id: str) -> dict:
     Returns {"ok": True, "resumed": True, ...} on success,
     {"ok": False, "error": ...} on failure.
     """
-    child = get_agent(agent_id)
-    if child is None:
-        return {"ok": False, "error": f"agent '{agent_id}' not found"}
-    if child.role != "subagent":
-        return {"ok": False,
-                "error": f"agent '{agent_id}' is not a spawn sub-agent "
-                         f"(role={child.role})"}
-    _runner = getattr(child, "_resume_runner", None)
-    if _runner is None:
-        return {"ok": False,
-                "error": f"agent '{agent_id}' has no saved runner "
-                         f"(not a spawn child or already cleaned up)"}
-    if child.status not in {"done", "error", "aborted"}:
-        return {"ok": False,
-                "error": f"agent '{agent_id}' is not finished "
-                         f"(status={child.status}); tell it directly instead"}
-    if child.lifecycle_terminated:
-        return {"ok": False,
-                "error": f"agent '{agent_id}' lifecycle is terminated"}
-    # Clear abort/exhausted markers so the scheduler admits the rerun.
-    # schedule_agent() refuses agents whose abort_event is set or whose
-    # status is "aborted".
-    try:
-        child.abort_event.clear()
-    except Exception:
-        pass
-    if child.status == "aborted":
-        child.status = "idle"
-    child.error = ""
-    # Breakpoint-resume note: the rerun sees the full prior history plus
-    # this marker, so it knows it is continuing rather than starting fresh.
-    # The actual tell message is delivered to the inbox separately by the
-    # caller (agent.tell) after the resume thread starts.
-    try:
-        child.chat_history.append({
-            "role": "user",
-            "content": (
-                "[System: breakpoint-resume — your previous run finished and you are "
-                "being continued with prior history preserved. Treat the "
-                "next tell message as a new instruction in the same session.]"
-            ),
-            "input_kind": "system",
-        })
-    except Exception:
-        pass
-    # Restart the original runner via the scheduler (re-acquires a slot).
-    t = threading.Thread(
-        target=lambda: schedule_agent(child.id, _runner),
-        daemon=True, name=f"laintas-resume-{child.id}")
-    child.thread = t
+    with _registry_lock:
+        child = _agent_registry.get(agent_id)
+        if child is None:
+            return {"ok": False, "error": f"agent '{agent_id}' not found"}
+        if child.role != "subagent":
+            return {"ok": False,
+                    "error": f"agent '{agent_id}' is not a spawn sub-agent "
+                             f"(role={child.role})"}
+        _runner = getattr(child, "_resume_runner", None)
+        if _runner is None:
+            return {"ok": False,
+                    "error": f"agent '{agent_id}' has no saved runner "
+                             f"(not a spawn child or already cleaned up)"}
+        if child.status not in {"done", "error", "aborted"}:
+            return {"ok": False,
+                    "error": f"agent '{agent_id}' is not finished "
+                             f"(status={child.status}); tell it directly instead"}
+        if child.lifecycle_terminated:
+            return {"ok": False,
+                    "error": f"agent '{agent_id}' lifecycle is terminated"}
+        # Clear abort/exhausted markers and mark queued atomically so two
+        # concurrent resume_subagent() calls cannot double-start the child.
+        try:
+            child.abort_event.clear()
+        except Exception:
+            pass
+        child.status = "queued"
+        child.error = ""
+        try:
+            child.chat_history.append({
+                "role": "user",
+                "content": (
+                    "[System: breakpoint-resume — your previous run finished and you are "
+                    "being continued with prior history preserved. Treat the "
+                    "next tell message as a new instruction in the same session.]"
+                ),
+                "input_kind": "system",
+            })
+        except Exception:
+            pass
+        t = threading.Thread(
+            target=lambda: schedule_agent(child.id, _runner),
+            daemon=True, name=f"laintas-resume-{child.id}")
+        child.thread = t
     try:
         t.start()
     except Exception as exc:
+        with _registry_lock:
+            if child.status == "queued":
+                child.status = "error"
+                child.error = str(exc)
         return {"ok": False,
                 "error": f"could not restart child thread: {exc}"}
     return {"ok": True, "resumed": True, "agent_id": child.id}
@@ -10505,8 +10502,9 @@ def _reasoning_tag(requested: str, served: str = "") -> str:
 def _reasoning_target_model(request_model: str = "") -> str:
     """The model this request is addressed to, in the order the backend call resolves it."""
     try:
+        import laintas_cli
         import model_route
-        direct = model_route.active_model()
+        direct = model_route.active_model(request_model or laintas_cli.get_selected_model() or "")
         if direct:
             return str(direct)
     except Exception:

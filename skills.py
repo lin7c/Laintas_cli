@@ -360,6 +360,9 @@ def _write_bundled_marker(dst: Path, digest: str) -> None:
         pass
 
 
+_bundled_ensured_for: tuple | None = None
+
+
 def ensure_bundled_skills_installed() -> list[str]:
     """Seed bundled skills into the user skills dir, and keep untouched copies
     current. Returns the names seeded or upgraded.
@@ -370,10 +373,20 @@ def ensure_bundled_skills_installed() -> list[str]:
     when, and only when, it is byte-identical to a version we shipped: an
     edited copy is the user's and is never touched.
     """
+    global _bundled_ensured_for
     ensure_skills_dir()
     installed: list[str] = []
     if not BUNDLED_SKILLS_DIR.is_dir():
         return installed
+    # The digest walk over both trees is the expensive part of a scan, and
+    # load_all() used to pay it twice back-to-back (once directly, once via
+    # scan_metadata). Once per process per directory pair is enough: the
+    # bundled tree only changes with a CLI upgrade, i.e. a new process.
+    # The key carries both dirs so tests that repoint them still run it.
+    ensured_key = (str(BUNDLED_SKILLS_DIR), str(SKILLS_DIR))
+    if _bundled_ensured_for == ensured_key:
+        return installed
+    _bundled_ensured_for = ensured_key
     history: Optional[dict[str, set[str]]] = None
     for src in sorted(BUNDLED_SKILLS_DIR.iterdir()):
         if not src.is_dir():
@@ -456,6 +469,10 @@ class SkillMetadata:
     #: and nothing can be repaired that is not measured.
     helpful: int = 0
     harmful: int = 0
+    #: Set by _parse_skill_md from the same frontmatter is_learned() reads,
+    #: so catalog listings do not re-read and re-parse every SKILL.md just
+    #: to answer "was this one learned?".
+    learned: bool = False
 
 
 @dataclass
@@ -593,6 +610,8 @@ def _parse_skill_md(skill_dir: Path) -> tuple[SkillMetadata, str]:
         superseded_by=str(meta.get("superseded_by", "") or ""),
         helpful=_count("helpful"),
         harmful=_count("harmful"),
+        learned=(str(meta.get("authored_by") or "") == AUTHORED_BY_AGENT
+                 and not (skill_dir / "skill.py").is_file()),
     ), body
 
 
@@ -731,7 +750,7 @@ def list_skills() -> list[dict]:
             "path": meta.dir_path,
             "managed_by": meta.managed_by,
             "scope": meta.scope,
-            "learned": is_learned(Path(meta.dir_path)),
+            "learned": meta.learned,
             "status": meta.status,
             "evidence": meta.evidence,
             "stale_reason": meta.stale_reason,
@@ -888,7 +907,10 @@ def load_reference(skill_name: str, ref_name: str) -> Optional[str]:
     meta = _skill_metadata.get(skill_name)
     if meta is None:
         return None
-    ref_path = Path(meta.dir_path) / "references" / ref_name
+    base_refs = (Path(meta.dir_path) / "references").resolve()
+    ref_path = (base_refs / str(ref_name)).resolve()
+    if not ref_path.is_relative_to(base_refs) or ref_path == base_refs:
+        return None
     try:
         private_files.check(ref_path, 'read')
     except private_files.PrivateFileError:
@@ -1399,9 +1421,9 @@ def learned_skills(include_retired: bool = False) -> list[dict]:
                 private_files.check(md, 'read')
             except private_files.PrivateFileError:
                 continue
-            if not is_learned(child):
-                continue
             meta, _ = _parse_skill_md(child)
+            if not meta.learned:
+                continue
             if meta.status == "superseded" and not include_retired:
                 continue
             meta.scope = scope

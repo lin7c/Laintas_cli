@@ -15,6 +15,7 @@ Reloads config on mtime change, like .laintas/commands.py — zero-restart updat
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -78,14 +79,14 @@ _DEFAULT_CONFIG = {
         r"\bxargs\s+(?:\S*/)?(?:rm|rmdir|unlink|shred)(?:\s|$)",
         # Interpreter -c/-e flags execute arbitrary code and bypass every
         # shell-level rule below; require approval so the user sees them.
-        r"^python[23]?\s+(?:.+?\s)?-c\b",
-        r"^python[23]?m\s+\S",
+        r"^python[23]?(?:\.\d+)?\s+(?:.+?\s+)?-[A-Za-z]*c\b",
+        r"^python[23]?(?:\.\d+)?\s+(?:.+?\s+)?-m\b",
         r"^node\s+(?:.+?\s)?-e\b",
         r"^node\s+--eval\b",
         r"^perl\s+(?:.+?\s)?-e\b",
         r"^ruby\s+(?:.+?\s)?-e\b",
         r"^php\s+(?:.+?\s)?-r\b",
-        r"^bash\s+-c\b", r"^sh\s+-c\b", r"^zsh\s+-c\b",
+        r"^(?:bash|sh|zsh|dash|ksh)\s+(?:.+?\s+)?-[A-Za-z]*c\b",
         r"^git\s+push", r"^git\s+commit", r"^git\s+reset",
         r"^git\s+rebase", r"^git\s+merge", r"^git\s+checkout",
         # Working-tree / history mutations that were missing entirely.
@@ -129,7 +130,7 @@ _DEFAULT_CONFIG = {
         r"^rm\s+-rf\s+/lib", r"^rm\s+-rf\s+/dev",
         r"^rm\s+-rf\s+/proc", r"^rm\s+-rf\s+/sys",
         r"^rm\s+-rf\s+/opt", r"^rm\s+-rf\s+/tmp/\*",
-        r"^:\$\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\};",  # fork bomb
+        r"^:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\};",  # fork bomb
         r"^mkfs\s+/dev/", r"^dd\s+if=.*of=/dev/",
         r"^>\/dev/sda", r"^cat\s+/dev/.*>.*/dev/",
         r"^chmod\s+-R\s+777\s+/", r"^chmod\s+777\s+/",
@@ -326,15 +327,25 @@ def command_parse_opaque(risks) -> bool:
         return False
 
 
-def _command_variants(command: str) -> tuple:
+def _command_variants(command: str, analysis=None) -> tuple:
     """Every command this line will actually run, plus how it was obfuscated.
 
     Returns ``(variants, risks)``. The original string is always first, so a bug
     in decomposition can only ever *add* matches — it can never silently remove a
     match that the old string-only rules already caught.
+
+    ``analysis`` is a precomputed ``command_parse.Analysis`` for *command*;
+    when given, variants and risks are derived from it instead of analysing
+    the command again (evaluate() analyses once and shares the result).
     """
     try:
         import command_parse
+        if analysis is not None:
+            variants = [command.strip()]
+            for candidate in analysis.commands:
+                if candidate and candidate not in variants:
+                    variants.append(candidate)
+            return variants, analysis.risks
         return command_parse.effective_commands(command), command_parse.obfuscation_risks(command)
     except Exception:
         # A parser failure must not open a hole: fall back to the raw string,
@@ -415,14 +426,14 @@ def _migrate_config(cfg: dict) -> dict:
     # rules; without this, a saved config from before today silently allows
     # `python -c "..."` / `node -e "..."` / `bash -c "..."` without any gate.
     _required_approval += [
-        r"^python[23]?\s+(?:.+?\s)?-c\b",
-        r"^python[23]?m\s+\S",
+        r"^python[23]?(?:\.\d+)?\s+(?:.+?\s+)?-[A-Za-z]*c\b",
+        r"^python[23]?(?:\.\d+)?\s+(?:.+?\s+)?-m\b",
         r"^node\s+(?:.+?\s)?-e\b",
         r"^node\s+--eval\b",
         r"^perl\s+(?:.+?\s)?-e\b",
         r"^ruby\s+(?:.+?\s)?-e\b",
         r"^php\s+(?:.+?\s)?-r\b",
-        r"^bash\s+-c\b", r"^sh\s+-c\b", r"^zsh\s+-c\b",
+        r"^(?:bash|sh|zsh|dash|ksh)\s+(?:.+?\s+)?-[A-Za-z]*c\b",
     ]
     for rule in _required_approval:
         if rule not in approval_list:
@@ -459,28 +470,103 @@ def _write_default_config() -> None:
 _AUDIT_MAX_BYTES = 10 * 1024 * 1024  # 10MB; rotate to audit.log.1
 
 
+# Approximate audit-log sizes by path, so the steady-state write pays no
+# mkdir/stat/ensure_private_file at all. A path gets the full setup the
+# first time this process sees it; afterwards a byte counter decides, and
+# the real file is stat'ed again only once the counter says the rotation
+# cap may have been crossed — which also resyncs the counter after an
+# external truncation. A failed open drops the path's entry, so an
+# external deletion gets the full setup again on the next write. Keying
+# by the path string keeps test monkeypatching of AUDIT_PATH clean: a new
+# path is a new entry and is set up from scratch.
+_audit_sizes: dict[str, int] = {}
+
+
+def _audit_rotate(path) -> None:
+    try:
+        rotated = path.with_suffix(".log.1")
+        try:
+            rotated.unlink(missing_ok=True)
+        except OSError:
+            pass
+        path.rename(rotated)
+    except OSError:
+        pass
+
+
+def _audit_setup(path) -> int | None:
+    """First-open setup for an audit path; returns its current size.
+
+    None means the path is not usable as a private file and the entry
+    must be dropped, matching the previous ensure_private_file gate.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if path.exists():
+            if not paths.ensure_private_file(path):
+                return None
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            if size > _AUDIT_MAX_BYTES:
+                _audit_rotate(path)
+                size = 0
+            return size
+    except OSError:
+        pass
+    return 0
+
+
 def _write_audit(entry: dict) -> None:
     """Append a JSONL line to the audit log, with size-based rotation."""
+    line = json.dumps(entry, ensure_ascii=False) + "\n"
+    line_bytes = len(line.encode("utf-8"))
     with _audit_lock:
         try:
-            AUDIT_PATH.parent.mkdir(parents=True, exist_ok=True)
-            if AUDIT_PATH.exists():
-                if not paths.ensure_private_file(AUDIT_PATH):
+            key = str(AUDIT_PATH)
+            size = _audit_sizes.get(key)
+            fresh = size is None
+            if fresh:
+                size = _audit_setup(AUDIT_PATH)
+                if size is None:
                     return
-                # Rotate if over the size cap
+            elif size > _AUDIT_MAX_BYTES:
+                # The counter crossed the cap: verify against the real
+                # file (it may have been truncated or rotated externally)
+                # and rotate only if it really is over.
                 try:
-                    if AUDIT_PATH.stat().st_size > _AUDIT_MAX_BYTES:
-                        rotated = AUDIT_PATH.with_suffix(".log.1")
-                        try:
-                            rotated.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        AUDIT_PATH.rename(rotated)
+                    real_size = AUDIT_PATH.stat().st_size
                 except OSError:
-                    pass
-            with open(AUDIT_PATH, "a", encoding="utf-8") as f:
-                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
-            paths.ensure_private_file(AUDIT_PATH)
+                    real_size = None
+                if real_size is None:
+                    size = _audit_setup(AUDIT_PATH)
+                    if size is None:
+                        return
+                    fresh = True
+                elif real_size > _AUDIT_MAX_BYTES:
+                    _audit_rotate(AUDIT_PATH)
+                    size = 0
+                else:
+                    size = real_size
+            try:
+                with open(AUDIT_PATH, "a", encoding="utf-8") as f:
+                    f.write(line)
+            except OSError:
+                # The file or its directory vanished since setup; redo the
+                # full setup once instead of losing every later entry too.
+                _audit_sizes.pop(key, None)
+                size = _audit_setup(AUDIT_PATH)
+                if size is None:
+                    return
+                fresh = True
+                with open(AUDIT_PATH, "a", encoding="utf-8") as f:
+                    f.write(line)
+            _audit_sizes[key] = size + line_bytes
+            if fresh:
+                # A file this process just created gets its private mode
+                # fixed once, not after every line.
+                paths.ensure_private_file(AUDIT_PATH)
         except OSError:
             pass
 
@@ -504,7 +590,8 @@ def _get_compiled_rules(key: str, cfg: dict) -> list[re.Pattern]:
     """Return compiled rules for `key`, cached by config mtime."""
     # Org policy contributes rules, so its version belongs in the cache key —
     # otherwise a tightened company policy would keep hitting stale compiles.
-    cache_key = (key, _config_mtime, _config_org_version)
+    cache_key = (key, _config_mtime, _config_org_version,
+                 tuple(cfg.get(key, []) or ()))
     cached = _compiled_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -517,6 +604,54 @@ def _get_compiled_rules(key: str, cfg: dict) -> list[re.Pattern]:
         for k in stale:
             del _compiled_cache[k]
     return compiled
+
+
+# Compiled rules for the lists that are always merged with the built-in
+# defaults before matching (denyFileWrite, the browser deny lists).
+# evaluate_file_write() and evaluate_browser_action() used to rebuild the
+# merged list and run uncompiled re.search with it on every call.
+_merged_compiled_cache: dict[tuple[str, float, int], list[re.Pattern]] = {}
+
+
+def _get_compiled_merged_rules(key: str, cfg: dict) -> list[re.Pattern]:
+    """Compiled ``cfg[key]`` + ``_DEFAULT_CONFIG[key]`` patterns, deduped."""
+    # The cfg fingerprint belongs in the key: callers may hand in a config
+    # that did not come from the file the mtime/org version describe (tests
+    # patch _load_config; org merges build one in memory). Keying only on
+    # the file globals would serve the previous caller's rules to the next.
+    cache_key = (key, _config_mtime, _config_org_version,
+                 tuple(cfg.get(key, []) or ()))
+    cached = _merged_compiled_cache.get(cache_key)
+    if cached is not None:
+        return cached
+    patterns = list(dict.fromkeys(
+        list(cfg.get(key, [])) + list(_DEFAULT_CONFIG.get(key, []))))
+    compiled = _compile_rules(patterns)
+    _merged_compiled_cache[cache_key] = compiled
+    if len(_merged_compiled_cache) > 20:
+        stale = [k for k in _merged_compiled_cache
+                 if k[1] != _config_mtime or k[2] != _config_org_version]
+        for k in stale:
+            del _merged_compiled_cache[k]
+    return compiled
+
+
+# Resolved allowedRoots, cached by their raw values: Path.resolve() per
+# root on every evaluate() was a burst of syscalls for a list that only
+# changes when the config (or the caller's working directory) does.
+_resolved_roots_cache: dict[tuple, tuple] = {}
+
+
+def _resolve_roots(roots) -> tuple:
+    """Resolve *roots* to Path objects, cached by the raw root strings."""
+    key = tuple(str(r) for r in roots)
+    cached = _resolved_roots_cache.get(key)
+    if cached is None:
+        cached = tuple(Path(r).resolve() for r in roots)
+        if len(_resolved_roots_cache) > 8:
+            _resolved_roots_cache.clear()
+        _resolved_roots_cache[key] = cached
+    return cached
 
 
 def _unwrap_parent(command: str) -> str:
@@ -548,6 +683,54 @@ _GIT_PREFIX = (
     r"|--no-pager|--paginate|--bare|--literal-pathspecs))*\s+"
 )
 
+# A leading sudo the command checks below all strip before matching.
+_SUDO_PREFIX_RE = re.compile(r"^sudo(?:\s+-\S+)*\s+")
+
+# Precompiled destructive-git patterns, built once at import:
+# is_destructive_git_command runs on every evaluate() variant, and
+# rebuilding these from _GIT_PREFIX on each call was pure repeat work.
+_GIT_CLEAN_RE = re.compile(_GIT_PREFIX + r"clean\b")
+_GIT_CLEAN_DRY_RUN_RE = re.compile(
+    r"\bclean\b[^\n;&|]*(?:\s-\w*n\b|\s--dry-run\b)")
+_GIT_RESET_HARD_RE = re.compile(_GIT_PREFIX + r"reset\b[^\n;&|]*\s--hard\b")
+_GIT_CHECKOUT_FORCE_RE = re.compile(
+    _GIT_PREFIX + r"checkout\b[^\n;&|]*\s(?:--(?:\s|$)|-f\b|--force\b)")
+_GIT_CHECKOUT_DOT_RE = re.compile(_GIT_PREFIX + r"checkout\s+\.(?:\s|$)")
+_GIT_RESTORE_RE = re.compile(_GIT_PREFIX + r"restore\b")
+_GIT_RESTORE_STAGED_RE = re.compile(
+    r"\brestore\b[^\n;&|]*\s--staged\b[^\n;&|]*")
+_GIT_RESTORE_WORKTREE_RE = re.compile(
+    _GIT_PREFIX + r"restore\b[^\n;&|]*\s--worktree\b")
+_GIT_PUSH_FORCE_RE = re.compile(
+    _GIT_PREFIX + r"push\b[^\n;&|]*\s(?:-f\b|--force\b"
+    r"|--force-with-lease\b|--delete\b|--mirror\b)")
+_GIT_PUSH_DELETE_REFSPEC_RE = re.compile(_GIT_PREFIX + r"push\b[^\n;&|]*\s:\S+")
+_GIT_BRANCH_DELETE_RE = re.compile(
+    _GIT_PREFIX + r"branch\b[^\n;&|]*\s-(?:D\b|d\b[^\n;&|]*\s--force\b)")
+_GIT_TAG_DELETE_RE = re.compile(_GIT_PREFIX + r"tag\b[^\n;&|]*\s-d\b")
+_GIT_UPDATE_REF_DELETE_RE = re.compile(
+    _GIT_PREFIX + r"update-ref\b[^\n;&|]*\s-d\b")
+_GIT_FILTER_RE = re.compile(_GIT_PREFIX + r"filter-(?:branch|repo)\b")
+_GIT_REFLOG_RE = re.compile(_GIT_PREFIX + r"reflog\s+(?:delete|expire)\b")
+_GIT_STASH_DROP_RE = re.compile(_GIT_PREFIX + r"stash\s+(?:drop|clear)\b")
+_GIT_WORKTREE_REMOVE_RE = re.compile(
+    _GIT_PREFIX + r"worktree\s+remove\b[^\n;&|]*\s(?:-f\b|--force\b)")
+
+# Precompiled delete-utility patterns for is_delete_command.
+_DELETE_COMMAND_RES = tuple(re.compile(pattern) for pattern in (
+    # Shell control-flow keywords are command boundaries too. Without
+    # these, `for d in ...; do rm -rf "$d"; done` bypasses the always-ask
+    # tier even though the same rm outside a loop is caught.
+    r"(?:^|[;&|]\s*|\n\s*|\b(?:do|then|else)\s+)(?:\S*/)?"
+    r"(?:rm|rmdir|unlink|shred)(?:\s|$)",
+    r"\bxargs\s+(?:\S*/)?(?:rm|rmdir|unlink|shred)(?:\s|$)",
+    r"(?:^|[;&|]\s*|\n\s*)find(?:\s|$)[^\n;&|]*\s-delete(?:\s|$)",
+    r"(?:^|[;&|]\s*|\n\s*)find(?:\s|$)[^\n;&|]*\s-exec(?:dir)?\s+(?:\S*/)?(?:rm|rmdir|unlink|shred)(?:\s|$)",
+))
+# Every delete pattern names one of these; absence of all of them is a
+# one-pass substring answer instead of four regex searches.
+_DELETE_TOKENS = ("rm", "unlink", "shred", "find", "xargs")
+
 
 #: Recursive readers, each with: the options that actually bound the WALK, and
 #: how many positional arguments come before the path.
@@ -574,6 +757,33 @@ _RECURSIVE_FLAGGED: tuple[tuple[str, str, int], ...] = (
     ("cp", r"(?:^|[;&|]\s*|\n\s*)(?:\S*/)?cp\s+(?:-\w*[rR]\b|--recursive\b)", 0),
 )
 
+# Precompiled forms of the two tables above: is_unbounded_recursion runs on
+# every evaluate() variant and used to rebuild each search pattern from its
+# parts on every call.
+_RECURSIVE_READER_RES = tuple(
+    (name,
+     re.compile(r"(?:^|[;&|]\s*|\n\s*)(?:\S*/)?" + name + r"\s"),
+     tuple(re.compile(flag) for flag in bounded_by),
+     skip)
+    for name, bounded_by, skip in _RECURSIVE_READERS
+)
+_RECURSIVE_FLAGGED_RES = tuple(
+    (name, re.compile(pattern), skip)
+    for name, pattern, skip in _RECURSIVE_FLAGGED
+)
+# Every recursion pattern names one of these programs; a line naming none
+# of them cannot be an unbounded walk, whatever else it is.
+_RECURSION_NAMES = tuple(
+    {name for name, _bounded, _skip in _RECURSIVE_READERS}
+    | {name for name, _pattern, _skip in _RECURSIVE_FLAGGED})
+
+
+@functools.lru_cache(maxsize=None)
+def _recursion_segment_re(name: str) -> re.Pattern:
+    """The segment-finding pattern _recursion_target uses, per program."""
+    return re.compile(
+        r"(?:^|[;&|]\s*|\n\s*)(?:\S*/)?" + name + r"\b([^\n;&|]*)")
+
 
 def _recursion_target(command: str, name: str, skip: int) -> str:
     """The directory a recursive command was pointed at, as written.
@@ -582,8 +792,7 @@ def _recursion_target(command: str, name: str, skip: int) -> str:
     path does: `grep -r PATTERN DIR` has one, `find DIR` has none. Reading the
     pattern as the path is how `grep -r needle /somewhere` looked local.
     """
-    match = re.search(
-        r"(?:^|[;&|]\s*|\n\s*)(?:\S*/)?" + name + r"\b([^\n;&|]*)", command)
+    match = _recursion_segment_re(name).search(command)
     if match is None:
         return ""
     seen = 0
@@ -632,18 +841,21 @@ def is_unbounded_recursion(command: str, cwd=None) -> bool:
     reading, where the cost is the traversal rather than the target.
     """
     stripped = _unwrap_parent(command)
-    stripped = re.sub(r"^sudo(?:\s+-\S+)*\s+", "", stripped)
+    stripped = _SUDO_PREFIX_RE.sub("", stripped)
 
-    for name, bounded_by, skip in _RECURSIVE_READERS:
-        if not re.search(r"(?:^|[;&|]\s*|\n\s*)(?:\S*/)?" + name + r"\s", stripped):
+    if not any(name in stripped for name in _RECURSION_NAMES):
+        return False
+
+    for name, search_re, bounded_res, skip in _RECURSIVE_READER_RES:
+        if not search_re.search(stripped):
             continue
-        if any(re.search(flag, stripped) for flag in bounded_by):
+        if any(flag_re.search(stripped) for flag_re in bounded_res):
             continue
         if _escapes_working_directory(_recursion_target(stripped, name, skip), cwd):
             return True
 
-    for name, pattern, skip in _RECURSIVE_FLAGGED:
-        if re.search(pattern, stripped) and _escapes_working_directory(
+    for name, pattern_re, skip in _RECURSIVE_FLAGGED_RES:
+        if pattern_re.search(stripped) and _escapes_working_directory(
                 _recursion_target(stripped, name, skip), cwd):
             return True
     return False
@@ -687,60 +899,60 @@ def is_destructive_git_command(command: str) -> bool:
     ``restore --staged``) are excluded so ordinary inspection stays friction-free.
     """
     stripped = _unwrap_parent(command)
-    stripped = re.sub(r"^sudo(?:\s+-\S+)*\s+", "", stripped)
+    stripped = _SUDO_PREFIX_RE.sub("", stripped)
 
-    def _git(subcommand: str) -> bool:
-        return re.search(_GIT_PREFIX + subcommand, stripped) is not None
+    # Every pattern below names git; without the word there is nothing to
+    # match, and the substring scan is cheaper than seventeen regexes.
+    if "git" not in stripped.lower():
+        return False
 
     # `git clean` deletes untracked files outright; with -x/-X it takes
     # gitignored ones too (.env, local config), which the session checkpoint
     # in snapshot.py deliberately does not capture. Nothing recovers those.
     # -n/--dry-run only reports, so it stays out of the way.
-    if _git(r"clean\b") and not re.search(
-            r"\bclean\b[^\n;&|]*(?:\s-\w*n\b|\s--dry-run\b)", stripped):
+    if _GIT_CLEAN_RE.search(stripped) and not _GIT_CLEAN_DRY_RUN_RE.search(stripped):
         return True
 
     # Discards every uncommitted change in the working tree.
-    if _git(r"reset\b[^\n;&|]*\s--hard\b"):
+    if _GIT_RESET_HARD_RE.search(stripped):
         return True
 
     # `git checkout -- <path>` / `git checkout .` / `-f` overwrite the working
     # tree from the index. Plain `git checkout <branch>` is only needs_approval.
-    if _git(r"checkout\b[^\n;&|]*\s(?:--(?:\s|$)|-f\b|--force\b)") or _git(r"checkout\s+\.(?:\s|$)"):
+    if _GIT_CHECKOUT_FORCE_RE.search(stripped) or _GIT_CHECKOUT_DOT_RE.search(stripped):
         return True
 
     # `git restore <path>` throws away working-tree edits. `--staged` alone
     # only unstages, which is recoverable.
-    if _git(r"restore\b") and not re.search(
-            r"\brestore\b[^\n;&|]*\s--staged\b[^\n;&|]*", stripped):
+    if _GIT_RESTORE_RE.search(stripped) and not _GIT_RESTORE_STAGED_RE.search(stripped):
         return True
-    if _git(r"restore\b[^\n;&|]*\s--worktree\b"):
+    if _GIT_RESTORE_WORKTREE_RE.search(stripped):
         return True
 
     # Rewrites or deletes a ref other people may already have fetched.
-    if _git(r"push\b[^\n;&|]*\s(?:-f\b|--force\b|--force-with-lease\b|--delete\b|--mirror\b)"):
+    if _GIT_PUSH_FORCE_RE.search(stripped):
         return True
-    if _git(r"push\b[^\n;&|]*\s:\S+"):  # refspec form of a remote branch delete
+    if _GIT_PUSH_DELETE_REFSPEC_RE.search(stripped):  # refspec form of a remote branch delete
         return True
 
     # Branch/tag/ref deletion and history surgery.
-    if _git(r"branch\b[^\n;&|]*\s-(?:D\b|d\b[^\n;&|]*\s--force\b)"):
+    if _GIT_BRANCH_DELETE_RE.search(stripped):
         return True
-    if _git(r"tag\b[^\n;&|]*\s-d\b"):
+    if _GIT_TAG_DELETE_RE.search(stripped):
         return True
-    if _git(r"update-ref\b[^\n;&|]*\s-d\b"):
+    if _GIT_UPDATE_REF_DELETE_RE.search(stripped):
         return True
-    if _git(r"filter-branch\b") or _git(r"filter-repo\b"):
+    if _GIT_FILTER_RE.search(stripped):
         return True
-    if _git(r"reflog\s+(?:delete|expire)\b"):
+    if _GIT_REFLOG_RE.search(stripped):
         return True
 
     # Drops stashed work permanently (`git stash list` cannot bring it back).
-    if _git(r"stash\s+(?:drop|clear)\b"):
+    if _GIT_STASH_DROP_RE.search(stripped):
         return True
 
     # Removes a sibling agent's isolated worktree along with its edits.
-    if _git(r"worktree\s+remove\b[^\n;&|]*\s(?:-f\b|--force\b)"):
+    if _GIT_WORKTREE_REMOVE_RE.search(stripped):
         return True
 
     return False
@@ -753,18 +965,10 @@ def is_delete_command(command: str) -> bool:
     of honoring the session-wide "approve all commands" shortcut.
     """
     stripped = _unwrap_parent(command)
-    stripped = re.sub(r"^sudo(?:\s+-\S+)*\s+", "", stripped)
-    patterns = (
-        # Shell control-flow keywords are command boundaries too. Without
-        # these, `for d in ...; do rm -rf "$d"; done` bypasses the always-ask
-        # tier even though the same rm outside a loop is caught.
-        r"(?:^|[;&|]\s*|\n\s*|\b(?:do|then|else)\s+)(?:\S*/)?"
-        r"(?:rm|rmdir|unlink|shred)(?:\s|$)",
-        r"\bxargs\s+(?:\S*/)?(?:rm|rmdir|unlink|shred)(?:\s|$)",
-        r"(?:^|[;&|]\s*|\n\s*)find(?:\s|$)[^\n;&|]*\s-delete(?:\s|$)",
-        r"(?:^|[;&|]\s*|\n\s*)find(?:\s|$)[^\n;&|]*\s-exec(?:dir)?\s+(?:\S*/)?(?:rm|rmdir|unlink|shred)(?:\s|$)",
-    )
-    return any(re.search(pattern, stripped) for pattern in patterns)
+    stripped = _SUDO_PREFIX_RE.sub("", stripped)
+    if not any(token in stripped for token in _DELETE_TOKENS):
+        return False
+    return any(pattern.search(stripped) for pattern in _DELETE_COMMAND_RES)
 
 
 def is_unsafe_shared_temp_cleanup(command: str) -> bool:
@@ -897,19 +1101,11 @@ def _runtime_state_roots() -> tuple:
 
 
 def _state_compare_path(abs_path: str) -> str:
-    """Normalize *abs_path* for prefix comparison, avoiding syscalls if possible.
-
-    An absolute path with no ``..`` component is already canonical for prefix
-    purposes. Only the shapes that can escape a prefix — relative paths, and
-    ``..`` traversal — pay for a real ``resolve()``.
-    """
-    if abs_path.startswith("/") and "/../" not in abs_path \
-            and not abs_path.endswith("/.."):
-        return os.path.normpath(abs_path)
+    """Resolve *abs_path* including symlinks so symlinks to ~/.laintas cannot bypass the guard."""
     try:
         return str(Path(abs_path).resolve(strict=False))
     except OSError:
-        return abs_path
+        return os.path.normpath(abs_path)
 
 
 def is_runtime_state_path(abs_path: str) -> bool:
@@ -1033,7 +1229,8 @@ def _token_is_state(token: str, var_map: frozenset,
     return is_runtime_state_path(_state_operand_path(token, cwd))
 
 
-def is_runtime_state_mutation(command: str, cwd: str | None = None) -> bool:
+def is_runtime_state_mutation(command: str, cwd: str | None = None,
+                              *, analysis=None) -> bool:
     """True when *command* writes, relocates or re-permissions runtime state.
 
     Two shapes, checked separately because they need different operands:
@@ -1047,6 +1244,12 @@ def is_runtime_state_mutation(command: str, cwd: str | None = None) -> bool:
 
     Deletion utilities are not listed here: ``is_delete_command`` already puts
     every ``rm``/``find -delete`` in the always-ask tier, in both modes.
+
+    ``analysis`` is a precomputed ``command_parse.Analysis`` for the line the
+    caller decomposed (evaluate() passes the one it already made). Its
+    segment list is a superset of any single variant's — the analyser folds
+    wrapper payloads into it — so the cd-chain scan below loses nothing by
+    reusing it, and the per-variant re-analysis disappears.
     """
     if not _runtime_state_roots():
         return False
@@ -1056,9 +1259,11 @@ def is_runtime_state_mutation(command: str, cwd: str | None = None) -> bool:
     # both sides of conditional cd commands is conservative: a failed cd must
     # not make us forget the original directory. The existing command parser
     # also exposes cd commands inside shell wrappers.
-    from command_parse import analyze
+    if analysis is None:
+        from command_parse import analyze
+        analysis = analyze(stripped)
     directories = [str(cwd or os.getcwd())]
-    for segment in analyze(stripped).segments:
+    for segment in analysis.segments:
         if segment.program != "cd":
             continue
         try:
@@ -1231,7 +1436,15 @@ def evaluate(command: str, cwd: str = None,
     # just the string as typed. `\rm`, `"rm"`, `$X`, `eval "…"` and `… | sh` all
     # reach the same binary; matching the raw text alone is the bug class that
     # walked past ten of eleven agents in Adversa's 2026 survey.
-    variants, obf_risks = _command_variants(stripped)
+    # Analyse ONCE: the variants, the obfuscation risks and the
+    # runtime-state check's cd scan all derive from this single Analysis,
+    # where the code previously analysed the line three-plus times.
+    try:
+        import command_parse
+        analysis = command_parse.analyze(stripped)
+    except Exception:
+        analysis = None
+    variants, obf_risks = _command_variants(stripped, analysis)
 
     # ── Check deny list first (takes precedence) ───────────────────────
     deny_rules = _get_compiled_rules("deny", cfg)
@@ -1246,6 +1459,11 @@ def evaluate(command: str, cwd: str = None,
                 if mode in ("enforce", "audit"):
                     # Deny blocks in audit mode too — unchanged behaviour.
                     return PolicyDecision("deny", rule.pattern, reason)
+
+    if mode in ("enforce", "audit") and any(_is_catastrophic_rm(v) for v in variants):
+        reason = "Catastrophic recursive+force rm targeting a critical root directory"
+        _write_audit(_audit_entry(command, "deny", reason, cwd, req_id, agent_id))
+        return PolicyDecision("deny", "catastrophic-rm", reason)
 
     # ── Unresolvable command words ─────────────────────────────────────
     # `$(…)` or an unknown variable in command position means we cannot say what
@@ -1319,7 +1537,9 @@ def evaluate(command: str, cwd: str = None,
     # `sed -i … events.jsonl` or `chmod -R 000 ~/.laintas` all ran silently.
     # Checked across variants so a wrapper (`bash -c "…"`) cannot hide it.
     # Reads stay free — inspecting events.jsonl is routine work.
-    if mode != "disabled" and any(is_runtime_state_mutation(v, cwd) for v in variants):
+    if mode != "disabled" and any(
+            is_runtime_state_mutation(v, cwd, analysis=analysis)
+            for v in variants):
         reason = ("command writes runtime state under ~/.laintas; always "
                   "requires approval (audit and enforce modes alike)")
         _write_audit(_audit_entry(command, "needs_approval", reason, cwd, req_id, agent_id))
@@ -1389,7 +1609,11 @@ def evaluate(command: str, cwd: str = None,
         if cwd_str not in allowed_roots:
             allowed_roots.append(cwd_str)
 
-    path_decision = _check_paths(stripped, cwd, allowed_roots)
+    path_decision = None
+    for variant in variants:
+        path_decision = _check_paths(variant, cwd, allowed_roots)
+        if path_decision is not None:
+            break
     if path_decision is not None:
         _write_audit(_audit_entry(command, path_decision.action,
                                   path_decision.reason, cwd, req_id, agent_id))
@@ -1403,6 +1627,56 @@ def evaluate(command: str, cwd: str = None,
     _write_audit(_audit_entry(command, "allow", "default allow",
                               cwd, req_id, agent_id))
     return PolicyDecision("allow")
+
+
+_CATASTROPHIC_RM_TARGETS = frozenset({
+    "/", "/*", "~", "$HOME", "${HOME}",
+    "/boot", "/etc", "/home", "/root", "/usr", "/var",
+    "/bin", "/sbin", "/lib", "/lib64", "/dev", "/proc", "/sys", "/opt", "/tmp/*",
+})
+
+
+def _is_catastrophic_rm(variant: str) -> bool:
+    """Structural check for `rm` with recursive+force targeting critical system roots,
+    regardless of flag ordering (`-fr`, `-r -f`, `--recursive --force`, `--`)."""
+    import shlex as _shlex
+    try:
+        tokens = _shlex.split(variant)
+    except ValueError:
+        tokens = variant.split()
+    if not tokens:
+        return False
+    prog = tokens[0].rsplit("/", 1)[-1]
+    if prog != "rm":
+        return False
+    has_r = False
+    has_f = False
+    end_flags = False
+    targets: list[str] = []
+    for tok in tokens[1:]:
+        if not end_flags and tok == "--":
+            end_flags = True
+            continue
+        if not end_flags and tok.startswith("--"):
+            if tok == "--recursive":
+                has_r = True
+            elif tok == "--force":
+                has_f = True
+            continue
+        if not end_flags and tok.startswith("-") and len(tok) > 1:
+            if "r" in tok[1:] or "R" in tok[1:]:
+                has_r = True
+            if "f" in tok[1:]:
+                has_f = True
+            continue
+        targets.append(tok)
+    if not (has_r and has_f):
+        return False
+    for t in targets:
+        norm = t.rstrip("/") or "/"
+        if t in _CATASTROPHIC_RM_TARGETS or norm in _CATASTROPHIC_RM_TARGETS:
+            return True
+    return False
 
 
 
@@ -1419,13 +1693,18 @@ def _check_paths(command: str, cwd: str | None,
         return None
 
     cwd_path = Path(cwd or os.getcwd()).resolve()
-    allowed = [Path(r).resolve() for r in allowed_roots]
+    allowed = _resolve_roots(allowed_roots)
 
     # Extract paths from the command
     paths = _extract_paths(command)
     for p in paths:
         try:
-            resolved = (cwd_path / p).resolve()
+            expanded = os.path.expanduser(p)
+            if expanded.startswith("$HOME/"):
+                expanded = os.path.expanduser("~" + expanded[5:])
+            elif expanded == "$HOME":
+                expanded = os.path.expanduser("~")
+            resolved = (cwd_path / expanded).resolve()
         except (ValueError, OSError):
             continue
         # Check if resolved path is inside any allowed root
@@ -1450,7 +1729,7 @@ def _extract_paths(command: str) -> list:
     """Extract likely filesystem paths from a command string.
 
     Handles: standalone paths, paths after common command prefixes,
-    redirect targets (> file, >> file), and pipe destinations.
+    redirect targets (> file, >> file, >file), and pipe destinations.
     Supports POSIX paths.
     """
     import shlex as _shlex
@@ -1465,39 +1744,42 @@ def _extract_paths(command: str) -> list:
                   "tee", "zip", "gzip", "bzip2",
                   "install", "rsync", "scp"}
 
+    _redir_re = re.compile(r"^(?:[0-9]*>>?|[&]>>?)(.+)$")
+    cmd = tokens[0].rsplit("/", 1)[-1] if tokens else ""
 
     for i, tok in enumerate(tokens):
+        # Attached redirect targets like `>/etc/foo`, `2>>/tmp/bar`, `echo x>/etc/foo`.
+        rmatch = _redir_re.match(tok)
+        if rmatch:
+            target = rmatch.group(1)
+            if target and not target.startswith("&") and not target.startswith("/dev/"):
+                paths.append(target)
+            continue
+        if ">" in tok and not tok.startswith(("-", "http://", "https://")):
+            _, _, rhs = tok.rpartition(">")
+            if rhs and not rhs.startswith("&") and not rhs.startswith("/dev/"):
+                paths.append(rhs)
         # Flag arguments (don't treat as paths)
         if tok.startswith("-"):
             continue
         # Redirect: >file or >>file (handled as separate token by shlex)
-        if tok in (">", ">>", "2>", "&>"):
+        if tok in (">", ">>", "2>", "2>>", "&>", "&>>"):
             continue
 
-        is_path = False
-
-        # POSIX path: starts with / and looks like a real path (not a flag)
-        if tok.startswith("/") and ("/" in tok[1:] or len(tok) > 2):
-            is_path = True
-
-        if is_path and not tok.startswith("$"):
-            # Only extract paths from write commands (cat is read-only; cat > is handled by redirect)
-            cmd = tokens[0].rsplit("/", 1)[-1] if tokens else ""
-            if cmd in write_cmds:
+        # Redirect targets after > are separate tokens
+        if i > 0 and tokens[i - 1] in (">", ">>", "2>", "2>>", "&>", "&>>"):
+            if not tok.startswith("/dev/"):
                 paths.append(tok)
             continue
 
-        # Command that takes path arguments (fallback for relative paths)
-        cmd = tokens[0].rsplit("/", 1)[-1] if tokens else ""
-        if cmd in write_cmds and i > 0:
-            if not tok.startswith("-") and not tok.startswith("$"):
-                paths.append(tok)
         # of= in dd
         if tok.startswith("of="):
             paths.append(tok[3:])
-        # Redirect targets after > are separate tokens
-        if i > 0 and tokens[i-1] in (">", ">>", "2>", "&>"):
-            if not tok.startswith("/dev/"):
+            continue
+
+        # POSIX or home path on a write command
+        if cmd in write_cmds and i > 0:
+            if not tok.startswith("-") and (not tok.startswith("$") or tok.startswith("$HOME")):
                 paths.append(tok)
 
     return paths
@@ -1578,17 +1860,11 @@ def evaluate_file_write(path: str, cwd: str | None = None,
     label = f"write {abs_path}"
 
     if mode != "disabled":
-        deny_patterns = list(dict.fromkeys(
-            cfg.get("denyFileWrite", []) + _DEFAULT_CONFIG["denyFileWrite"]))
-        for pattern in deny_patterns:
-            try:
-                hit = re.search(pattern, abs_path)
-            except re.error:
-                continue
-            if hit:
-                reason = f"Matched denyFileWrite rule: {pattern}"
+        for pattern in _get_compiled_merged_rules("denyFileWrite", cfg):
+            if pattern.search(abs_path):
+                reason = f"Matched denyFileWrite rule: {pattern.pattern}"
                 _write_audit(_audit_entry(label, "deny", reason, cwd, req_id, agent_id))
-                return PolicyDecision("deny", pattern, reason)
+                return PolicyDecision("deny", pattern.pattern, reason)
 
     # ── Runtime state (~/.laintas): always-ask tier ─────────────────────
     # Placed BEFORE the sandbox grant on purpose, mirroring the deny loop: a
@@ -1623,9 +1899,9 @@ def evaluate_file_write(path: str, cwd: str | None = None,
 
     if allowed_roots:
         in_bounds = False
-        for root in allowed_roots:
+        for root in _resolve_roots(allowed_roots):
             try:
-                Path(abs_path).relative_to(Path(root).resolve())
+                Path(abs_path).relative_to(root)
                 in_bounds = True
                 break
             except (ValueError, OSError):
@@ -1670,18 +1946,12 @@ def evaluate_file_delete(path: str, cwd: str | None = None,
         abs_path = path
     label = f"delete {abs_path}"
 
-    deny_patterns = list(dict.fromkeys(
-        cfg.get("denyFileWrite", []) + _DEFAULT_CONFIG["denyFileWrite"]))
-    for pattern in deny_patterns:
-        try:
-            hit = re.search(pattern, abs_path)
-        except re.error:
-            continue
-        if hit:
-            reason = f"Matched protected delete target: {pattern}"
+    for pattern in _get_compiled_merged_rules("denyFileWrite", cfg):
+        if pattern.search(abs_path):
+            reason = f"Matched protected delete target: {pattern.pattern}"
             _write_audit(_audit_entry(
                 label, "deny", reason, cwd, req_id, agent_id))
-            return PolicyDecision("deny", pattern, reason)
+            return PolicyDecision("deny", pattern.pattern, reason)
 
     reason = "deletion always requires approval (audit and enforce modes alike)"
     _write_audit(_audit_entry(
@@ -1727,32 +1997,20 @@ def evaluate_browser_action(action: str, params: dict,
     # ── Deny: URL patterns for navigate/open ────────────────────────────
     url = params.get("url", "")
     if url and action in ("navigate", "open"):
-        deny_url = list(dict.fromkeys(
-            cfg.get("browserDenyUrlPatterns", []) +
-            _DEFAULT_CONFIG["browserDenyUrlPatterns"]))
-        for pattern in deny_url:
-            try:
-                if re.search(pattern, url):
-                    reason = f"URL matched deny pattern: {pattern}"
-                    _write_audit(_audit_entry(label, "deny", reason, None, req_id, agent_id))
-                    return PolicyDecision("deny", pattern, reason)
-            except re.error:
-                continue
+        for pattern in _get_compiled_merged_rules("browserDenyUrlPatterns", cfg):
+            if pattern.search(url):
+                reason = f"URL matched deny pattern: {pattern.pattern}"
+                _write_audit(_audit_entry(label, "deny", reason, None, req_id, agent_id))
+                return PolicyDecision("deny", pattern.pattern, reason)
 
     # ── Deny: JS patterns for evaluate ──────────────────────────────────
     script = params.get("script", "")
     if script and action == "evaluate":
-        deny_js = list(dict.fromkeys(
-            cfg.get("browserDenyJsPatterns", []) +
-            _DEFAULT_CONFIG["browserDenyJsPatterns"]))
-        for pattern in deny_js:
-            try:
-                if re.search(pattern, script):
-                    reason = f"JS matched deny pattern: {pattern}"
-                    _write_audit(_audit_entry(label, "deny", reason, None, req_id, agent_id))
-                    return PolicyDecision("deny", pattern, reason)
-            except re.error:
-                continue
+        for pattern in _get_compiled_merged_rules("browserDenyJsPatterns", cfg):
+            if pattern.search(script):
+                reason = f"JS matched deny pattern: {pattern.pattern}"
+                _write_audit(_audit_entry(label, "deny", reason, None, req_id, agent_id))
+                return PolicyDecision("deny", pattern.pattern, reason)
 
     # ── Approval actions ────────────────────────────────────────────────
     approval_actions = list(dict.fromkeys(

@@ -79,7 +79,24 @@ def normalize_item(item) -> dict:
     """
     if not isinstance(item, dict):
         raise ValueError("item must be a dict")
-    out = copy.deepcopy(item)
+    return _normalize_in_place(copy.deepcopy(item))
+
+
+def canonicalize_item(item) -> dict:
+    """Canonical form of a wire item in a single deep-copy pass.
+
+    ``from_wire`` already returns a fresh deep copy, so normalizing that
+    copy in place avoids the second full deepcopy the two-step
+    ``normalize_item(from_wire(item))`` composition used to pay for every
+    history item on every snapshot save.
+    """
+    if not isinstance(item, dict):
+        raise ValueError("item must be a dict")
+    return _normalize_in_place(from_wire(item))
+
+
+def _normalize_in_place(out: dict) -> dict:
+    """The normalize_item checks/conversions on an already-owned dict."""
     role = out.get("role")
     if role not in _ROLES:
         raise ValueError(f"bad role: {role!r}")
@@ -308,21 +325,25 @@ def fit(items, limit_chars, *, keep_prefix=0):
                             # Re-eliding an elided body must not shrink
                             # the recorded original size (idempotence).
                             original = max(original, p["original_chars"])
-                    m["content"] = [
+                    candidate = [
                         {"type": "text", "text": text[:_TOOL_KEEP]},
                         {"type": "elision", "note": ELISION_NOTE,
                          "original_chars": original},
                         {"type": "text", "text": text[-_TOOL_KEEP:]},
                     ]
+                    if len(_dump(candidate)) < len(_dump(m["content"])):
+                        m["content"] = candidate
                 else:
                     # String content stays a string (the wire form several
                     # consumers require for tool messages): the elision
                     # marker is embedded as text instead of a Part.
-                    m["content"] = (
+                    candidate = (
                         text[:_TOOL_KEEP]
                         + "\n[" + ELISION_NOTE + "]\n"
                         + text[-_TOOL_KEEP:]
                     )
+                    if len(candidate) < len(text):
+                        m["content"] = candidate
     if _size(out) <= limit_chars:
         return out
 
@@ -423,15 +444,20 @@ def repair_wire(item):
                     ensure_ascii=False)
             fixed.append(c)
         elif isinstance(c, dict) and "input" in c and "name" in c:
-            fixed.append({
+            raw_in = c["input"]
+            repaired = {
                 "id": c.get("id", ""),
                 "type": "function",
                 "function": {
                     "name": c["name"],
-                    "arguments": json.dumps(c["input"],
-                                            ensure_ascii=False),
+                    "arguments": (raw_in if isinstance(raw_in, str)
+                                  else json.dumps(raw_in, ensure_ascii=False)),
                 },
-            })
+            }
+            for k, v in c.items():
+                if k not in ("id", "type", "function", "name", "input"):
+                    repaired[k] = v
+            fixed.append(repaired)
         else:
             fixed.append(c)
     out["tool_calls"] = fixed
@@ -447,7 +473,7 @@ _SCRUB_KEYS = {
     "token", "session_token", "authorization", "proxy_authorization",
     "cookie", "cookies", "set_cookie", "api_key", "apikey", "x_api_key",
     "password", "passwd", "secret", "client_secret",
-    "access_token", "refresh_token", "agent_secret",
+    "access_token", "refresh_token", "agent_secret", "receivertoken",
 }
 # Suffix-named keys are ambiguous (max_token, next_page_token): only a
 # string value that looks like a credential goes.
@@ -496,6 +522,7 @@ def _labelled_sub(m) -> str:
 
 def _scrub_text(text: str) -> str:
     text = _PRIVKEY_RE.sub(REDACTED, text)
+    text = re.sub(r"lmrx_[A-Za-z0-9_-]{43}", REDACTED, text)
     text = _JWT_RE.sub(REDACTED, text)
     text = _KEYLIKE_RE.sub(REDACTED, text)
     text = _LABELLED_RE.sub(_labelled_sub, text)

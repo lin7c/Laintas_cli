@@ -37,8 +37,10 @@ import json
 import os
 import re
 import stat
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Optional
@@ -59,13 +61,17 @@ _FILE_LOCK_SLOTS = 1024         # bound persistent sidecars across all accessed 
 
 
 @contextmanager
-def write_guard(*filenames):
+def write_guard(*filenames, shared=False):
     """Serialize cooperating writers from their first read through commit.
 
     Locks live in the shared instance directory, outside the files being
     replaced. Stable hash slots bound metadata growth; collisions only
     serialize unrelated accesses. Resolve aliases and sort lock paths to give
     multi-path moves the same order. Sidecars must never be unlinked.
+
+    With ``shared=True`` the underlying file locks are taken shared
+    (``LOCK_SH``) instead of exclusive: cooperating readers can hold them
+    at the same time, while an exclusive holder still excludes everyone.
     """
     lock_dir = paths.INSTANCES_DIR / "file-locks"
     locks = {
@@ -74,7 +80,8 @@ def write_guard(*filenames):
     }
     with ExitStack() as stack:
         for lock in sorted(locks):
-            stack.enter_context(file_lock.guard(lock, rank=file_lock.WORKSPACE))
+            stack.enter_context(file_lock.guard(
+                lock, rank=file_lock.WORKSPACE, shared=shared))
         yield
 
 
@@ -156,7 +163,9 @@ class _PeerCoordinator:
         self._cwd_hash = ""
         self._reg_file: Optional[Path] = None
         self._read_fps: dict[str, str] = {}    # (actor, realpath) -> etag
-        self._fp_order: list[str] = []         # LRU order of those keys
+        # LRU order of those keys; OrderedDict so evicting the oldest key
+        # is O(1) (popitem(last=False)) instead of a list pop(0).
+        self._fp_order: OrderedDict = OrderedDict()
         # key -> (ino, size, mtime_ns) at fingerprint time. Lets a post-shell
         # scan skip the content hash for tracked files nothing touched.
         self._read_stats: dict[str, tuple] = {}
@@ -171,6 +180,7 @@ class _PeerCoordinator:
         # land inside this one. A frontend agent and a backend agent would then
         # silently overwrite each other's edits with no error on either side,
         # which is exactly the case this module exists to prevent.
+        self._lock = threading.RLock()
         self._actors: set = set()
 
     # ── lifecycle ────────────────────────────────────────────────────
@@ -216,19 +226,21 @@ class _PeerCoordinator:
         """
         if not actor or actor == self._instance_id:
             return
-        self._actors.add(actor)
-        if not _explicitly_off():
-            self._enabled = True
+        with self._lock:
+            self._actors.add(actor)
+            if not _explicitly_off():
+                self._enabled = True
 
     def detach_actor(self, actor: str) -> None:
         """That writer went away; drop what it had read."""
-        self._actors.discard(actor)
-        self._forget_actor(actor)
-        if not self._actors and len(self._active_peers()) < 2:
-            self._enabled = False
-            self._read_fps.clear()
-            self._fp_order.clear()
-            self._read_stats.clear()
+        with self._lock:
+            self._actors.discard(actor)
+            self._forget_actor(actor)
+            if not self._actors and len(self._active_peers()) < 2:
+                self._enabled = False
+                self._read_fps.clear()
+                self._fp_order.clear()
+                self._read_stats.clear()
 
     def _forget_actor(self, actor: str) -> None:
         prefix = f"{actor}\0"
@@ -236,9 +248,7 @@ class _PeerCoordinator:
         for key in stale:
             self._read_fps.pop(key, None)
             self._read_stats.pop(key, None)
-        if stale:
-            keep = set(stale)
-            self._fp_order = [k for k in self._fp_order if k not in keep]
+            self._fp_order.pop(key, None)
 
     def unregister(self) -> None:
         """Remove this instance's registration (process exit)."""
@@ -325,43 +335,31 @@ class _PeerCoordinator:
         return f"{actor or self._instance_id}\0{real}"
 
     def note_read(self, abs_path: str, actor: Optional[str] = None) -> dict:
-        """Record the current etag of abs_path; report if it changed since
-        the last read by this actor.
-
-        Returns {"changed": bool, "prev": str} — changed is True when the
-        file was previously read by this actor and its etag differs now.
-        Zero overhead (no tracking) while coordination is inactive.
-
-        `actor` defaults to this process's agent loop. An attached Helpwow
-        passes its own id so the two keep separate views of the same file:
-        each is protected against the other's edits, and neither trips over
-        its own.
-        """
         if not self._enabled:
             return {"changed": False, "prev": ""}
         real = os.path.realpath(abs_path)
         cur = file_etag(real)
         key = self._key(actor, real)
-        prev = self._read_fps.get(key, "")
-        self._set_fp(key, cur)
+        with self._lock:
+            prev = self._read_fps.get(key, "")
+            self._set_fp(key, cur)
         return {"changed": bool(prev) and prev != cur, "prev": prev}
 
-    def note_write(self, abs_path: str, actor: Optional[str] = None) -> None:
-        """Refresh this actor's tracked fingerprint after it wrote the file,
-        so its own subsequent CAS checks don't false-positive."""
+    def note_write(self, abs_path: str, actor: Optional[str] = None) -> str:
         if not self._enabled:
-            return
+            return ""
         real = os.path.realpath(abs_path)
-        self._set_fp(self._key(actor, real), file_etag(real))
+        etag = file_etag(real)
+        with self._lock:
+            self._set_fp(self._key(actor, real), etag)
+        return etag
 
     def assert_unchanged(self, abs_path: str, actor: Optional[str] = None) -> Optional[str]:
-        """CAS check before a write.  Returns None if safe to write, or an
-        error message when the file changed since this actor last read it.
-        Never-read files and inactive coordination always pass."""
         if not self._enabled:
             return None
         real = os.path.realpath(abs_path)
-        prev = self._read_fps.get(self._key(actor, real), "")
+        with self._lock:
+            prev = self._read_fps.get(self._key(actor, real), "")
         if not prev:
             return None          # never read it — nothing to protect
         if prev != file_etag(real):
@@ -408,16 +406,16 @@ class _PeerCoordinator:
             if prev == cur:
                 continue                      # same bytes (a formatter no-op)
             changed.append(real)
-            self.log_write(real, f"shell:{command[:60]}")
+            self.log_write(real, f"shell:{command[:60]}", etag=cur)
             if len(changed) >= limit:
                 break
         return changed
 
     def _set_fp(self, key: str, etag: str) -> None:
         if key not in self._read_fps:
-            self._fp_order.append(key)
+            self._fp_order[key] = None
             if len(self._fp_order) > _FP_CACHE_LIMIT:
-                old = self._fp_order.pop(0)
+                old, _ = self._fp_order.popitem(last=False)
                 self._read_fps.pop(old, None)
                 self._read_stats.pop(old, None)
         self._read_fps[key] = etag
@@ -425,8 +423,13 @@ class _PeerCoordinator:
         self._read_stats[key] = _stat_triple(_real)
 
     # ── L2: write log ────────────────────────────────────────────────
-    def log_write(self, abs_path: str, op: str, actor: Optional[str] = None) -> None:
-        """Append one write event to the per-day log (attribution only)."""
+    def log_write(self, abs_path: str, op: str, actor: Optional[str] = None,
+                  etag: Optional[str] = None) -> None:
+        """Append one write event to the per-day log (attribution only).
+
+        ``etag`` may carry the fingerprint the caller already computed for
+        this write (see note_write); when omitted it is computed here.
+        """
         if not self._enabled:
             return
         try:
@@ -443,7 +446,7 @@ class _PeerCoordinator:
                 "actor": actor or self._instance_id,
                 "pid": os.getpid(),
                 "path": abs_path,
-                "etag": file_etag(abs_path),
+                "etag": file_etag(abs_path) if etag is None else etag,
                 "op": op,
             }
             line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
@@ -489,6 +492,29 @@ def _explicitly_off() -> bool:
     return _OFF_OVERRIDE
 
 
+# Last _gc_writes run per log directory: (calendar day, entry-name set).
+# The retention window is measured in days, so re-scanning the directory on
+# every logged write buys nothing. The scan is skipped while the calendar
+# day is unchanged AND the set of *.jsonl names is identical: appends to an
+# existing day file do not change the name set, so the steady-state write
+# path pays one listdir instead of a glob+stat pass. A stale day file
+# dropped into (or removed from) the directory changes the name set and
+# re-arms the scan, so it is still pruned by the next write. Directory
+# mtime cannot serve as the change signal here: its granularity on some
+# filesystems is ~1ms, so a drop landing in the same tick as the previous
+# write was recorded under the old mtime and the scan never re-ran.
+_gc_writes_state: dict[str, tuple] = {}
+
+
+def _gc_names(log_dir: Path) -> tuple | None:
+    """Sorted *.jsonl entry names in *log_dir*; None when unreadable."""
+    try:
+        return tuple(sorted(
+            name for name in os.listdir(log_dir) if name.endswith(".jsonl")))
+    except OSError:
+        return None
+
+
 def _gc_writes(log_dir: Path) -> None:
     """Drop write-log days older than the retention window.
 
@@ -496,6 +522,11 @@ def _gc_writes(log_dir: Path) -> None:
     file refreshes its mtime, which would make an mtime-based check keep
     stale files forever.
     """
+    today = time.strftime("%Y%m%d")
+    key = str(log_dir)
+    names = _gc_names(log_dir)
+    if names is not None and _gc_writes_state.get(key) == (today, names):
+        return
     try:
         cutoff = time.strftime(
             "%Y%m%d",
@@ -506,6 +537,12 @@ def _gc_writes(log_dir: Path) -> None:
                 p.unlink(missing_ok=True)
     except OSError:
         pass
+    # Record the post-scan name set: a pruning unlink changes it again, and
+    # recording the pre-scan set would re-run the scan on the next write
+    # for no reason.
+    names = _gc_names(log_dir)
+    if names is not None:
+        _gc_writes_state[key] = (today, names)
 
 
 # ── Session Lease (single-owner for resumed sessions) ──────────────────

@@ -205,6 +205,7 @@ class SharedStorage:
 
     def _call(self, method: str, path: str, **kwargs):
         url = f"{self._base}{path}"
+        kwargs.setdefault("allow_redirects", False)
         try:
             resp = requests.request(
                 method, url, headers=self._headers, cookies=self._cookies,

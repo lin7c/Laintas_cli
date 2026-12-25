@@ -518,10 +518,14 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
         if not origin:
             return True  # non-browser client (curl, the CLI itself)
         try:
-            host = urlparse(origin).hostname or ""
+            parsed = urlparse(origin)
         except ValueError:
             return False
-        return host.lower() in _allowed_hosts()
+        host = (parsed.hostname or "").lower()
+        if host not in _allowed_hosts():
+            return False
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        return port == _server_port()
 
     def _guard_write(self, parsed) -> bool:
         """Everything a state-changing request must satisfy.
@@ -897,13 +901,28 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
             profile = backend_profiles.resolve(
                 os.environ.get("LAINTAS_BACKEND") or "https://laintas.com")
             headers, cookies = backend_profiles.request_auth(profile, _session())
-            # Follow redirects here, unlike the streaming proxy: these are
-            # read-only metadata endpoints and /api/balance answers behind a
-            # 301, which a no-redirect fetch reports as failure and silently
-            # degrades to the zero-balance fallback.
-            resp = _requests.get(f"{profile.base_url}{path}", headers=headers,
-                                 cookies=cookies, timeout=20, allow_redirects=True)
-            if resp.status_code != 200:
+            # Never follow cross-origin redirects with authenticated credentials.
+            # Follow at most 2 same-origin redirects manually (e.g. /api/balance 301).
+            url = f"{profile.base_url}{path}"
+            base_parsed = urlparse(profile.base_url)
+            resp = None
+            for _ in range(3):
+                resp = _requests.get(url, headers=headers, cookies=cookies,
+                                     timeout=20, allow_redirects=False)
+                if resp.status_code not in (301, 302, 303, 307, 308):
+                    break
+                loc = (resp.headers.get("Location") or "").strip()
+                if not loc:
+                    break
+                nxt = urlparse(loc)
+                if not nxt.scheme and not nxt.netloc:
+                    url = f"{profile.base_url}{loc if loc.startswith('/') else '/' + loc}"
+                    continue
+                if nxt.scheme == base_parsed.scheme and nxt.netloc == base_parsed.netloc:
+                    url = loc
+                    continue
+                return None
+            if resp is None or resp.status_code != 200:
                 return None
             return resp.json()
         except Exception:
@@ -1041,16 +1060,20 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
         qs = parse_qs(query)
         return_to = qs.get("return_to", [""])[0]
         # Open-redirect guard: this endpoint 302s to a caller-supplied URL, so
-        # only same-origin absolute paths (or our own loopback origin) are
-        # allowed — anything else falls back to the local root.
+        # only same-origin absolute paths (never `//` or `\`) or our own
+        # loopback origin are allowed — anything else falls back to `/`.
         parsed = urlparse(return_to)
-        if not return_to or parsed.scheme or parsed.netloc:
-            if (parsed.scheme in ("http", "https")
+        if (not return_to or "\\" in return_to or return_to.startswith("//")
+                or parsed.scheme or parsed.netloc):
+            if (return_to and "\\" not in return_to
+                    and parsed.scheme in ("http", "https")
                     and parsed.netloc in (f"127.0.0.1:{_server_port()}",
                                           f"localhost:{_server_port()}")):
                 pass  # our own origin, allow
             else:
                 return_to = "/"
+        elif not return_to.startswith("/"):
+            return_to = "/"
         self.send_response(302)
         self.send_header("Location", return_to)
         self.send_header("Content-Length", "0")
@@ -1380,6 +1403,9 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
 
     def _handle_local_pty(self, parsed) -> None:
         import local_runtime
+        if not self._same_origin():
+            self._json(403, {"error": "cross-site WebSocket upgrade refused"})
+            return
         key = (self.headers.get("Sec-WebSocket-Key") or "").strip()
         upgrade = (self.headers.get("Upgrade") or "").strip().lower()
         if upgrade != "websocket" or not key:
@@ -1449,6 +1475,11 @@ class _HelpwoHandler(BaseHTTPRequestHandler):
             self._json(400, {"error": "expected /api/local-proxy/<port>/<path>"})
             return
         port = int(m.group(1))
+        # Refuse proxying to this bridge's own port, com control server, or
+        # Chrome CDP debugging range so a preview cannot pivot into local control planes.
+        if port == _server_port() or port == 8787 or 9222 <= port <= 9322:
+            self._json(403, {"error": f"port {port} is reserved and cannot be proxied"})
+            return
         rest = m.group(2) or "/"
         if parsed.query:
             rest = f"{rest}?{parsed.query}"

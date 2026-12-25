@@ -9,6 +9,8 @@ security decision: dispatch still checks the authoritative allow-list.
 from __future__ import annotations
 
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Iterable
 
 
@@ -201,10 +203,34 @@ def _normalize_query(text: str) -> str:
     return value + (" " + " ".join(concepts) if concepts else "")
 
 
+# Precompiled word-boundary patterns for _contains, bounded LRU. _contains
+# runs once per trigger per routing call, and re.search recompiled the same
+# pattern strings from scratch every time (the re module's own cache helped,
+# but the f-string + escape work was still paid per trigger per call).
+_BOUNDARY_CACHE_MAX = 256
+_boundary_cache: "OrderedDict[str, object]" = OrderedDict()
+_boundary_cache_lock = threading.Lock()
+
+
+def _boundary_pattern(term: str):
+    with _boundary_cache_lock:
+        pattern = _boundary_cache.get(term)
+        if pattern is not None:
+            _boundary_cache.move_to_end(term)
+            return pattern
+    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])")
+    with _boundary_cache_lock:
+        _boundary_cache[term] = pattern
+        _boundary_cache.move_to_end(term)
+        while len(_boundary_cache) > _BOUNDARY_CACHE_MAX:
+            _boundary_cache.popitem(last=False)
+    return pattern
+
+
 def _contains(text: str, term: str) -> bool:
     if any("\u4e00" <= ch <= "\u9fff" for ch in term) or " " in term:
         return term in text
-    return re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text) is not None
+    return _boundary_pattern(term).search(text) is not None
 
 
 def _matches_name(name: str, selectors: Iterable[str]) -> bool:
@@ -222,6 +248,44 @@ def _terms(text: str) -> set[str]:
     return found
 
 
+# Tokenized terms per tool, bounded LRU keyed by exactly the fields the
+# routing reads (name, source, description). Routing runs on every prompt
+# rebuild over the whole catalog (~140 tools); re-tokenizing every tool's
+# haystack per call — two re.findall passes plus the CJK alias scan inside
+# _normalize_query — was the dominant cost.
+_TOOL_TERMS_CACHE_MAX = 512
+_tool_terms_cache: "OrderedDict[tuple, frozenset]" = OrderedDict()
+_tool_terms_lock = threading.Lock()
+
+
+def _tool_terms(name: str, source: str, description: str) -> frozenset:
+    key = (name, source, description)
+    with _tool_terms_lock:
+        hit = _tool_terms_cache.get(key)
+        if hit is not None:
+            _tool_terms_cache.move_to_end(key)
+            return hit
+    haystack = " ".join((name, source, description)).casefold()
+    result = frozenset(_terms(haystack))
+    with _tool_terms_lock:
+        _tool_terms_cache[key] = result
+        _tool_terms_cache.move_to_end(key)
+        while len(_tool_terms_cache) > _TOOL_TERMS_CACHE_MAX:
+            _tool_terms_cache.popitem(last=False)
+    return result
+
+
+# select_tool_names() result cache, bounded LRU. The key covers everything
+# the computation reads: the query text, each tool's (name, source,
+# description) in order, and the runtime-registered groups — so a cached
+# result is always the result a fresh computation would produce. Callers get
+# a fresh set; the cached frozenset is never handed out (stable_visible_names
+# mutates what it is given).
+_SELECT_CACHE_MAX = 64
+_select_cache: "OrderedDict[tuple, frozenset]" = OrderedDict()
+_select_cache_lock = threading.Lock()
+
+
 def select_tool_names(query: str, tools: Iterable[object]) -> set[str]:
     """Return the useful schema names for ``query`` without any I/O.
 
@@ -230,6 +294,27 @@ def select_tool_names(query: str, tools: Iterable[object]) -> set[str]:
     keep an extension bundle from recreating the full-catalog problem.
     """
     tool_list = list(tools)
+    fingerprint = tuple(
+        (str(getattr(tool, "name", "")),
+         str(getattr(tool, "source", "builtin")),
+         str(getattr(tool, "description", "")))
+        for tool in tool_list)
+    key = (str(query or ""), fingerprint, tuple(_registered_groups))
+    with _select_cache_lock:
+        hit = _select_cache.get(key)
+        if hit is not None:
+            _select_cache.move_to_end(key)
+            return set(hit)
+    selected = _select_tool_names_uncached(query, tool_list)
+    with _select_cache_lock:
+        _select_cache[key] = frozenset(selected)
+        _select_cache.move_to_end(key)
+        while len(_select_cache) > _SELECT_CACHE_MAX:
+            _select_cache.popitem(last=False)
+    return selected
+
+
+def _select_tool_names_uncached(query: str, tool_list: list) -> set[str]:
     available = {str(getattr(tool, "name", "")) for tool in tool_list}
     selected = set(CORE_TOOLS) & available
     lowered = _normalize_query(query)
@@ -246,8 +331,8 @@ def select_tool_names(query: str, tools: Iterable[object]) -> set[str]:
         if source.startswith("skill:"):
             selected.add(name)
         elif name not in CORE_TOOLS and query_terms:
-            haystack = " ".join((name, source, str(getattr(tool, "description", "")))).casefold()
-            score = len(query_terms & _terms(haystack))
+            score = len(query_terms & _tool_terms(
+                name, source, str(getattr(tool, "description", ""))))
             if score:
                 extension_matches.append((score, name))
     selected.update(name for _, name in sorted(extension_matches, reverse=True)[:8])
@@ -266,12 +351,10 @@ def discover_tool_names(query: str, tools: Iterable[object], limit: int = 12) ->
     scored: list[tuple[int, str]] = []
     for tool in tool_list:
         name = str(getattr(tool, "name", ""))
-        haystack = " ".join((
+        score = len(wanted & _tool_terms(
             name,
             str(getattr(tool, "source", "builtin")),
-            str(getattr(tool, "description", "")),
-        ))
-        score = len(wanted & _terms(haystack))
+            str(getattr(tool, "description", ""))))
         if name in routed:
             score += 100
         if score:

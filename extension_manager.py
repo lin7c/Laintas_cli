@@ -182,11 +182,15 @@ def compute_integrity(directory: Path) -> str:
     modification after approval.
     """
     hashes: list[tuple[str, str]] = []
-    for file_path in sorted(directory.rglob("*")):
-        if file_path.is_file() and not file_path.is_symlink():
-            rel = file_path.relative_to(directory)
-            digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
-            hashes.append((str(rel), digest))
+    for root, dirs, files in os.walk(directory, followlinks=False):
+        dirs[:] = sorted(dirs)
+        for name in sorted(files):
+            file_path = Path(root) / name
+            if file_path.is_file() and not file_path.is_symlink():
+                rel = file_path.relative_to(directory)
+                digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+                hashes.append((str(rel), digest))
+    hashes.sort()
     combined = "\n".join(f"{rel}:{digest}" for rel, digest in hashes)
     return hashlib.sha256(combined.encode("utf-8")).hexdigest()
 
@@ -206,7 +210,7 @@ def _related_files(directory: Path) -> tuple[Path, ...]:
 # ── archive helpers ────────────────────────────────────────────────────────
 
 def _safe_extract_zip(data: bytes, target: Path) -> None:
-    """Extract a ZIP archive into *target*, refusing path-traversal entries."""
+    """Extract a ZIP archive into *target*, refusing path-traversal, symlinks, and zip bombs."""
     root = target.resolve()
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         entries = archive.infolist()
@@ -215,16 +219,28 @@ def _safe_extract_zip(data: bytes, target: Path) -> None:
                 f"Extension archive contains more than {MAX_ARCHIVE_FILES} entries.")
         if sum(entry.file_size for entry in entries) > MAX_UNPACKED_BYTES:
             raise RuntimeError("Extension archive exceeds the unpacked size limit.")
-        for entry in archive.infolist():
+        written = 0
+        for entry in entries:
+            mode = (entry.external_attr >> 16) & 0o170000
+            if mode == 0o120000:
+                raise RuntimeError(f"Refusing symbolic link in archive: {entry.filename}")
             destination = (target / entry.filename).resolve()
-            if root not in destination.parents and destination != root:
+            if not destination.is_relative_to(root):
                 raise RuntimeError(f"Unsafe archive path: {entry.filename}")
             if entry.is_dir():
                 destination.mkdir(parents=True, exist_ok=True)
             else:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(entry) as source, open(destination, "wb") as output:
-                    shutil.copyfileobj(source, output)
+                    while True:
+                        chunk = source.read(65536)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > MAX_UNPACKED_BYTES:
+                            raise RuntimeError(
+                                "Extension archive exceeds the unpacked size limit.")
+                        output.write(chunk)
 
 
 def create_archive(source_dir: Path, output: Path) -> Path:
@@ -250,7 +266,7 @@ def create_publication_archive(source_dir: Path, output: Path) -> Path:
     import extension_runtime
 
     with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as archive:
-        for file_path in sorted(source_dir.rglob("*")):
+        for file_path in sorted(extension_runtime.walk_managed_files(source_dir)):
             if (not file_path.is_file() or file_path.is_symlink()
                     or file_path.suffix in {".pyc", ".pyo"}):
                 continue
@@ -848,8 +864,13 @@ class ExtensionManager:
         shutil.rmtree(backup, ignore_errors=True)
         if target.exists():
             os.replace(target, backup)
+        # Reject symlinks anywhere in the managed staging tree before copying
+        # so copytree cannot dereference host files outside the extension.
+        _related_files(staging)
+        if (staging / "main.py").is_symlink():
+            return InstallResult(ok=False, message="Refusing symbolic link main.py.")
         try:
-            shutil.copytree(staging, target)
+            shutil.copytree(staging, target, symlinks=True)
         except Exception:
             # Roll back
             if backup.exists():
@@ -872,8 +893,8 @@ class ExtensionManager:
         except Exception:
             pass  # Non-fatal: the extension still works without install metadata.
 
-        # 9. Record trust for explicitly confirmed executable code.
-        if trust_mode in {"user-confirm", "community-ai-confirm"}:
+        # 9. Record trust for explicitly confirmed or verified executable code.
+        if trust_mode in {"user-confirm", "community-ai-confirm", "ed25519"}:
             self.trust(name)
 
         # 10. Load
@@ -981,6 +1002,8 @@ class ExtensionManager:
             download_response.raise_for_status()
             download = download_response.json()
         archive_url = str(download.get("downloadUrl") or "")
+        if not archive_url.startswith("https://"):
+            raise RuntimeError("Community extension download URL must use HTTPS.")
         expected_sha = str(download.get("sha256") or info.get("sha256") or "").lower()
         if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
             raise RuntimeError("Community registry returned an invalid artifact hash.")

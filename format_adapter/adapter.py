@@ -16,6 +16,17 @@ _REGISTRY_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "regis
 
 _cache: Optional[dict] = None
 
+_which_cache: dict = {}
+
+
+def _which(binary: str):
+    """shutil.which() memoized on (binary, PATH): the PATH scan gives the
+    same answer for every edit in a process, and pick_* runs after each."""
+    key = (binary, os.environ.get("PATH", ""))
+    if key not in _which_cache:
+        _which_cache[key] = shutil.which(binary)
+    return _which_cache[key]
+
 
 def load(path: str = _REGISTRY_PATH) -> dict:
     global _cache
@@ -39,7 +50,7 @@ def pick_formatter(file_path: str, registry: Optional[dict] = None) -> Optional[
     ext = os.path.splitext(file_path)[1].lower()
     for entry in reg.get("formatters", {}).get(ext, []):
         binary = entry.get("bin")
-        if binary and shutil.which(binary):
+        if binary and _which(binary):
             return [tok.replace("{file}", file_path) for tok in entry.get("cmd", [])]
     return None
 

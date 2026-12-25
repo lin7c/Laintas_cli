@@ -15,6 +15,7 @@ the environment is this machine's own.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -26,13 +27,17 @@ import paths
 # What an inbox notice can hand this CLI: every origin the gateway's
 # broker serves. A "handoff" notice names a /handoff checkpoint, which
 # the CLI takes with /handoff receive, not through the broker.
-ORIGINS = ("helpwo", "laintas-ai", "laintas-cli", "issues")
+ORIGINS = ("helpwo", "laintas-ai", "laintas-cli", "mcp", "issues")
 _IMPORTED_NOTE = "[imported context]\n"
-_ORIGIN_LABELS = {"helpwo": "Helpwow", "laintas-ai": "Laintas AI",
+_ORIGIN_LABELS = {"mcp": "Laintas MCP", "helpwo": "Helpwow", "laintas-ai": "Laintas AI",
                   "laintas-cli": "Laintas CLI",
                   "issues": "Laintas Issues", "handoff": "Laintas CLI"}
 _FIT_CHARS = 400_000
 _TIMEOUT = 12
+
+
+_SAFE_ENV_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_MAX_ENVELOPE_BYTES = 8 * 1024 * 1024
 
 
 def parse_context_ref(action: str):
@@ -52,7 +57,7 @@ def parse_context_ref(action: str):
     if ":" not in raw:
         return None
     origin, env_id = raw.split(":", 1)
-    if origin not in ORIGINS or not env_id:
+    if origin not in ORIGINS or not _SAFE_ENV_ID.fullmatch(env_id):
         return None
     return origin, env_id, (query.get("cfrom") or [""])[0]
 
@@ -61,7 +66,7 @@ def announce_hand(session: dict, base_url: str, origin: str, env_id: str,
                   target: str, title: str = "") -> bool:
     """Tell the account inbox about an envelope this CLI just stored
     (a handoff sync). Best effort: a sync never fails on its notice."""
-    args = official_messages.auth_args(session)
+    args = official_messages.delivery_auth(session, base_url)
     if not args:
         return False
     try:
@@ -104,7 +109,7 @@ def context_items(history: list) -> list:
 
 
 def send_context(session: dict, base_url: str, target: str,
-                 history: list) -> str:
+                 history: list, *, mode=None, instance_id=None) -> str:
     """Hand this session's conversation to another product (§14).
 
     The gateway is the one sealer: it normalizes, validates, scrubs and
@@ -112,7 +117,7 @@ def send_context(session: dict, base_url: str, target: str,
     drops the hand in the inbox. Returns the envelope id; raises
     SendError with a message to show.
     """
-    args = official_messages.auth_args(session)
+    args = official_messages.delivery_auth(session, base_url)
     if not args:
         raise SendError("Sign in to hand a conversation over.")
     try:
@@ -120,15 +125,20 @@ def send_context(session: dict, base_url: str, target: str,
         response = requests.post(
             f"{base_url.rstrip('/')}/api/context/envelopes",
             json={"origin": "laintas-cli", "target": target,
+                  **({"mode": mode} if mode else {}),
+                  **({"instanceId": instance_id} if instance_id else {}),
                   "items": context_items(history)},
             timeout=_TIMEOUT + 18, allow_redirects=False, **args)
     except Exception as exc:
         raise SendError("The hand-over service is unreachable right now.") from exc
     if response.status_code == 200:
-        env_id = (response.json() or {}).get("id")
+        result = response.json() or {}
+        if result.get("notified") is False:
+            raise SendError("Stored, but delivery is unconfirmed. Check before retrying.")
+        env_id = result.get("id")
         if env_id:
             return str(env_id)
-    reason = {413: "This conversation is too large to hand over, or your storage is full.",
+    reason = {404: "Receiver not found.", 413: "This conversation is too large to hand over, or your storage is full.",
               400: "This conversation cannot be handed over.",
               401: "Sign in to hand a conversation over."}
     try:
@@ -144,13 +154,16 @@ def fetch_envelope(session: dict, base_url: str, origin: str, env_id: str,
                    from_user: str = "") -> dict | None:
     """The envelope behind a hand, through the gateway's brokered
     read, or None when it is not (or no longer) there."""
-    args = official_messages.auth_args(session)
+    if origin not in ORIGINS or not _SAFE_ENV_ID.fullmatch(str(env_id or "")):
+        return None
+    args = official_messages.delivery_auth(session, base_url)
     if not args:
         return None
     try:
+        import json as _json
         import requests
         url = (f"{base_url.rstrip('/')}/api/context/envelopes/"
-               f"{origin}/{env_id}/url")
+               f"{quote(origin, safe='')}/{quote(env_id, safe='')}/url")
         if from_user:
             url += f"?from={quote(from_user, safe='')}"
         response = requests.get(url, timeout=_TIMEOUT,
@@ -158,12 +171,20 @@ def fetch_envelope(session: dict, base_url: str, origin: str, env_id: str,
         if response.status_code != 200:
             return None
         signed = (response.json() or {}).get("url")
-        if not signed:
+        if not signed or not isinstance(signed, str):
             return None
-        got = requests.get(signed, timeout=_TIMEOUT + 8)
-        if got.status_code != 200:
-            return None
-        envelope = got.json()
+        with requests.get(signed, timeout=_TIMEOUT + 8,
+                          allow_redirects=False, stream=True) as got:
+            if got.status_code != 200:
+                return None
+            chunks = []
+            total = 0
+            for chunk in got.iter_content(65536):
+                total += len(chunk)
+                if total > _MAX_ENVELOPE_BYTES:
+                    return None
+                chunks.append(chunk)
+        envelope = _json.loads(b"".join(chunks).decode("utf-8"))
     except Exception:
         return None
     if (not isinstance(envelope, dict) or envelope.get("kernel") != 1
@@ -197,10 +218,12 @@ def wire_history(envelope: dict) -> list:
         if item.get("role") == "system":
             text = kernel._content_text(item.get("content"))
             if text:
+                safe_origin = origin.replace('"', "&quot;").replace("<", "").replace(">", "")
+                safe_text = text.replace("</carried-context>", "</carried-context\\>")
                 history.append({
                     "role": "user",
-                    "content": (f"<carried-context origin=\"{origin}\" "
-                                f"kind=\"system\">\n{text}\n"
+                    "content": (f"<carried-context origin=\"{safe_origin}\" "
+                                f"kind=\"system\">\n{safe_text}\n"
                                 f"</carried-context>"),
                 })
             continue

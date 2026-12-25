@@ -439,26 +439,43 @@ def activate_candidate(candidate_id: str, runtime=None,
         existed_before = False
         try:
             if kind == "extension":
+                import extension_runtime as _ext_rt
                 target = paths.extensions_dir() / name
                 existed_before = target.exists()
                 if existed_before:
                     shutil.copytree(target, backup)
                 staging = paths.extensions_dir() / f".{name}.{uuid.uuid4().hex}.tmp"
+                old_target = paths.extensions_dir() / f".{name}.{uuid.uuid4().hex}.old"
                 _write_candidate_files(candidate, staging)
+                _stamp_trust(staging, "evolution-lab")
                 if runtime is not None:
                     runtime.unload(name)
+                swapped_old = False
                 if target.exists():
-                    shutil.rmtree(target)
-                staging.replace(target)
-                # Mark as lab-trusted so the trust gate in load() lets it
-                # through without a separate /extensions trust step.
-                _stamp_trust(target, "evolution-lab")
+                    target.replace(old_target)
+                    swapped_old = True
+                try:
+                    staging.replace(target)
+                except Exception:
+                    if swapped_old and old_target.exists() and not target.exists():
+                        old_target.replace(target)
+                    shutil.rmtree(staging, ignore_errors=True)
+                    raise
+                shutil.rmtree(old_target, ignore_errors=True)
+                trust_store.trust_extension(
+                    "runtime", name, target / "main.py",
+                    related_paths=_ext_rt.related_trust_paths(target))
                 if runtime is not None:
                     loaded, message = runtime.load(name)
                     if not loaded:
+                        trust_store.revoke_extension("runtime", name)
                         shutil.rmtree(target, ignore_errors=True)
                         if backup.exists():
                             shutil.copytree(backup, target)
+                            if (target / "main.py").is_file():
+                                trust_store.trust_extension(
+                                    "runtime", name, target / "main.py",
+                                    related_paths=_ext_rt.related_trust_paths(target))
                             runtime.load(name)
                         return False, f"Activation rolled back: {message}"
                 profile = get_active_profile()
@@ -519,11 +536,16 @@ def activate_candidate(candidate_id: str, runtime=None,
         except Exception as exc:
             try:
                 if target is not None and kind == "extension":
+                    import extension_runtime as _ext_rt
                     if runtime is not None:
                         runtime.unload(name)
                     shutil.rmtree(target, ignore_errors=True)
                     if backup.is_dir():
                         shutil.copytree(backup, target)
+                        if (target / "main.py").is_file():
+                            trust_store.trust_extension(
+                                "runtime", name, target / "main.py",
+                                related_paths=_ext_rt.related_trust_paths(target))
                         if runtime is not None:
                             runtime.load(name)
                 elif target is not None and kind in ("commands", "loop"):
@@ -655,8 +677,21 @@ def rollback(runtime) -> tuple[bool, str]:
     with _LOCK:
         path = _root() / "activation-history.jsonl"
         try:
-            entries = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
-        except (OSError, ValueError):
+            raw_lines = path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            return False, "No Evolution Lab activation history."
+        entries = []
+        for line in raw_lines:
+            stripped_line = line.strip()
+            if not stripped_line:
+                continue
+            try:
+                parsed = json.loads(stripped_line)
+            except ValueError:
+                continue
+            if isinstance(parsed, dict):
+                entries.append(parsed)
+        if not entries:
             return False, "No Evolution Lab activation history."
         reverted = {str(item.get("target_id")) for item in entries if item.get("action") == "rollback"}
         changes = [item for item in entries if item.get("action") != "rollback"
@@ -690,18 +725,26 @@ def rollback(runtime) -> tuple[bool, str]:
             assert profile_path is not None
             _atomic_json(profile_path, profile)
             if name:
-                runtime.load(name)
+                ok_load, load_msg = runtime.load(name)
+                if not ok_load:
+                    return False, f"Failed to reload disabled extension {name}: {load_msg}"
                 restored_id = (last.get("before") or {}).get(name)
                 _set_candidate_status(restored_id, "ACTIVE")
         else:
             kind = last.get("target_type")
             backup = Path(str(last.get("backup") or ""))
             if kind == "extension":
+                import extension_runtime as _ext_rt
                 target = paths.extensions_dir() / name
                 runtime.unload(name)
+                trust_store.revoke_extension("runtime", name)
                 shutil.rmtree(target, ignore_errors=True)
                 if backup.is_dir():
                     shutil.copytree(backup, target)
+                    if (target / "main.py").is_file():
+                        trust_store.trust_extension(
+                            "runtime", name, target / "main.py",
+                            related_paths=_ext_rt.related_trust_paths(target))
                     runtime.load(name)
                 profile = get_active_profile()
                 before = dict(last.get("before") or {})

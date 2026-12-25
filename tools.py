@@ -634,21 +634,17 @@ class ToolRegistry:
         ``allowed_names`` filters by internal registry name before aliases are
         applied, so provider visibility matches runtime authorization.
         """
-        # Cache hit: the registry version bumps on every register/unregister,
-        # so a cached entry is guaranteed to reflect the current toolset.
-        # NOTE: None and empty set are different filters (all vs none), so
-        # the key must distinguish them.
-        _cache_key = (unified,
-                      None if allowed_names is None
-                      else frozenset(allowed_names),
-                      self._version)
-        _cached = self._openai_cache.get(_cache_key)
-        if _cached is not None:
-            # Return copies: callers may stuff the list into request
-            # payloads; mutating the cached objects would corrupt
-            # later hits.
-            _ct, _cm = _cached
-            return list(_ct), dict(_cm)
+        with self._lock:
+            version = self._version
+            _cache_key = (unified,
+                          None if allowed_names is None
+                          else frozenset(allowed_names),
+                          version)
+            _cached = self._openai_cache.get(_cache_key)
+            if _cached is not None:
+                _ct, _cm = _cached
+                return list(_ct), dict(_cm)
+            all_tools = list(self._tools.values())
         _canon = None
         if unified:
             try:
@@ -659,11 +655,10 @@ class ToolRegistry:
         tools: list[dict] = []
         name_map: dict[str, str] = {}
         used: set[str] = set()
-        # Pass 1 runs over the WHOLE registry, not just the authorized subset,
-        # so a description may reference a tool that is filtered out of this
-        # request and still name it in the taxonomy actually in force.
+        # Pass 1 runs over the WHOLE registry snapshot (atomic with Pass 2 so
+        # concurrent register/unregister cannot KeyError between passes).
         wire_of: dict[str, str] = {}
-        for t in self.list():
+        for t in all_tools:
             wire = None
             if _canon is not None:
                 wire = _canon.canonical(t.name, "laintas_cli")
@@ -679,7 +674,7 @@ class ToolRegistry:
             used.add(wire)
             wire_of[t.name] = wire
 
-        for t in self.list():
+        for t in all_tools:
             if allowed_names is not None and t.name not in allowed_names:
                 continue
             wire = wire_of[t.name]
@@ -706,7 +701,9 @@ class ToolRegistry:
                 },
             })
         _result = (tools, name_map)
-        self._openai_cache[_cache_key] = _result
+        with self._lock:
+            if self._version == version:
+                self._openai_cache[_cache_key] = _result
         return list(tools), dict(name_map)
 
 
@@ -1314,23 +1311,28 @@ def unknown_result_flags(result: dict) -> list:
                   if key.startswith("_") and key not in RESULT_FLAGS)
 
 
-def _serialized_file_access(function):
-    @functools.wraps(function)
-    def invoke(params, ctx):
-        path = params.get("path")
-        if not path:
-            return function(params, ctx)
-        absolute = os.path.abspath(os.path.join(ctx.cwd or os.getcwd(), path))
-        try:
-            with peer_coordination.write_guard(absolute):
-                return function(params, ctx)
-        except OSError as exc:
-            return {"ok": False, "error": str(exc), "path": absolute}
-    return invoke
+_pager_state_lock = threading.RLock()
+
+
+def _serialized_file_access(function=None, *, shared: bool = False):
+    def decorator(fn):
+        @functools.wraps(fn)
+        def invoke(params, ctx):
+            path = params.get("path")
+            if not path:
+                return fn(params, ctx)
+            absolute = os.path.abspath(os.path.join(ctx.cwd or os.getcwd(), path))
+            try:
+                with peer_coordination.write_guard(absolute, shared=shared):
+                    return fn(params, ctx)
+            except OSError as exc:
+                return {"ok": False, "error": str(exc), "path": absolute}
+        return invoke
+    return decorator(function) if function is not None else decorator
 
 
 @private_files.guard("fs.read")
-@_serialized_file_access
+@_serialized_file_access(shared=True)
 def _bi_fs_read(params: dict, ctx: ToolCtx) -> dict:
     """Read a file as UTF-8 with optional line range and cat-style numbering.
 
@@ -1386,8 +1388,9 @@ def _bi_fs_read(params: dict, ctx: ToolCtx) -> dict:
     _page_notice: list = []
     if not _windowed and isinstance(getattr(ctx, "state", None), dict):
         try:
-            _page_state, _page_no, _prev_page, _page_notice = _resolve_page(
-                params, ctx, abs_path)
+            with _pager_state_lock:
+                _page_state, _page_no, _prev_page, _page_notice = _resolve_page(
+                    params, ctx, abs_path)
         except Exception:
             _page_state = None                      # never fail a read on this
     if _windowed and params.get("page") is not None:
@@ -1414,8 +1417,9 @@ def _bi_fs_read(params: dict, ctx: ToolCtx) -> dict:
     # compaction the refusal outlives the content. Here the eviction
     # projection publishes exactly what survived into the request, so the
     # refusal is conditioned on visibility and a dropped page stays re-readable.
-    _blocked = _read_already_visible(ctx, abs_path, offset, offset + limit - 1,
-                                     bool(params.get("pin")))
+    with _pager_state_lock:
+        _blocked = _read_already_visible(ctx, abs_path, offset, offset + limit - 1,
+                                         bool(params.get("pin")))
     if _blocked:
         return _blocked
 
@@ -1425,8 +1429,9 @@ def _bi_fs_read(params: dict, ctx: ToolCtx) -> dict:
     # while reading a page's lines would be the wrong kind of wrong.
     if _page_state is not None:
         try:
-            _repeat_count = _commit_page(_page_state, params, abs_path,
-                                         _page_no, _prev_page, _page_notice)
+            with _pager_state_lock:
+                _repeat_count = _commit_page(_page_state, params, abs_path,
+                                             _page_no, _prev_page, _page_notice)
         except Exception:
             _repeat_count = 0                       # never fail a read on this
 
@@ -1437,11 +1442,12 @@ def _bi_fs_read(params: dict, ctx: ToolCtx) -> dict:
             getattr(ctx, "state", None), dict):
         try:
             import file_pager as _fpw
-            _streak = _fpw.note_window(ctx.state, abs_path, offset,
-                                       offset + limit - 1)
-            _walk = _fpw.walk_notice(
-                abs_path, offset, _streak,
-                int(ctx.state.get("_ctx_page_chars") or 0))
+            with _pager_state_lock:
+                _streak = _fpw.note_window(ctx.state, abs_path, offset,
+                                           offset + limit - 1)
+                _walk = _fpw.walk_notice(
+                    abs_path, offset, _streak,
+                    int(ctx.state.get("_ctx_page_chars") or 0))
             if _walk:
                 _page_notice.append(_walk)
         except Exception:
@@ -4039,6 +4045,15 @@ def mark_awaiting_approval(agent_id: str, text: str) -> None:
     # while a watchdog nests them in the other is how deadlocks are built.
     ancestors = _approval_ancestry(agent_id)[1:]
     with _pending_approvals_lock:
+        # Decrement previous ancestors if this agent_id was already marked so
+        # repeat marks never leak positive supervisor block counts.
+        prev_ancestors = _approval_ancestors.get(agent_id) or ()
+        for ancestor in prev_ancestors:
+            cnt = _blocked_supervisors.get(ancestor, 0) - 1
+            if cnt <= 0:
+                _blocked_supervisors.pop(ancestor, None)
+            else:
+                _blocked_supervisors[ancestor] = cnt
         _pending_approvals[agent_id] = text
         _approval_ancestors[agent_id] = ancestors
         for ancestor in ancestors:
@@ -5399,7 +5414,7 @@ def _bi_agent_remove(params: dict, ctx: ToolCtx) -> dict:
     # Clean up persistence if it's a persistent agent
     try:
         import agent_persistence as _ap
-        _ap.delete_agent(target_id)
+        _ap.delete_agent_state(target_id)
     except Exception:
         pass
 
@@ -5451,6 +5466,7 @@ def _bi_account_usage(params: dict, ctx: ToolCtx) -> dict:
     headers, cookies = backend_profiles.request_auth(profile, ctx.session)
 
     def _get(path: str, **kwargs):
+        kwargs.setdefault("allow_redirects", False)
         try:
             resp = requests.get(f"{profile.base_url}{path}", headers=headers,
                                 cookies=cookies, timeout=15, **kwargs)
@@ -6785,14 +6801,25 @@ def _bi_session_keys(params: dict, ctx: ToolCtx) -> dict:
 
 
 def _bi_sleep(params: dict, ctx: ToolCtx) -> dict:
-    """Sleep for N seconds (e.g. after starting a server)."""
+    """Sleep for N seconds (e.g. after starting a server), honouring interrupts."""
     try:
         secs = float(params.get("seconds", 1))
     except (TypeError, ValueError):
         return {"ok": False, "error": "seconds must be a number"}
     if not (0.0 <= secs <= 300.0):
         return {"ok": False, "error": "seconds must be between 0 and 300"}
-    time.sleep(secs)
+    deadline = time.monotonic() + secs
+    interrupt = getattr(ctx, "interrupt_event", None)
+    while True:
+        if interrupt is not None and interrupt.is_set():
+            return {"ok": False, "error": "Sleep interrupted by user"}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if interrupt is not None:
+            interrupt.wait(timeout=min(0.1, remaining))
+        else:
+            time.sleep(min(0.1, remaining))
     return {"ok": True, "result": f"Slept {secs:.1f}s", "seconds": secs}
 
 
@@ -8194,7 +8221,10 @@ def _bi_shell_exec_raw(params: dict, ctx: ToolCtx) -> dict:
         # arrives. Selecting on both pipes also keeps the classic
         # full-pipe deadlock away, which is the reason communicate() existed
         # here in the first place.
+        _MAX_SHELL_CAPTURE_BYTES = 4 * 1024 * 1024
         _chunks: list = []
+        _captured_bytes = 0
+        _dropped_bytes = 0
         _open = [process.stdout, process.stderr]
         _last_output = time.monotonic()
         cancelled = False
@@ -8205,7 +8235,17 @@ def _bi_shell_exec_raw(params: dict, ctx: ToolCtx) -> dict:
                 for _f in list(_ready):
                     _data = _read_shell_pipe(_f)
                     if _data:
-                        _chunks.append(_data)
+                        if _captured_bytes < _MAX_SHELL_CAPTURE_BYTES:
+                            allow = _MAX_SHELL_CAPTURE_BYTES - _captured_bytes
+                            if len(_data) <= allow:
+                                _chunks.append(_data)
+                                _captured_bytes += len(_data)
+                            else:
+                                _chunks.append(_data[:allow])
+                                _captured_bytes += allow
+                                _dropped_bytes += len(_data) - allow
+                        else:
+                            _dropped_bytes += len(_data)
                         _last_output = time.monotonic()
                     else:
                         _open.remove(_f)        # EOF on this pipe
@@ -8221,6 +8261,8 @@ def _bi_shell_exec_raw(params: dict, ctx: ToolCtx) -> dict:
                 except _sp.TimeoutExpired:
                     pass
             output = b"".join(_chunks).decode("utf-8", "replace").strip()
+            if _dropped_bytes:
+                output += f"\n\n[output truncated: {_dropped_bytes} additional bytes dropped to prevent OOM]"
             if cancelled:
                 return {"ok": False, "error": "Command aborted", "result": output,
                         "returncode": -1, "via": "subprocess"}
@@ -9093,28 +9135,12 @@ def _bi_browser_navigate(params: dict, ctx: ToolCtx) -> dict:
     try:
         def _job(page):
             _check_tool_interrupt(ctx)
-            # Split the navigation budget into slices so Esc can abort promptly
-            # instead of waiting out a single long goto(). Playwright's sync API
-            # blocks for the whole call; re-issuing goto() on the same URL simply
-            # continues the in-flight navigation, so a short per-slice timeout is
-            # safe, and only a timeout is worth re-slicing — a hard failure (bad
-            # DNS, refused connection, invalid URL) fails fast instead.
-            _slice_ms = 5000
-            _deadline = time.monotonic() + timeout_ms / 1000.0
-            while True:
-                _check_tool_interrupt(ctx)
-                _remaining = max(200, int((_deadline - time.monotonic()) * 1000))
-                try:
-                    page.goto(url, wait_until=wait_until,
-                              timeout=min(_slice_ms, _remaining))
-                    break
-                except Exception as e:
-                    if time.monotonic() >= _deadline:
-                        raise
-                    _name = type(e).__name__.lower()
-                    if "timeout" not in _name and "timed out" not in str(e).lower():
-                        raise
-                    continue
+            # Issue a single goto() with the full timeout budget: re-issuing
+            # page.goto() after a short slice timeout in Playwright aborts and
+            # restarts the navigation from scratch, breaking any page slower
+            # than the slice.
+            page.goto(url, wait_until=wait_until, timeout=timeout_ms)
+            _check_tool_interrupt(ctx)
             title = page.title()
             result = f"navigated to {url}\ntitle: {title}"
             if _browser_should_auto_snapshot():
@@ -9200,7 +9226,8 @@ def _bi_browser_screenshot(params: dict, ctx: ToolCtx) -> dict:
     path = params.get("path", "").strip()
     if not path:
         import tempfile as _tf
-        path = _tf.mktemp(prefix="browser-shot-", suffix=".png")
+        fd, path = _tf.mkstemp(prefix="browser-shot-", suffix=".png")
+        os.close(fd)
     try:
         def _job(page):
             page.screenshot(path=path, full_page=full_page)

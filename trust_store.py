@@ -7,7 +7,9 @@ when the user explicitly trusts the current executable file hashes.
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import os
 import time
 from pathlib import Path
 from typing import Optional
@@ -33,19 +35,51 @@ def _project_key(project_dir: Path) -> str:
     return hashlib.sha256(str(project_dir.resolve()).encode("utf-8")).hexdigest()
 
 
+def _file_sig(path) -> tuple | None:
+    """Identity of a file for cache validation; None when it is missing."""
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return ("error",)
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns, st.st_mode)
+
+
+# (trust_file, sig) -> parsed data. Callers mutate what _load returns before
+# _save, so the cache always hands out a private copy.
+_load_cache: tuple | None = None
+
+
 def _load() -> dict:
-    if paths.TRUST_FILE.exists() and not paths.ensure_private_file(paths.TRUST_FILE):
+    global _load_cache
+    trust_file = paths.TRUST_FILE
+    key = (str(trust_file), _file_sig(trust_file))
+    cached = _load_cache
+    if cached is not None and cached[0] == key:
+        return copy.deepcopy(cached[1])
+    if key[1] is not None and not paths.ensure_private_file(trust_file):
         return dict(_DEFAULT_TRUST)
-    data = json_store.load_json(paths.TRUST_FILE, default=lambda: dict(_DEFAULT_TRUST))
+    data = json_store.load_json(trust_file, default=lambda: dict(_DEFAULT_TRUST))
     if isinstance(data, dict):
-        for key, val in _DEFAULT_TRUST.items():
-            data.setdefault(key, dict(val) if isinstance(val, dict) else val)
+        for k, val in _DEFAULT_TRUST.items():
+            data.setdefault(k, dict(val) if isinstance(val, dict) else val)
+        # Re-stat: ensure_private_file may have fixed the mode.
+        _load_cache = ((str(trust_file), _file_sig(trust_file)), copy.deepcopy(data))
         return data
     return dict(_DEFAULT_TRUST)
 
 
+def trust_file_sig() -> tuple:
+    """Cheap change token for callers caching trust decisions."""
+    return (str(paths.TRUST_FILE), _file_sig(paths.TRUST_FILE))
+
+
 def _save(data: dict) -> None:
+    global _load_cache
+    _load_cache = None
     json_store.save_json_atomic(paths.TRUST_FILE, data, mode=0o600)
+    _load_cache = None
 
 
 def record_generated_file(path: Path, expected_content: str) -> None:

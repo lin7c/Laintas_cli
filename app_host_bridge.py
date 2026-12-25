@@ -1208,14 +1208,16 @@ def send_host_terminal_input(body: dict) -> tuple[int, dict]:
                 return 409, {"error": term_attach.busy_message(target)}
         except Exception:
             pass
-    if not literal and kind == "shell":
-        try:
-            import policy as _policy
-            decision = _policy.evaluate(raw, os.getcwd())
-            if decision.action == "deny":
-                return 403, {"error": f"Blocked by policy: {decision.reason}"}
-        except Exception:
-            pass
+    if kind == "shell":
+        probe = raw.strip()
+        if probe:
+            try:
+                import policy as _policy
+                decision = _policy.evaluate(probe, os.getcwd())
+                if decision.action in ("deny", "needs_approval"):
+                    return 403, {"error": f"Blocked by policy ({decision.action}): {decision.reason}"}
+            except Exception:
+                pass
     payload = raw if (literal or raw.endswith("\n")) else raw + "\n"
     # InteractiveSession.send_keys decodes backslash escapes (\n, \t, \x..).
     # Write literal bytes directly to master_fd when present so backslashes in
@@ -1264,6 +1266,17 @@ def _authorize(handler: BaseHTTPRequestHandler) -> bool:
     return secrets.compare_digest(header, expected)
 
 
+_MAX_BRIDGE_BODY_BYTES = 4 * 1024 * 1024
+
+
+def _trusted_bridge_host(handler: BaseHTTPRequestHandler) -> bool:
+    raw = (handler.headers.get("Host") or "").strip().lower()
+    if not raw:
+        return True
+    host = (raw.split("]", 1)[0] + "]") if raw.startswith("[") else raw.split(":", 1)[0]
+    return host in {"127.0.0.1", "localhost", "::1", "[::1]"}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "laintas-host-bridge/1.0"
 
@@ -1293,7 +1306,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", 0))
         except ValueError:
             return {}
-        if length <= 0:
+        if length <= 0 or length > _MAX_BRIDGE_BODY_BYTES:
             return {}
         try:
             data = json.loads(self.rfile.read(length).decode("utf-8"))
@@ -1302,6 +1315,8 @@ class Handler(BaseHTTPRequestHandler):
         return data if isinstance(data, dict) else {}
 
     def do_GET(self) -> None:
+        if not _trusted_bridge_host(self):
+            return self._json(421, {"error": "host not allowed"})
         if not _authorize(self):
             return self._json(403, {"error": "unauthorized"})
         parsed = urlparse(self.path)
@@ -1348,6 +1363,8 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"error": "not found"})
 
     def do_POST(self) -> None:
+        if not _trusted_bridge_host(self):
+            return self._json(421, {"error": "host not allowed"})
         if not _authorize(self):
             return self._json(403, {"error": "unauthorized"})
         parsed = urlparse(self.path)

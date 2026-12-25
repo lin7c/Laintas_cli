@@ -7,6 +7,8 @@ that accounts for CJK density better than naive len(text)//4.
 from __future__ import annotations
 
 import json
+import re
+from collections import OrderedDict
 from functools import lru_cache
 from typing import Optional
 
@@ -66,6 +68,31 @@ def _encoder_for_model(model: Optional[str]):
 
 
 # ---------------------------------------------------------------------------
+# Calibrated fallback (no tiktoken): per-character weights, computed with
+# C-speed bulk operations instead of a per-character Python loop. Every
+# weight is a multiple of 0.25, so the grouped sums below are exact in
+# binary floating point and identical to the old loop's total.
+# ---------------------------------------------------------------------------
+
+#: ~1 token per char: CJK ideographs, Hangul, Hiragana/Katakana.
+_WEIGHT1_RE = re.compile(
+    "[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+     "\uac00-\ud7af\u3040-\u309f\u30a0-\u30ff]")
+#: ~0.5 token per char: the rest of U+0080..U+07FF (Latin-1 supplement,
+#: Greek, Cyrillic, Hebrew, Arabic, ...). No overlap with the ranges above.
+_WEIGHT05_RE = re.compile("[\u0080-\u07ff]")
+
+
+def _fallback_weight(text: str) -> float:
+    """Total heuristic weight of *text* (before int()/max(1, ...) shaping)."""
+    n_ascii = len(text.encode("ascii", "ignore"))
+    n_w1 = len(_WEIGHT1_RE.findall(text))
+    n_w05 = len(_WEIGHT05_RE.findall(text))
+    n_other = len(text) - n_ascii - n_w1 - n_w05
+    return 0.25 * n_ascii + 1.0 * n_w1 + 0.5 * n_w05 + 0.75 * n_other
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -86,25 +113,28 @@ def count_tokens(text: str, model: Optional[str] = None) -> int:
             return len(enc.encode(text))
         except Exception:
             pass
-    # --- calibrated fallback ---
-    # CJK / high-Unicode: ~1 token per char
-    # ASCII / Latin-1:    ~0.25 token per char
-    total = 0
-    for ch in text:
-        cp = ord(ch)
-        if cp <= 0x7F:
-            total += 0.25
-        elif 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0xF900 <= cp <= 0xFAFF:
-            total += 1.0
-        elif 0xAC00 <= cp <= 0xD7AF:          # Hangul
-            total += 1.0
-        elif 0x3040 <= cp <= 0x309F or 0x30A0 <= cp <= 0x30FF:
-            total += 1.0
-        elif cp <= 0x7FF:
-            total += 0.5
-        else:
-            total += 0.75
-    return max(1, int(total))
+    # --- calibrated fallback (see _fallback_weight) ---
+    return max(1, int(_fallback_weight(text)))
+
+
+#: Bounded LRU of per-message fallback weights, keyed by the message's own
+#: JSON serialisation. Thread-token accounting recounts overlapping slices
+#: of the same history on every compaction checkpoint; the unchanged
+#: messages dominate and are pure repeats.
+_MSG_WEIGHT_CACHE: "OrderedDict[str, float]" = OrderedDict()
+_MSG_WEIGHT_CACHE_CAP = 1024
+
+
+def _message_weight(blob: str) -> float:
+    weight = _MSG_WEIGHT_CACHE.get(blob)
+    if weight is None:
+        weight = _fallback_weight(blob)
+        _MSG_WEIGHT_CACHE[blob] = weight
+        while len(_MSG_WEIGHT_CACHE) > _MSG_WEIGHT_CACHE_CAP:
+            _MSG_WEIGHT_CACHE.popitem(last=False)
+    else:
+        _MSG_WEIGHT_CACHE.move_to_end(blob)
+    return weight
 
 
 def count_messages(messages: list, model: Optional[str] = None) -> int:
@@ -117,10 +147,27 @@ def count_messages(messages: list, model: Optional[str] = None) -> int:
     """
     if not messages:
         return 0
-    try:
-        blob = json.dumps(messages, ensure_ascii=False)
-    except (TypeError, ValueError):
-        blob = str(messages)
     # per-message overhead (~4 tokens for role + formatting)
     overhead = len(messages) * 4
-    return count_tokens(blob, model=model) + overhead
+    if _encoder_for_model(model) is not None:
+        # BPE counts are not additive across message boundaries, so the
+        # tiktoken path keeps counting the whole serialised list exactly
+        # as before.
+        try:
+            blob = json.dumps(messages, ensure_ascii=False)
+        except (TypeError, ValueError):
+            blob = str(messages)
+        return count_tokens(blob, model=model) + overhead
+    # Fallback weights are per-character, hence exactly additive: the
+    # whole-list weight is the bracket/separator weights plus the sum of
+    # the (cached) per-message weights, shaped once at the end — the same
+    # number count_tokens() would produce for the joined blob.
+    try:
+        parts = [json.dumps(msg, ensure_ascii=False) for msg in messages]
+    except (TypeError, ValueError):
+        return count_tokens(str(messages), model=model) + overhead
+    total = _fallback_weight("[") + _fallback_weight("]")
+    if len(parts) > 1:
+        total += (len(parts) - 1) * _fallback_weight(", ")
+    total += sum(_message_weight(part) for part in parts)
+    return max(1, int(total)) + overhead

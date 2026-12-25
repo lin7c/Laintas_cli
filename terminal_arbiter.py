@@ -226,14 +226,20 @@ class _KeyParser:
 
     def _drain(self) -> list:
         keys: list = []
-        while self._pending:
-            ch = self._pending[0]
+        # Walk an index cursor over the pending text and slice once at the
+        # end: re-slicing ``self._pending`` per character made draining a
+        # large paste O(N^2) in copied characters.
+        buf = self._pending
+        pos = 0
+        end = len(buf)
+        while pos < end:
+            ch = buf[pos]
 
             if ch == "\x1b":
-                consumed, key = self._parse_escape(self._pending)
+                consumed, key = self._parse_escape(buf[pos:])
                 if consumed == 0:
-                    return keys          # incomplete — wait for more bytes
-                self._pending = self._pending[consumed:]
+                    break                # incomplete — wait for more bytes
+                pos += consumed
                 if key is not None:
                     keys.append(key)
                 continue
@@ -242,26 +248,27 @@ class _KeyParser:
             # control characters, until the closing marker.
             if self._paste is not None:
                 self._paste.append(ch)
-                self._pending = self._pending[1:]
+                pos += 1
                 continue
 
             code = ord(ch)
             if code in _CONTROL_NAMES:
                 keys.append(Key(_CONTROL_NAMES[code]))
-                self._pending = self._pending[1:]
+                pos += 1
                 continue
 
             # Printable run — batch it so a fast paste in a terminal without
             # bracketed-paste support does not become one Key per character.
             run = []
-            while self._pending:
-                c = self._pending[0]
+            while pos < end:
+                c = buf[pos]
                 if c == "\x1b" or ord(c) in _CONTROL_NAMES:
                     break
                 run.append(c)
-                self._pending = self._pending[1:]
+                pos += 1
             if run:
                 keys.append(Key("text", "".join(run)))
+        self._pending = buf[pos:]
         return keys
 
     def _parse_escape(self, buf: str):
@@ -320,6 +327,58 @@ class _Holder:
     # escape sequence from a Key would corrupt whatever the child expects.
     # It still goes through the arbiter so exclusivity and restore hold.
     raw_bytes: bool = False
+    # Optional wakeup pipe (see wakeup_read_fd): lets a holder that waits
+    # in select() on several fds — term_attach multiplexing stdin against
+    # a pty — be woken the moment the reader dispatches input, instead of
+    # polling the inbox on a timer. Created lazily, only for holders that
+    # ask for it, and closed when the holder is released.
+    wakeup_r: int = -1
+    wakeup_w: int = -1
+    _wakeup_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    def wakeup_read_fd(self) -> int:
+        """The read end of this holder's wakeup pipe, creating it on demand."""
+        with self._wakeup_lock:
+            if self.wakeup_r < 0:
+                read_fd, write_fd = os.pipe()
+                os.set_blocking(read_fd, False)
+                os.set_blocking(write_fd, False)
+                self.wakeup_r, self.wakeup_w = read_fd, write_fd
+            return self.wakeup_r
+
+    def signal_wakeup(self) -> None:
+        """Wake a select() waiter; a full pipe means it is already awake."""
+        with self._wakeup_lock:
+            fd = self.wakeup_w
+            if fd >= 0:
+                try:
+                    os.write(fd, b"\x00")
+                except (BlockingIOError, InterruptedError, OSError):
+                    pass
+
+    def drain_wakeup(self) -> None:
+        """Discard pending wakeup bytes so the pipe reads as not-ready."""
+        with self._wakeup_lock:
+            fd = self.wakeup_r
+            if fd < 0:
+                return
+            while True:
+                try:
+                    if not os.read(fd, 4096):
+                        return
+                except (BlockingIOError, InterruptedError, OSError):
+                    return
+
+    def close_wakeup(self) -> None:
+        with self._wakeup_lock:
+            r_fd, w_fd = self.wakeup_r, self.wakeup_w
+            self.wakeup_r = self.wakeup_w = -1
+            for fd in (r_fd, w_fd):
+                if fd >= 0:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
 
 class TerminalSession:
@@ -338,6 +397,23 @@ class TerminalSession:
     @property
     def interactive(self) -> bool:
         return self._interactive
+
+    @property
+    def wakeup_fd(self) -> int:
+        """Fd that reads ready when input lands in this session's inbox.
+
+        For consumers that multiplex this session against other fds in one
+        select() (term_attach). -1 when there is no holder; the pipe is
+        created lazily on first access and closed when the holder releases.
+        """
+        if self._holder is None:
+            return -1
+        return self._holder.wakeup_read_fd()
+
+    def drain_wakeup(self) -> None:
+        """Clear the wakeup pipe after it fired (see ``wakeup_fd``)."""
+        if self._holder is not None:
+            self._holder.drain_wakeup()
 
     def read_key(self, timeout: Optional[float] = None) -> Optional[Key]:
         """Return the next keypress, or None on timeout/EOF/non-tty.
@@ -458,6 +534,14 @@ class TerminalArbiter:
 
         self._reader_thread: Optional[threading.Thread] = None
         self._reader_wanted = threading.Event()
+        # Control pipe for the reader loop: hold/release/shutdown write a
+        # byte so a reader parked in select() wakes on the state transition
+        # instead of polling on a timer. Created with the reader thread.
+        self._ctrl_r = -1
+        self._ctrl_w = -1
+        # Attach-debug log path, read once: the reader loop used to re-read
+        # the environment (and open the file) several times per iteration.
+        self._debug_path = os.environ.get("LAINTAS_ATTACH_DEBUG")
         # K2 (bughunt): EOF is sticky. The reader loop used to dispatch one
         # eof key to whoever held the terminal and then stop reading; every
         # LATER read_key(timeout=None) from that holder blocked forever with
@@ -585,15 +669,50 @@ class TerminalArbiter:
 
     # ── reader ──────────────────────────────────────────────────────
 
+    def _debug_attach(self, message: str) -> None:
+        path = self._debug_path
+        if path:
+            try:
+                with open(path, "a") as fh:
+                    fh.write(f"{time.time():.3f} {message}\n")
+            except OSError:
+                pass
+
+    def _ensure_control_pipe(self) -> None:
+        if self._ctrl_r >= 0:
+            return
+        try:
+            read_fd, write_fd = os.pipe()
+            os.set_blocking(read_fd, False)
+            os.set_blocking(write_fd, False)
+            self._ctrl_r, self._ctrl_w = read_fd, write_fd
+        except OSError:
+            pass
+
+    def _signal_control(self) -> None:
+        """Wake the reader loop for a hold/release/shutdown transition."""
+        if self._ctrl_w >= 0:
+            try:
+                os.write(self._ctrl_w, b"\x00")
+            except (BlockingIOError, InterruptedError, OSError):
+                pass
+
+    def _drain_control(self) -> None:
+        while self._ctrl_r >= 0:
+            try:
+                if not os.read(self._ctrl_r, 4096):
+                    return
+            except (BlockingIOError, InterruptedError, OSError):
+                return
+
     def _ensure_reader(self) -> None:
-        _dbg = os.environ.get("LAINTAS_ATTACH_DEBUG")
-        if _dbg:
-            with open(_dbg, "a") as fh:
-                fh.write(f"{time.time():.3f} ensure_reader alive="
-                         f"{self._reader_thread is not None and self._reader_thread.is_alive()} "
-                         f"fd={self._fd} wanted={self._reader_wanted.is_set()}\n")
+        self._debug_attach(
+            f"ensure_reader alive="
+            f"{self._reader_thread is not None and self._reader_thread.is_alive()} "
+            f"fd={self._fd} wanted={self._reader_wanted.is_set()}")
         if self._reader_thread is not None and self._reader_thread.is_alive():
             return
+        self._ensure_control_pipe()
         self._reader_thread = threading.Thread(
             target=self._reader_loop, daemon=True, name="terminal-arbiter")
         self._reader_thread.start()
@@ -604,6 +723,9 @@ class TerminalArbiter:
         Parks on ``_reader_wanted`` whenever the current holder does not want
         input (EXTERNAL mode, or no holder at all), which is what keeps it
         from stealing keystrokes from a forked child or from prompt_toolkit.
+        While wanted, it blocks in select() on the terminal plus the control
+        pipe: hold/release/shutdown signal the pipe, so there is no idle
+        polling — the only timed wait left is the lone-ESC gap.
         """
         while not self._shutdown.is_set():
             if not self._reader_wanted.wait(timeout=0.2):
@@ -611,18 +733,28 @@ class TerminalArbiter:
             if self._fd < 0:
                 self._reader_wanted.clear()
                 continue
-            _dbg = os.environ.get("LAINTAS_ATTACH_DEBUG")
-            if _dbg:
-                with open(_dbg, "a") as fh:
-                    fh.write(f"{time.time():.3f} reader loop top eof={self._eof.is_set()}\n")
+            self._debug_attach(
+                f"reader loop top eof={self._eof.is_set()}")
 
+            ctrl = self._ctrl_r
+            fds = [self._fd] + ([ctrl] if ctrl >= 0 else [])
+            if self._parser.escape_pending:
+                timeout = self.ESCAPE_GAP
+            elif ctrl >= 0:
+                timeout = None     # the control pipe wakes us on transitions
+            else:
+                timeout = 0.5
             try:
-                ready, _, _ = select.select([self._fd], [], [], 0.05)
+                ready, _, _ = select.select(fds, [], [], timeout)
             except (OSError, ValueError, select.error):
                 self._reader_wanted.clear()
                 continue
 
-            if not ready:
+            if ctrl >= 0 and ctrl in ready:
+                self._drain_control()
+                continue           # re-evaluate who wants the terminal
+
+            if self._fd not in ready:
                 # Quiet gap: a lone ESC that has been waiting is a real Esc.
                 if self._parser.escape_pending:
                     self._dispatch(self._parser.flush_escape())
@@ -640,11 +772,9 @@ class TerminalArbiter:
 
             raw = self._raw_bytes_holder()
 
-            _dbg = os.environ.get("LAINTAS_ATTACH_DEBUG")
-            if _dbg:
-                with open(_dbg, "a") as fh:
-                    fh.write(f"{time.time():.3f} reader read {data[:20]!r} raw={raw} "
-                             f"holder={self._holder.owner if self._holder else None}\n")
+            self._debug_attach(
+                f"reader read {data[:20]!r} raw={raw} "
+                f"holder={self._holder.owner if self._holder else None}")
 
             if not data:                       # EOF
                 self._eof.set()                # K2: sticky, see read_key
@@ -668,6 +798,7 @@ class TerminalArbiter:
             inbox = holder.inbox
         for item in items:
             inbox.put(item)
+        holder.signal_wakeup()
 
     # ── ownership ───────────────────────────────────────────────────
 
@@ -722,15 +853,20 @@ class TerminalArbiter:
                         self._mode_stack.pop() if self._mode_stack
                         else (Mode.COOKED, False))
                     restore_mode = holder.mode
+                    self._set_reader_wanted(restore_mode)
+                    self._apply(restore_mode)
                 else:
+                    # Restore reader state and terminal mode BEFORE releasing
+                    # ownership and notifying waiters, so a woken next holder
+                    # cannot have its RAW/CBREAK mode clobbered back to COOKED.
+                    holder.close_wakeup()
+                    self._set_reader_wanted(None)
+                    self._apply(Mode.COOKED)
                     self._holder = None
-                    restore_mode = Mode.COOKED
                     # A fresh parser per handover: leftover half-parsed input
                     # from the previous owner must never leak into the next.
                     self._parser = _KeyParser()
                     self._lock.notify_all()
-            self._set_reader_wanted(restore_mode if nested else None)
-            self._apply(restore_mode)
 
     def _set_reader_wanted(self, mode: Optional[Mode]) -> None:
         """Run the reader only when the holder actually wants keys.
@@ -743,10 +879,23 @@ class TerminalArbiter:
             self._reader_wanted.set()
         else:
             self._reader_wanted.clear()
+        self._signal_control()
 
     def shutdown(self) -> None:
         self._shutdown.set()
         self._reader_wanted.clear()
+        self._signal_control()
+        reader = self._reader_thread
+        if reader is not None and reader.is_alive() and reader is not threading.current_thread():
+            reader.join(timeout=0.5)
+        r_fd, w_fd = self._ctrl_r, self._ctrl_w
+        self._ctrl_r = self._ctrl_w = -1
+        for fd in (r_fd, w_fd):
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         self.reset_to_pristine()
 
 

@@ -147,6 +147,16 @@ def _mcp_client(session: dict, base_url: str):
         return None
 
 
+def delivery_auth(session: dict, base_url: str) -> dict | None:
+    """The session header works on Core and on the context gateway."""
+    token = (session or {}).get("token")
+    if token:
+        import edge_mcp
+        if edge_mcp.is_official_laintas_origin(base_url):
+            return {"headers": {"X-Session-Token": token}}
+    return auth_args(session)
+
+
 def _site_auth(session: dict, base_url: str) -> dict | None:
     """Use a token-only session for Core fallback only at official origins."""
     credentials = auth_args(session)
@@ -257,6 +267,25 @@ def fetch(session: dict, base_url: str, *, lang: str = "zh") -> list[dict] | Non
     return [m for m in messages if isinstance(m, dict) and m.get("slug")]
 
 
+def reply_id(key: str) -> str | None:
+    message_id = _ids.get(key, "")
+    return message_id if message_id.startswith("s:") else None
+
+
+def receiver_directory(session: dict, base_url: str) -> list[dict]:
+    """Return account receiver names and instance IDs, never credentials."""
+    args = delivery_auth(session, base_url)
+    if not args:
+        raise ValueError("Sign in to list receivers.")
+    import requests
+    response = requests.get(f"{base_url.rstrip('/')}/api/messages?receivers=1",
+                            timeout=15, allow_redirects=False, **args)
+    rows = response.json().get("receivers") if response.status_code == 200 else None
+    if not isinstance(rows, list):
+        raise ValueError("Receiver directory unavailable.")
+    return rows
+
+
 def send_note(
     session: dict,
     base_url: str,
@@ -264,12 +293,29 @@ def send_note(
     title: str,
     body: str,
     from_label: str = "laintas-cli",
+    delivery: dict | None = None,
 ) -> tuple[bool, str]:
     """Post a note into this account's own Laintas inbox via MCP (with HTTP fallback)."""
     clean_title = str(title or "").strip()
     clean_body = str(body or "").strip()
     if not clean_title and not clean_body:
         return False, "title or body required"
+    # Old MCP servers ignore unknown to/instanceId fields. Nest the entire
+    # addressed request on the HTTP path so older servers reject it as empty.
+    if delivery is not None:
+        args = delivery_auth(session, base_url)
+        if not args:
+            return False, "Sign in to send a message."
+        try:
+            import requests
+            response = requests.post(f"{base_url.rstrip('/')}/api/messages/send",
+                                     json={"delivery": {**delivery, "title": clean_title, "body": clean_body}},
+                                     timeout=15, allow_redirects=False, **args)
+            if response.status_code == 200 and response.json().get("ok") is True:
+                return True, "Message delivered."
+            return False, f"Could not deliver (HTTP {response.status_code}). Check the receiver."
+        except Exception:
+            return False, "Delivery unconfirmed. Check before retrying."
     client = _mcp_client(session, base_url)
     if client is not None:
         try:

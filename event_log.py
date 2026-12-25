@@ -42,6 +42,14 @@ from typing import Optional
 import paths
 
 _SEQ_BY_PATH: dict[str, int] = {}
+#: Log paths whose directory/file have been verified in this process,
+#: mapped to their resolved-path key in _SEQ_BY_PATH. append() used to run
+#: ensure_project_dir + ensure_private_file (twice) + resolve() — roughly
+#: fifteen syscalls — around every single event; now that work happens on
+#: the first append to each path. Symlink safety is NOT weakened: the file
+#: is opened with O_NOFOLLOW on every append, so a path swapped for a
+#: symlink still fails to open (and append still returns -1).
+_INITIALIZED: dict[str, str] = {}
 _LOCK = threading.RLock()
 
 #: Event types that recovery actually reads (last_incomplete_task matches on
@@ -98,9 +106,9 @@ def _last_seq_in(path: Path) -> int:
     return 0
 
 
-def _next_seq(path: Path) -> int:
+def _next_seq(path: Path, _key: Optional[str] = None) -> int:
     """Return a process-safe, restart-safe advisory sequence for one log."""
-    key = str(path.resolve())
+    key = _key if _key is not None else str(path.resolve())
     if key not in _SEQ_BY_PATH:
         _SEQ_BY_PATH[key] = _last_seq_in(path)
     _SEQ_BY_PATH[key] += 1
@@ -185,17 +193,38 @@ def append(event_type: str, **fields) -> int:
     try:
         p = _log_path()
         with _LOCK:
+            cache_key = str(p)
+            resolved = _INITIALIZED.get(cache_key)
+            first = resolved is None
+            if first:
+                paths.ensure_project_dir()
+                if not paths.ensure_private_file(p):
+                    return -1
+                resolved = str(p.resolve())
+                _INITIALIZED[cache_key] = resolved
             entry = {
                 "event_id": uuid.uuid4().hex,
-                "seq": _next_seq(p),
+                "seq": _next_seq(p, resolved),
                 "type": event_type,
                 "ts": time.time(),
                 **fields,
             }
-            paths.ensure_project_dir()
-            if not paths.ensure_private_file(p):
-                return -1
-            with open(p, "a", encoding="utf-8") as f:
+            flags = (os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                fd = os.open(p, flags, 0o600)
+            except FileNotFoundError:
+                # .laintas/ was deleted mid-session (e.g. git clean -fdx);
+                # invalidate the init cache and recreate once.
+                _INITIALIZED.pop(cache_key, None)
+                paths.ensure_project_dir()
+                if not paths.ensure_private_file(p):
+                    return -1
+                resolved = str(p.resolve())
+                _INITIALIZED[cache_key] = resolved
+                first = True
+                fd = os.open(p, flags, 0o600)
+            with os.fdopen(fd, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False, default=str) + "\n")
                 f.flush()
                 if _fsync_needed(event_type):
@@ -203,7 +232,8 @@ def append(event_type: str, **fields) -> int:
                         os.fsync(f.fileno())
                     except OSError:
                         pass
-            paths.ensure_private_file(p)
+            if first:
+                paths.ensure_private_file(p)
         return entry["seq"]
     except Exception:
         return -1
@@ -330,5 +360,6 @@ def clear() -> None:
             if p.exists():
                 p.write_text("", encoding="utf-8")
             _SEQ_BY_PATH.pop(str(p.resolve()), None)
+            _INITIALIZED.pop(str(p), None)
     except Exception:
         pass

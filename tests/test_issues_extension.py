@@ -49,6 +49,8 @@ class ManifestTests(unittest.TestCase):
 
 class AccountPrimitiveTests(unittest.TestCase):
     def _load(self, capabilities, callback):
+        import paths
+        import trust_store
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         directory = Path(tmp.name) / "acct"
@@ -59,6 +61,12 @@ class AccountPrimitiveTests(unittest.TestCase):
         (directory / "main.py").write_text("CTX = None\ndef setup(ctx):\n    global CTX\n    CTX = ctx\n")
         runtime = extension_runtime.ExtensionRuntime()
         runtime.configure(account_callback=callback)
+        trust_patcher = mock.patch.object(paths, "TRUST_FILE", Path(tmp.name) / "trust.json")
+        trust_patcher.start()
+        self.addCleanup(trust_patcher.stop)
+        trust_store.trust_extension(
+            "runtime", "acct", directory / "main.py",
+            related_paths=extension_runtime.related_trust_paths(directory))
         patcher = mock.patch.object(extension_runtime, "_extension_roots", return_value=[Path(tmp.name)])
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -107,7 +115,7 @@ class BundledTests(unittest.TestCase):
         return runtime, runtime.load("issues")
 
     def test_seeded_copy_loads_without_a_trust_prompt(self):
-        self.assertEqual(extension_manager.seed_bundled(), ["issues"])
+        self.assertEqual(extension_manager.seed_bundled(), ["issues", "project", "ai-acc"])
         self.assertEqual(json.loads((self.home / "issues" / "extension.json").read_text())["install"]["trustedBy"],
                          "bundled")
         _runtime, (loaded, message) = self.load()

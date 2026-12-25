@@ -358,12 +358,23 @@ def load(path: str) -> Retask:
 
 
 def save(path: str, doc: Retask) -> None:
+    import uuid as _uuid
     validate(doc)
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(serialize(doc), encoding="utf-8")
-    os.replace(tmp, target)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+    content = serialize(doc)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, target)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     _find_cache.clear()
 
 
@@ -581,19 +592,34 @@ def file_name_for(title: str) -> str:
 
 #: find_files runs on every agent turn (context block + tool routing); a short
 #: cache keeps that from being a directory walk per turn. `save` clears it, so
-#: a list created or finished here is seen on the very next turn.
+#: a list created or finished here is seen on the very next turn. The cached
+#: entry also carries the root directory's mtime: creating, deleting or
+#: renaming a list directly inside root bumps it, which drops the cache
+#: immediately instead of waiting out the TTL (changes deeper in the tree are
+#: still covered by the TTL expiring).
 _FIND_TTL_SECONDS = 3.0
 _find_cache: dict = {}
+
+
+def _root_mtime_ns(root: str) -> Optional[int]:
+    try:
+        return os.stat(root).st_mtime_ns
+    except OSError:
+        return None
 
 
 def find_files(root: str) -> list:
     """Every .retask under root (shallow, skipping build and hidden dirs), newest first."""
     root = os.path.abspath(root or ".")
+    root_mtime_ns = _root_mtime_ns(root)
     cached = _find_cache.get(root)
-    if cached and time.monotonic() - cached[0] < _FIND_TTL_SECONDS:
-        return list(cached[1])
+    if (cached and time.monotonic() - cached[0] < _FIND_TTL_SECONDS
+            and cached[1] == root_mtime_ns):
+        return list(cached[2])
     found = _walk(root)
-    _find_cache[root] = (time.monotonic(), found)
+    if len(_find_cache) > 128:
+        _find_cache.clear()
+    _find_cache[root] = (time.monotonic(), root_mtime_ns, found)
     return list(found)
 
 

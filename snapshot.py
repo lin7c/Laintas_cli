@@ -14,6 +14,7 @@ keyed by repo working directory.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import tempfile
 import time
@@ -30,7 +31,7 @@ def _git(cwd: str, *args: str, env: Optional[dict] = None, timeout: int = 30):
     try:
         proc = subprocess.run(
             ["git", *args], cwd=cwd, capture_output=True, text=True,
-            timeout=timeout, env=env,
+            encoding="utf-8", errors="replace", timeout=timeout, env=env,
         )
         return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
     except Exception as e:
@@ -41,6 +42,21 @@ def repo_root(cwd: str) -> Optional[str]:
     """The git work-tree root containing ``cwd``, or None if not a repo."""
     rc, out, _ = _git(cwd, "rev-parse", "--show-toplevel")
     return out if rc == 0 and out else None
+
+
+def _real_index_path(root: str) -> Optional[str]:
+    """The index path git itself would use for this work tree.
+
+    ``--git-path index`` resolves it, which is not always
+    ``<root>/.git/index`` (linked worktrees keep it elsewhere). The path
+    may come back relative to the work tree root.
+    """
+    rc, out, _ = _git(root, "rev-parse", "--git-path", "index")
+    if rc != 0 or not out:
+        return None
+    if not os.path.isabs(out):
+        out = os.path.join(root, out)
+    return out
 
 
 # ── checkpoint store (~/.laintas/checkpoints.json) ─────────────────────────
@@ -110,6 +126,22 @@ def create(cwd: str, label: str = "") -> Optional[dict]:
     fd, idx_path = tempfile.mkstemp(prefix="laintas_snap_", suffix=".idx")
     os.close(fd)
     os.unlink(idx_path)
+    # Seed the throwaway index from the real one when there is one: git's
+    # stat cache then lets `add -A` skip re-hashing every tracked file whose
+    # stat is unchanged, which on a large repo is most of the cost of a
+    # checkpoint. The seeded entries describe the working tree's files, and
+    # `add -A` still stages the full tree on top, so the resulting tree is
+    # the same as from an empty index. A missing/unreadable index (empty
+    # repo, exotic layout) just falls back to the fresh-index path.
+    real_index = _real_index_path(root)
+    if real_index and os.path.isfile(real_index):
+        try:
+            shutil.copy2(real_index, idx_path)
+        except OSError:
+            try:
+                os.unlink(idx_path)
+            except OSError:
+                pass
     try:
         env = {**os.environ, "GIT_INDEX_FILE": idx_path}
         # Stage the entire working tree into the throwaway index (respects

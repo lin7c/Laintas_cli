@@ -58,6 +58,8 @@
     "auto_pilot",
     "backend_profiles",
     "model_route",
+    "active_cloud_sync",
+    "active_tui",
     "auto_routing",
     "durable_rules",
     "trust_store",
@@ -128,6 +130,8 @@
     "cookie_store",
     "password_vault",
     "password_vault_ui",
+    "vault_cloud_sync",
+    "vault_tui",
     "identity_store",
     "context_router",
     "agent_contract",
@@ -179,7 +183,9 @@
     "bundled_apps",
     "docs",
     "shell_probe",
-    "extensions/issues"
+    "extensions/issues",
+    "extensions/project",
+    "extensions/ai-acc"
   ],
   "extra_files": [
     "LICENSE",

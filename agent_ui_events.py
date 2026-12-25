@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections import defaultdict, deque
 import copy
 from dataclasses import dataclass, field
+import itertools
 import re
 import threading
 import time
@@ -260,19 +261,34 @@ class AgentUIEventHub:
                     }]
         return revision, rows[-max(1, int(limit)):]
 
+    @staticmethod
+    def _tail(dq, limit: int) -> list[AgentUIEvent]:
+        """The last ``limit`` events of a deque, without copying all of it.
+
+        A busy Agent's deque holds up to 3,000 events; the common read only
+        wants the newest few, and ``list(dq)[-limit:]`` materialised every
+        one of them on every frame.
+        """
+        count = max(1, int(limit))
+        if count >= len(dq):
+            return list(dq)
+        return list(reversed(
+            list(itertools.islice(reversed(dq), count))))
+
     def agent_events(self, agent_id: str, limit: int = 1000
                      ) -> list[AgentUIEvent]:
         with self._lock:
-            rows = list(self._agent_events.get(agent_id, ()))
-        return rows[-max(1, int(limit)):]
+            dq = self._agent_events.get(agent_id)
+            return self._tail(dq, limit) if dq else []
 
     def agent_events_snapshot(self, agent_id: str, limit: int = 1000
                               ) -> tuple[int, list[AgentUIEvent]]:
         """Return a cache key and detached list under a single lock hold."""
         with self._lock:
             revision = self._seq
-            rows = list(self._agent_events.get(agent_id, ()))
-        return revision, rows[-max(1, int(limit)):]
+            dq = self._agent_events.get(agent_id)
+            rows = self._tail(dq, limit) if dq else []
+        return revision, rows
 
     @staticmethod
     def needs_attention(event: AgentUIEvent) -> bool:

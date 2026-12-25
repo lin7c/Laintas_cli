@@ -4,10 +4,18 @@
     {
       "id": "laintas/ai-pow",
       "name": "ai-pow",
-      "version": "0.8.2",
+      "version": "0.8.3",
       "description": "AI-PoW: a process score and verifiable work journal for every Git commit, recorded from your sessions",
-      "url": "https://cli.laintas.com/extensions/official/ai-pow-0.8.2.lext",
-      "sha256": "68638c5b464d0a8e8f5a7ce06da138177080ec88d140c56e585a8f3382e480ef"
+      "url": "https://cli.laintas.com/extensions/official/ai-pow-0.8.3.lext",
+      "sha256": "d5fa3f1fed92450355e62448ce7c108f36d5960bbf82a7c566a4397e0a659209"
+    },
+    {
+      "id": "laintas/ai-acc",
+      "name": "ai-acc",
+      "version": "0.1.0",
+      "description": "AI-acc: external AI annotations for a codebase, generated with the session's own model and browsed as a static reader site; annotations never enter the source files",
+      "url": "https://cli.laintas.com/extensions/official/ai-acc-0.1.0.lext",
+      "sha256": "1bcd1308b6311d58d248d701de65f45285c4ed14b212e60bc1aec00c7ccfe350"
     },
     {
       "id": "laintas/blindpick",
@@ -24,6 +32,22 @@
       "description": "Whiteboards in the terminal: view and draw .excalidraw boards, and let the agent draw on them",
       "url": "https://cli.laintas.com/extensions/official/canvas-1.0.0.lext",
       "sha256": "7b7287a6ba64c1a5a811c8b64a12710d41b9b264fcbb98efd586a924885b8a5e"
+    },
+    {
+      "id": "laintas/issues",
+      "name": "issues",
+      "version": "0.2.4",
+      "description": "Issues answers and personal tasks: choose applicants, accept delivery and chat privately in the CLI",
+      "url": "https://cli.laintas.com/extensions/official/issues-0.2.4.lext",
+      "sha256": "a4cd5ca4c18b50bdf8e6092aad08c8b4e0079baf6e6272488d970707fbc26282"
+    },
+    {
+      "id": "laintas/project",
+      "name": "project",
+      "version": "0.1.0",
+      "description": "Project: your project registry and dependency graph, with a directory scanner that drafts both from evidence on disk",
+      "url": "https://cli.laintas.com/extensions/official/project-0.1.0.lext",
+      "sha256": "7c32563a5dcc08b434ab2d8270d71d66433d3828d901cb16f47eab50c9ddc751"
     },
     {
       "id": "laintas/swebench",

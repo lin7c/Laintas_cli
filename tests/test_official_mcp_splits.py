@@ -31,7 +31,7 @@ def _err(text):
 
 class EdgeMcpHelperTests(unittest.TestCase):
     def test_endpoints_include_sqlite_and_all_official_services(self):
-        for name in ("storage", "sqlite", "bot", "messages", "search", "compute", "relay", "media"):
+        for name in ("storage", "sqlite", "bot", "messages", "search", "compute", "relay", "media", "vault"):
             self.assertEqual(edge_mcp.OFFICIAL_MCP_ENDPOINTS[name], f"https://mcp.laintas.com/{name}")
 
     def test_unpack_tool_result_handles_structured_json_and_errors(self):
@@ -266,6 +266,12 @@ class OptionalBuiltinMcpTests(unittest.TestCase):
     def test_optional_builtins_are_registered_disabled_by_default_and_toggleable(self):
         builtins = mc.BUILTIN_SERVERS()
         self.assertTrue(builtins["media"]["enabled"])
+        vault = builtins["vault"]
+        self.assertTrue(vault["enabled"])
+        self.assertEqual(vault["auth"], "laintas-capability")
+        self.assertEqual(vault["url"], edge_mcp.OFFICIAL_MCP_ENDPOINTS["vault"])
+        self.assertIn("vault_request_status", vault["enabled_tools"])
+        self.assertNotIn("vault_list_envelopes", vault["enabled_tools"])
         self.assertTrue(builtins["storage"]["enabled"])
         self.assertTrue(builtins["search"]["enabled"])
         self.assertEqual(builtins["search"]["local_adapter"], "web_search:register_mcp_fallback")

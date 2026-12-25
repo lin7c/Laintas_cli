@@ -92,6 +92,16 @@ class PostTests(unittest.TestCase):
 
 
 class AuthTests(unittest.TestCase):
+    def test_addressed_note_fails_closed_on_legacy_backend(self):
+        with mock.patch.object(official_messages, "delivery_auth", return_value={"headers": {}}), \
+                mock.patch("requests.post", return_value=mock.Mock(status_code=400)) as post:
+            ok, _ = official_messages.send_note({}, "https://fixture.invalid", title="T", body="B",
+                                                delivery={"to":"ABC"})
+            self.assertFalse(ok)
+            self.assertEqual(post.call_count, 1)
+            self.assertEqual(post.call_args.kwargs["json"], {"delivery":{"to":"ABC","title":"T","body":"B"}})
+
+
     def test_the_newest_cookie_wins_and_a_bearer_is_the_fallback(self):
         session = {"cookies": {"laintas-v2.session_token": "old",
                                "__Secure-laintas-v2.session_token": "new"}}

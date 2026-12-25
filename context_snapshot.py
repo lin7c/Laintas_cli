@@ -96,6 +96,7 @@ class ContextSnapshotStore:
         self.root = Path(root) if root is not None else paths.SESSIONS_DIR / "contexts"
         self.max_conversations = self._limit("max_conversations", max_conversations)
         self.max_bytes = self._limit("max_bytes", max_bytes)
+        self._last_scan_blobs: Dict[str, Any] = {}
 
     @staticmethod
     def _limit(name: str, value: Optional[int]) -> Optional[int]:
@@ -247,7 +248,21 @@ class ContextSnapshotStore:
     def _put_blob_bytes(self, data: bytes) -> str:
         digest = hashlib.sha256(data).hexdigest()
         path = self.blobs_dir / f"{digest}.json"
-        if path.exists() or path.is_symlink():
+        try:
+            info = path.lstat()
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISREG(info.st_mode) \
+                and info.st_size == len(data):
+            # Content-addressed fast path: a regular file already sitting
+            # at this digest's name with exactly this size is trusted
+            # instead of being read back, re-hashed and re-chmodded on
+            # every turn (the system prompt blob is re-put per call).
+            # Integrity is not weakened: _load_blob still verifies the
+            # SHA-256 of every blob it reads, so a damaged blob fails at
+            # load time exactly as before.
+            return digest
+        if info is not None:
             existing = self._read_bytes(path)
             if hashlib.sha256(existing).hexdigest() != digest or existing != data:
                 raise ContextSnapshotCorrupt(f"content-addressed blob {digest} is invalid")
@@ -538,27 +553,55 @@ class ContextSnapshotStore:
         except (FileNotFoundError, OSError):
             return False
 
-    def _store_bytes(self) -> int:
+    def _scan_store(self):
+        """One walk of the store: (total regular-file bytes, blob map).
+
+        Retention used to walk the whole tree for the byte total and then
+        glob+lstat the blobs directory a second time; blob files are the
+        bulk of the store, so every blob was stat'ed twice per pass.
+        """
         total = 0
+        blobs: Dict[str, Any] = {}
         if not self.root.exists() or self.root.is_symlink():
-            return total
+            return total, blobs
         try:
             for directory, dirnames, filenames in os.walk(self.root, followlinks=False):
                 dirnames[:] = [
                     name for name in dirnames
                     if not (Path(directory) / name).is_symlink()
                 ]
+                in_blobs = Path(directory) == self.blobs_dir
                 for name in filenames:
                     path = Path(directory) / name
                     try:
                         info = path.lstat()
                         if stat.S_ISREG(info.st_mode):
                             total += info.st_size
+                            if in_blobs and name.endswith(".json"):
+                                blobs[path.stem] = (path, info.st_size)
                     except OSError:
                         continue
         except OSError:
-            return total
+            return total, blobs
+        return total, blobs
+
+    def _store_bytes(self) -> int:
+        total, blobs = self._scan_store()
+        self._last_scan_blobs = blobs
         return total
+
+    def _blob_map(self):
+        """The blobs directory as {stem: (path, size)}, scanned on its own
+        for the retention passes that do not need the store total."""
+        blobs: Dict[str, Any] = {}
+        for path in self.blobs_dir.glob("*.json"):
+            try:
+                info = path.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                blobs[path.stem] = (path, info.st_size)
+        return blobs
 
     def _retention_metadata(self, path):
         try:
@@ -609,16 +652,14 @@ class ContextSnapshotStore:
 
         # Count the store once, including unknown files. Track successful
         # removals instead of walking the whole tree for every eviction.
-        total = self._store_bytes() if self.max_bytes is not None else 0
+        # The byte pass and the blob map come from that same single walk.
+        if self.max_bytes is not None:
+            total = self._store_bytes()
+            blobs = self._last_scan_blobs
+        else:
+            total = 0
+            blobs = self._blob_map()
         references = Counter(digest for _, _, refs in records for digest in refs)
-        blobs = {}
-        for path in self.blobs_dir.glob("*.json"):
-            try:
-                info = path.lstat()
-            except OSError:
-                continue
-            if stat.S_ISREG(info.st_mode):
-                blobs[path.stem] = (path, info.st_size)
 
         def remove_blob(digest):
             nonlocal total
@@ -632,7 +673,7 @@ class ContextSnapshotStore:
                 if not references[digest]:
                     remove_blob(digest)
 
-        if self.max_bytes is not None:
+        if self.max_bytes is not None and not corrupt_seen:
             for _, path, refs in records:
                 if total <= self.max_bytes:
                     break

@@ -18,6 +18,11 @@ from typing import Any, Callable, Optional
 import resource_ui
 import symbols
 
+# Last marketplace catalog fetched in this process, per browser kind. A
+# market view reopens with these entries instantly and refreshes behind
+# them, instead of starting from an empty list on every open.
+_MARKET_CATALOG_CACHE: dict[str, list] = {}
+
 
 def _append_section(
     lines: list,
@@ -594,6 +599,7 @@ def build_app_browser(
     launches = app_launches if app_launches is not None else {}
     lock = threading.RLock()
     market_state: dict[str, Any] = {"entries": [], "loading": False, "error": ""}
+    market_hint = "Run /app market to browse the application catalog."
     stopping: set[str] = set()
     armed_remove = {"key": "", "at": 0.0}
 
@@ -606,6 +612,7 @@ def build_app_browser(
             with lock:
                 market_state["entries"] = entries
                 market_state["error"] = ""
+                _MARKET_CATALOG_CACHE["apps"] = list(entries)
         except Exception as exc:
             with lock:
                 market_state["error"] = str(exc)
@@ -623,6 +630,9 @@ def build_app_browser(
         ).start()
 
     if load_marketplace:
+        cached = _MARKET_CATALOG_CACHE.get("apps")
+        if cached:
+            market_state["entries"] = list(cached)
         _start_market_load()
 
     def _is_running(name: str) -> bool:
@@ -725,11 +735,50 @@ def build_app_browser(
                 payload={"kind": "market", "entry": entry},
                 search_text=f"{eid} {ename} {src} available {entry.get('description', '')}",
             ))
+        if load_marketplace and not m_entries:
+            with lock:
+                m_loading = market_state["loading"]
+                m_error = market_state["error"]
+            if m_loading:
+                items.append(resource_ui.UIItem(
+                    key="market:loading",
+                    title="Loading marketplace catalog…",
+                    subtitle="Fetching the official and community catalog",
+                    badge="MARKET",
+                    status="loading",
+                    status_style="class:warning",
+                    payload={"kind": "market-loading"},
+                    search_text="loading marketplace catalog",
+                ))
+            elif m_error:
+                items.append(resource_ui.UIItem(
+                    key="market:error",
+                    title="Marketplace unavailable",
+                    subtitle=m_error,
+                    badge="MARKET",
+                    status="unavailable",
+                    status_style="class:error",
+                    payload={"kind": "market-error"},
+                    search_text="marketplace unavailable error",
+                ))
         return items
 
     def load_detail(item: resource_ui.UIItem) -> resource_ui.UIDetail:
         payload = item.payload or {}
         lines: list[resource_ui.UILine] = []
+        if payload.get("kind") in ("market-loading", "market-error"):
+            if payload.get("kind") == "market-loading":
+                _append_section(lines, "MARKETPLACE", "Loading catalog in the background…", style="class:muted")
+            else:
+                with lock:
+                    m_error = market_state["error"]
+                _append_section(lines, "MARKETPLACE", f"Catalog unavailable: {m_error}\nPress Enter to retry.", style="class:warning")
+            return resource_ui.UIDetail(
+                title=item.title,
+                subtitle=f"{item.status}  {symbols.BULLET}  {item.badge.lower()}",
+                lines=lines,
+                kind="text",
+            )
         if payload.get("kind") == "market":
             entry = payload.get("entry") or {}
             _append_section(
@@ -786,7 +835,9 @@ def build_app_browser(
         with lock:
             m_err = market_state["error"]
             m_loading = market_state["loading"]
-        if m_loading:
+        if not load_marketplace:
+            _append_section(lines, "MARKETPLACE", f"The catalog is not loaded in this view.\n{market_hint}", style="class:muted")
+        elif m_loading:
             _append_section(lines, "MARKETPLACE", "Loading catalog in the background…", style="class:muted")
         elif m_err:
             _append_section(lines, "MARKETPLACE", f"Catalog unavailable: {m_err}", style="class:warning")
@@ -799,7 +850,7 @@ def build_app_browser(
             "x      stop running app (in background)\n"
             "t      review & trust installed app\n"
             "d      remove market-installed app (press twice to confirm)\n"
-            "r      refresh manifests & marketplace",
+            "r      refresh manifests & marketplace" if load_marketplace else "r      refresh manifests",
         )
         return resource_ui.UIDetail(
             title=item.title,
@@ -812,6 +863,10 @@ def build_app_browser(
         if item is None:
             return "Start"
         payload = item.payload or {}
+        if payload.get("kind") == "market-loading":
+            return "Loading…"
+        if payload.get("kind") == "market-error":
+            return "Retry"
         if payload.get("kind") == "market":
             return "Install"
         state = payload.get("state") or ""
@@ -832,6 +887,15 @@ def build_app_browser(
         if payload.get("kind") == "market":
             eid = str((payload.get("entry") or {}).get("id") or "")
             return resource_ui.UIActionResult(close=True, value=("install", eid))
+        if payload.get("kind") == "market-loading":
+            return resource_ui.UIActionResult(
+                message="The marketplace catalog is still loading…",
+                message_style="class:muted")
+        if payload.get("kind") == "market-error":
+            _start_market_load()
+            return resource_ui.UIActionResult(
+                message="Retrying the marketplace catalog…",
+                message_style="class:muted", refresh=True)
         name = str(payload.get("name") or item.key)
         manifests, _problems = app_host.discover_manifests(work_dir)
         m = manifests.get(name)
@@ -961,9 +1025,12 @@ def build_app_browser(
         )
 
     def refresh_all(_item: Optional[resource_ui.UIItem]) -> resource_ui.UIActionResult:
-        _start_market_load()
+        if load_marketplace:
+            _start_market_load()
+            return resource_ui.UIActionResult(
+                message="Refreshing applications & marketplace…", refresh=True)
         return resource_ui.UIActionResult(
-            message="Refreshing applications & marketplace…", refresh=True)
+            message="Refreshing applications…", refresh=True)
 
     return resource_ui.ResourceBrowser(
         title="Applications",
@@ -1003,6 +1070,7 @@ def build_extensions_browser(
     """Build the interactive /extensions manager + marketplace TUI."""
     lock = threading.RLock()
     market_state: dict[str, Any] = {"entries": [], "loading": False, "error": ""}
+    market_hint = "Run /extensions market to browse official and community extensions."
     armed_remove = {"key": "", "at": 0.0}
 
     def _fetch_marketplace() -> None:
@@ -1011,6 +1079,7 @@ def build_extensions_browser(
             with lock:
                 market_state["entries"] = entries
                 market_state["error"] = ""
+                _MARKET_CATALOG_CACHE["extensions"] = list(entries)
         except Exception as exc:
             with lock:
                 market_state["error"] = str(exc)
@@ -1028,6 +1097,9 @@ def build_extensions_browser(
         ).start()
 
     if load_marketplace:
+        cached = _MARKET_CATALOG_CACHE.get("extensions")
+        if cached:
+            market_state["entries"] = list(cached)
         _start_market_load()
 
     def load_items() -> list[resource_ui.UIItem]:
@@ -1082,11 +1154,50 @@ def build_extensions_browser(
                 payload={"kind": "market", "entry": entry},
                 search_text=f"{eid} {ename} {src} available {entry.get('description', '')}",
             ))
+        if load_marketplace and not m_entries:
+            with lock:
+                m_loading = market_state["loading"]
+                m_error = market_state["error"]
+            if m_loading:
+                items.append(resource_ui.UIItem(
+                    key="market:loading",
+                    title="Loading marketplace catalog…",
+                    subtitle="Fetching the official and community catalog",
+                    badge="MARKET",
+                    status="loading",
+                    status_style="class:warning",
+                    payload={"kind": "market-loading"},
+                    search_text="loading marketplace catalog",
+                ))
+            elif m_error:
+                items.append(resource_ui.UIItem(
+                    key="market:error",
+                    title="Marketplace unavailable",
+                    subtitle=m_error,
+                    badge="MARKET",
+                    status="unavailable",
+                    status_style="class:error",
+                    payload={"kind": "market-error"},
+                    search_text="marketplace unavailable error",
+                ))
         return items
 
     def load_detail(item: resource_ui.UIItem) -> resource_ui.UIDetail:
         payload = item.payload or {}
         lines: list[resource_ui.UILine] = []
+        if payload.get("kind") in ("market-loading", "market-error"):
+            if payload.get("kind") == "market-loading":
+                _append_section(lines, "MARKETPLACE", "Loading catalog in the background…", style="class:muted")
+            else:
+                with lock:
+                    m_error = market_state["error"]
+                _append_section(lines, "MARKETPLACE", f"Catalog unavailable: {m_error}\nPress Enter to retry.", style="class:warning")
+            return resource_ui.UIDetail(
+                title=item.title,
+                subtitle=f"{item.status}  {symbols.BULLET}  {item.badge.lower()}",
+                lines=lines,
+                kind="text",
+            )
         if payload.get("kind") == "market":
             entry = payload.get("entry") or {}
             src = str(entry.get("source") or "official")
@@ -1167,7 +1278,9 @@ def build_extensions_browser(
         with lock:
             m_err = market_state["error"]
             m_loading = market_state["loading"]
-        if m_loading:
+        if not load_marketplace:
+            _append_section(lines, "MARKETPLACE", f"The catalog is not loaded in this view.\n{market_hint}", style="class:muted")
+        elif m_loading:
             _append_section(lines, "MARKETPLACE", "Loading catalog in the background…", style="class:muted")
         elif m_err:
             _append_section(lines, "MARKETPLACE", f"Catalog unavailable: {m_err}", style="class:warning")
@@ -1175,11 +1288,11 @@ def build_extensions_browser(
         _append_section(
             lines,
             "KEYS",
-            "/      search installed & marketplace extensions\n"
-            "Enter  install marketplace extension, or review & trust installed extension\n"
+            "/      search " + ("installed & marketplace extensions" if load_marketplace else "installed extensions") + "\n"
+            "Enter  " + ("install marketplace extension, or review & trust installed extension" if load_marketplace else "review & trust installed extension") + "\n"
             "u      untrust a trusted extension\n"
             "d      uninstall extension (press twice to confirm)\n"
-            "r      refresh list & marketplace",
+            "r      refresh " + ("list & marketplace" if load_marketplace else "list"),
         )
         return resource_ui.UIDetail(
             title=item.title,
@@ -1192,6 +1305,10 @@ def build_extensions_browser(
         if item is None:
             return "Trust"
         payload = item.payload or {}
+        if payload.get("kind") == "market-loading":
+            return "Loading…"
+        if payload.get("kind") == "market-error":
+            return "Retry"
         if payload.get("kind") == "market":
             return "Install"
         entry = payload.get("entry") or {}
@@ -1204,6 +1321,15 @@ def build_extensions_browser(
         if payload.get("kind") == "market":
             eid = str((payload.get("entry") or {}).get("id") or "")
             return resource_ui.UIActionResult(close=True, value=("install", eid))
+        if payload.get("kind") == "market-loading":
+            return resource_ui.UIActionResult(
+                message="The marketplace catalog is still loading…",
+                message_style="class:muted")
+        if payload.get("kind") == "market-error":
+            _start_market_load()
+            return resource_ui.UIActionResult(
+                message="Retrying the marketplace catalog…",
+                message_style="class:muted", refresh=True)
         name = str((payload.get("entry") or {}).get("name") or item.key)
         return resource_ui.UIActionResult(close=True, value=("trust", name))
 
@@ -1248,9 +1374,12 @@ def build_extensions_browser(
         )
 
     def refresh_all(_item: Optional[resource_ui.UIItem]) -> resource_ui.UIActionResult:
-        _start_market_load()
+        if load_marketplace:
+            _start_market_load()
+            return resource_ui.UIActionResult(
+                message="Refreshing extensions & marketplace…", refresh=True)
         return resource_ui.UIActionResult(
-            message="Refreshing extensions & marketplace…", refresh=True)
+            message="Refreshing installed extensions…", refresh=True)
 
     return resource_ui.ResourceBrowser(
         title="Extensions",

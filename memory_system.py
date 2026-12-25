@@ -74,13 +74,43 @@ PROTECTED_TYPES = ("user", "feedback")
 _USAGE_HALFLIFE_DAYS = 60.0
 
 
+# Parsed usage-sidecar cache keyed by the file's stat signature. _load_usage
+# runs on every list_memories() scan (i.e. every prompt build), and re-reading
+# + re-parsing the same JSON each time is pure overhead. The stat key catches
+# writes from any process; _save_usage also drops the entry outright. Callers
+# get a copy (rows included), never the cached dict itself: touch() mutates
+# what it loads before saving.
+_usage_cache: dict = {"key": None, "value": None}
+_usage_cache_lock = __import__("threading").Lock()
+
+
+def _usage_copy(data: dict) -> dict:
+    return {k: (dict(v) if isinstance(v, dict) else v)
+            for k, v in data.items()}
+
+
 def _load_usage() -> dict:
+    path = usage_file()
     try:
-        with open(usage_file(), encoding="utf-8") as fh:
+        st = path.stat()
+        key = (str(path), st.st_mtime_ns, st.st_size, st.st_ino)
+    except OSError:
+        key = None
+    if key is not None:
+        with _usage_cache_lock:
+            if _usage_cache["key"] == key and _usage_cache["value"] is not None:
+                return _usage_copy(_usage_cache["value"])
+    try:
+        with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
-        return data if isinstance(data, dict) else {}
+        data = data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+    if key is not None:
+        with _usage_cache_lock:
+            _usage_cache["key"] = key
+            _usage_cache["value"] = data
+    return _usage_copy(data)
 
 
 def _save_usage(data: dict) -> None:
@@ -88,6 +118,9 @@ def _save_usage(data: dict) -> None:
         _atomic_write_text(usage_file(), json.dumps(data, ensure_ascii=False))
     except OSError:
         pass
+    with _usage_cache_lock:
+        _usage_cache["key"] = None
+        _usage_cache["value"] = None
 
 
 class _UsageLock:
@@ -516,12 +549,16 @@ def _resolve_scope(mem_type: str, scope: str = None,
     return resolved, scope_id or _project_scope_id()
 
 
-def _visible_in_current_scope(meta: dict) -> bool:
+def _visible_in_current_scope(meta: dict, current_scope_id: str = None) -> bool:
     scope = meta.get("scope")
     if scope == "user":
         return meta.get("scope_id", LOCAL_USER_SCOPE) == LOCAL_USER_SCOPE
     if scope == "project":
-        return meta.get("scope_id") == _project_scope_id()
+        # Callers scanning many entries pass the scope id in: computing it
+        # walks the directory tree upwards once per entry otherwise.
+        if current_scope_id is None:
+            current_scope_id = _project_scope_id()
+        return meta.get("scope_id") == current_scope_id
     return False
 
 
@@ -536,11 +573,27 @@ def _visible_in_current_scope(meta: dict) -> bool:
 #: (path, inode, mtime_ns, size) exactly and read back stale. Every write and
 #: delete in this module therefore drops the path's entries (_forget_parsed);
 #: the stat key only has to catch other processes, whose same-tick rewrites
-#: are the one residual window. meta is deep-copied out so callers may mutate
-#: it (nested `metadata` included) without touching the cache.
-_parse_cache: dict[tuple, tuple[dict, str]] = {}
+#: are the one residual window. meta is copied out (top level plus any nested
+#: dict/list values) so callers may mutate it (nested `metadata` included)
+#: without touching the cache.
+from collections import OrderedDict as _OrderedDict
+_parse_cache: _OrderedDict[tuple, tuple[dict, str, float]] = _OrderedDict()
 _parse_cache_lock = _threading.RLock()
-_PARSE_CACHE_MAX = 512
+_PARSE_CACHE_MAX = 1024
+
+
+def _copy_meta(meta: dict) -> dict:
+    """Copy a parsed meta dict for handing out: the top level plus one level
+    of nested dicts/lists, which is every mutable shape frontmatter produces.
+    Cheaper than a deepcopy of the whole structure on every cache hit."""
+    out = dict(meta)
+    for key, value in out.items():
+        if isinstance(value, dict):
+            out[key] = dict(value)
+        elif isinstance(value, list):
+            out[key] = [dict(item) if isinstance(item, dict) else item
+                        for item in value]
+    return out
 
 
 def _forget_parsed(path) -> None:
@@ -551,12 +604,9 @@ def _forget_parsed(path) -> None:
             del _parse_cache[key]
 
 
-def _parse_memory_file(f) -> Optional[tuple[dict, str]]:
-    """Read+parse one memory file, cached by (path, inode, mtime_ns, size).
-
-    Returns a fresh (meta, body) copy, or None when the file vanished or
-    cannot be read. A miss costs one read+parse; a hit costs zero IO.
-    """
+def _parse_memory_file_with_mtime(f) -> Optional[tuple[dict, str, float]]:
+    """_parse_memory_file plus the file mtime from the same stat, so callers
+    that need it (list_memories) do not stat the file a second time."""
     try:
         import private_files
         private_files.check(f, "read")
@@ -566,18 +616,32 @@ def _parse_memory_file(f) -> Optional[tuple[dict, str]]:
         return None
     with _parse_cache_lock:
         cached = _parse_cache.get(key)
-    if cached is not None:
-        return copy.deepcopy(cached[0]), cached[1]
+        if cached is not None:
+            _parse_cache.move_to_end(key)
+            return _copy_meta(cached[0]), cached[1], cached[2]
     try:
         content = f.read_text(encoding="utf-8")
     except OSError:
         return None
-    parsed = _parse_frontmatter(content)
+    meta, body = _parse_frontmatter(content)
     with _parse_cache_lock:
-        if len(_parse_cache) >= _PARSE_CACHE_MAX:
-            _parse_cache.clear()
-        _parse_cache[key] = parsed
-    return copy.deepcopy(parsed[0]), parsed[1]
+        _parse_cache[key] = (meta, body, st.st_mtime)
+        _parse_cache.move_to_end(key)
+        while len(_parse_cache) > _PARSE_CACHE_MAX:
+            _parse_cache.popitem(last=False)
+    return _copy_meta(meta), body, st.st_mtime
+
+
+def _parse_memory_file(f) -> Optional[tuple[dict, str]]:
+    """Read+parse one memory file, cached by (path, inode, mtime_ns, size).
+
+    Returns a fresh (meta, body) copy, or None when the file vanished or
+    cannot be read. A miss costs one read+parse; a hit costs zero IO.
+    """
+    parsed = _parse_memory_file_with_mtime(f)
+    if parsed is None:
+        return None
+    return parsed[0], parsed[1]
 
 
 def list_memories(mem_type: str = None, *,
@@ -591,15 +655,18 @@ def list_memories(mem_type: str = None, *,
     """
     ensure_memory_dir()
     usage = _load_usage()
+    # Resolved once for the whole scan: _project_scope_id() walks the tree
+    # upwards, and doing that per entry made a listing cost O(entries) walks.
+    current_scope_id = None if all_scopes else _project_scope_id()
     results = []
     for f in sorted(MEMORY_DIR.glob("*.md")):
         if f.name == "MEMORY.md":
             continue
         try:
-            parsed = _parse_memory_file(f)
+            parsed = _parse_memory_file_with_mtime(f)
             if parsed is None:
                 continue
-            meta, body = parsed
+            meta, body, mtime = parsed
             entry_type = meta.get("type") or meta.get("metadata", {}).get("type", "unknown")
             if not meta.get("scope") or not meta.get("scope_id"):
                 # Compatibility: bind legacy project/reference facts to the
@@ -617,7 +684,8 @@ def list_memories(mem_type: str = None, *,
                 })
             if mem_type and entry_type != mem_type:
                 continue
-            if not all_scopes and not _visible_in_current_scope(meta):
+            if not all_scopes and not _visible_in_current_scope(
+                    meta, current_scope_id=current_scope_id):
                 continue
             status = str(meta.get("status") or STATUS_ACTIVE)
             if status not in VALID_STATUSES:
@@ -637,7 +705,7 @@ def list_memories(mem_type: str = None, *,
                 "stale_reason": str(meta.get("stale_reason") or ""),
                 "superseded_by": str(meta.get("superseded_by") or ""),
                 "path": str(f),
-                "mtime": f.stat().st_mtime,
+                "mtime": mtime,
                 "created_at": float(meta.get("created_at") or 0.0) or None,
                 "uses": int(_usage.get("uses", 0) or 0),
                 "last_used": float(_usage.get("last_used", 0.0) or 0.0),
@@ -684,10 +752,27 @@ def read_memory(name: str) -> Optional[dict]:
         return None
 
 
+_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]+")
+_LATIN_WORD_RE = re.compile(r"[a-z0-9_][a-z0-9_-]*")
+
+
+def _tokenize_query(query: str) -> set[str]:
+    """Tokenize *query* for lexical matching, including CJK character bigrams."""
+    lower = str(query or "").lower()
+    terms: set[str] = set(_LATIN_WORD_RE.findall(lower))
+    for run in _CJK_RUN_RE.findall(lower):
+        if len(run) <= 2:
+            terms.add(run)
+        else:
+            for i in range(len(run) - 1):
+                terms.add(run[i:i + 2])
+    return terms
+
+
 def search_memories(query: str = "", mem_type: str = None,
                     limit: int = 10) -> list[dict]:
     """Return visible memories ranked by lexical relevance and importance."""
-    query_terms = set(re.findall(r"[\w-]+", str(query or "").lower()))
+    query_terms = _tokenize_query(query)
     ranked = []
     for entry in list_memories(mem_type):
         data = read_memory(entry["name"])
@@ -1127,6 +1212,9 @@ def enforce_global_budget(limit: int = None, *, dry_run: bool = False,
     entries = list_memories(all_scopes=True)
     excess = len(entries) - limit
     if excess <= 0:
+        return []
+    protected = sum(1 for e in entries if e.get("type") in PROTECTED_TYPES)
+    if protected >= limit:
         return []
     now = time.time()
     candidates = [e for e in entries if e.get("type") not in PROTECTED_TYPES]

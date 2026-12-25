@@ -4,46 +4,80 @@ from contextlib import contextmanager, nullcontext
 import threading
 import time
 
-from rich.console import Console, Group
-from rich.control import Control
-from rich.live import Live
-from rich.spinner import Spinner
-from rich.text import Text
-
 import symbols
 import terminal_theme
 import transcript_view
 
+# Rich is imported lazily: ``agent_loop`` imports this module on every
+# startup, including headless ``--execute`` runs that never draw the Live
+# region, and the rich import chain is a visible slice of startup time.
+# The names stay available as module attributes (``AppendConsole``,
+# ``Console``, ``Group``, ...) through PEP 562 ``__getattr__``; the code
+# below imports what it needs inside the methods that actually render.
 
-class AppendConsole(Console):
-    """Hold ordinary output until the connected append region closes."""
 
-    #: Set with the theme; maps style strings Rich would parse into raw ANSI
-    #: colors (``dim yellow``) onto the active palette.
-    style_resolver = None
+def _build_append_console():
+    from rich.console import Console
+    from rich.control import Control
 
-    def get_style(self, name, *, default=None):
-        resolver = self.style_resolver
-        if (resolver is not None and isinstance(name, str)
-                and not terminal_theme.authored()):
-            style = resolver(name)
-            if style is not None:
-                return style
-        return super().get_style(name, default=default)
+    class AppendConsole(Console):
+        """Hold ordinary output until the connected append region closes."""
 
-    def print(self, *objects, **kwargs):
-        ui = current(self)
-        # Rich refreshes by printing a Control. These must reach Live even
-        # while conversation/tool output is held back.
-        repaint = bool(objects) and all(isinstance(obj, Control) for obj in objects)
-        if ui is not None and not repaint and ui.defer(objects, kwargs):
-            return
-        if ui is not None and not repaint:
-            return ui.print_output(objects, kwargs)
-        transient = getattr(self.file, "transient_output", None)
-        with (transient() if ui is not None and repaint and callable(transient)
-              else nullcontext()):
-            return super().print(*objects, **kwargs)
+        #: Set with the theme; maps style strings Rich would parse into raw
+        #: ANSI colors (``dim yellow``) onto the active palette.
+        style_resolver = None
+
+        def get_style(self, name, *, default=None):
+            resolver = self.style_resolver
+            if (resolver is not None and isinstance(name, str)
+                    and not terminal_theme.authored()):
+                style = resolver(name)
+                if style is not None:
+                    return style
+            return super().get_style(name, default=default)
+
+        def print(self, *objects, **kwargs):
+            ui = current(self)
+            # Rich refreshes by printing a Control. These must reach Live
+            # even while conversation/tool output is held back.
+            repaint = bool(objects) and all(
+                isinstance(obj, Control) for obj in objects)
+            if ui is not None and not repaint and ui.defer(objects, kwargs):
+                return
+            if ui is not None and not repaint:
+                return ui.print_output(objects, kwargs)
+            transient = getattr(self.file, "transient_output", None)
+            with (transient() if ui is not None and repaint
+                  and callable(transient) else nullcontext()):
+                return super().print(*objects, **kwargs)
+
+    return AppendConsole
+
+
+def __getattr__(name):
+    if name == "AppendConsole":
+        cls = _build_append_console()
+        globals()["AppendConsole"] = cls
+        return cls
+    if name == "Console":
+        from rich.console import Console
+        return Console
+    if name == "Group":
+        from rich.console import Group
+        return Group
+    if name == "Control":
+        from rich.control import Control
+        return Control
+    if name == "Live":
+        from rich.live import Live
+        return Live
+    if name == "Spinner":
+        from rich.spinner import Spinner
+        return Spinner
+    if name == "Text":
+        from rich.text import Text
+        return Text
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 _current = None
@@ -56,6 +90,7 @@ def current(console=None):
 
 class AppendInput:
     def __init__(self, console, labels, shimmer=None):
+        from rich.spinner import Spinner
         self.console = console
         self.labels = labels
         # ``shimmer(label, elapsed) -> [(style, text), ...]``: the status
@@ -76,6 +111,7 @@ class AppendInput:
         self._thinking_t0 = self._t0
         self._paused = False
         self._live = None
+        self._batch_depth = 0
         self._spinner = Spinner("dots", style="#3fb950")
         self._spinner.frames = list(symbols.SPINNER_RELAY)
         self._spinner.interval = symbols.SPINNER_INTERVAL_MS
@@ -97,6 +133,8 @@ class AppendInput:
         return True
 
     def __rich__(self):
+        from rich.console import Group
+        from rich.text import Text
         with self._lock:
             entries = [*self.submitted]
             has_draft = bool(self.draft)
@@ -197,6 +235,8 @@ class AppendInput:
         # A regular Rich print includes Live cursor controls in its chunk;
         # the scrollback mirror must discard such chunks. Release the live
         # frame around accepted output so the result is recorded normally.
+        # Inside batch() the region is already paused, so this is direct.
+        from rich.console import Console
         with self._display_lock:
             resume = self._live is not None
             if resume:
@@ -210,6 +250,31 @@ class AppendInput:
     def print_notice(self, *objects, **kwargs):
         """Show an on-demand report immediately, preserving draft and appends."""
         return self.print_output(objects, kwargs)
+
+    @contextmanager
+    def batch(self):
+        """Print several outputs under one pause/resume of the Live region.
+
+        ``print_output`` pauses and resumes Live around every call; a
+        caller emitting a burst of lines pays that stop/start (and a
+        refresh-thread join) per line. Inside ``batch()`` the region is
+        paused once, prints go straight to the console, and the region
+        resumes once at the end. Batches nest; only the outermost acts.
+        """
+        with self._display_lock:
+            self._batch_depth += 1
+            outermost = self._batch_depth == 1
+            live_active = self._live is not None
+        if outermost and live_active:
+            self.pause()
+        try:
+            yield self
+        finally:
+            with self._display_lock:
+                self._batch_depth -= 1
+                last = self._batch_depth == 0
+            if outermost and last and live_active:
+                self.resume()
 
     @contextmanager
     def status(self, renderer=None, label="Thinking…", started=None):
@@ -237,6 +302,7 @@ class AppendInput:
                     worker.join(timeout=1.5)
 
     def resume(self):
+        from rich.live import Live
         with self._display_lock:
             if self._live is not None:
                 return

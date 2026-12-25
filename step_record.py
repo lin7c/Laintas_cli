@@ -114,8 +114,9 @@ def append_step(session_id: str, agent_id: str, step: int, *,
         if len(entry) == 2:
             return False
         line = json.dumps(entry, ensure_ascii=False, default=str) + "\n"
+        run_gc = False
+        directory = path.parent
         with _lock:
-            directory = path.parent
             directory.mkdir(parents=True, exist_ok=True)
             try:
                 os.chmod(directory, 0o700)
@@ -123,11 +124,17 @@ def append_step(session_id: str, agent_id: str, step: int, *,
                 pass
             if not _gc_done:
                 _gc_done = True
-                _gc(directory, time.time())
+                run_gc = True
             flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
             fd = os.open(path, flags, 0o600)
             with os.fdopen(fd, "a", encoding="utf-8") as fh:
                 fh.write(line)
+        if run_gc:
+            # Once per process, and off the lock: GC walks and unlinks old
+            # records, which used to stall every other writer behind it.
+            # The flag above is set under the lock, so exactly one caller
+            # runs it, and it still completes before this append returns.
+            _gc(directory, time.time())
         return True
     except Exception:
         return False
@@ -187,9 +194,20 @@ def search(session_id: str, agent_id: str, question: str, budget_chars: int) -> 
     # single shared word ("file", "error") matches nearly every step.
     need = max(1, math.ceil(len(terms) * 0.4))
     scored = []
+    # Raw-line pre-filter: a document inside a line can only match terms
+    # that literally appear in that line, so when fewer distinct terms
+    # appear than a match needs, the JSON parse cannot produce a hit.
+    # (Records are written with ensure_ascii=False, so terms survive
+    # serialisation unescaped.) Only applied when the query has ASCII
+    # terms, whose line presence is exact.
+    prefilter = any(term.isascii() for term in terms)
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
             for order, line in enumerate(fh):
+                if prefilter:
+                    lowered_line = line.lower()
+                    if sum(1 for term in terms if term in lowered_line) < need:
+                        continue
                 try:
                     entry = json.loads(line)
                 except ValueError:

@@ -65,7 +65,8 @@ def _git(cwd: str, *args: str, timeout: int = 60):
     first line's parsing. Only strip stderr and trim the trailing newline."""
     try:
         proc = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout,
+            ["git", *args], cwd=cwd, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout,
         )
         out = (proc.stdout or "")
         if out.endswith("\n"):
@@ -379,9 +380,10 @@ def _register_root(root: str) -> None:
     a repo that never gets swept, which is the bug this exists to fix.
     """
     try:
+        import uuid as _uuid
         os.makedirs(_roots_dir(), mode=0o700, exist_ok=True)
         path = _root_marker(root)
-        tmp = f"{path}.{os.getpid()}.tmp"
+        tmp = f"{path}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp"
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write(os.path.realpath(root))
         os.replace(tmp, path)
@@ -468,9 +470,9 @@ def _has_cmdline(pid: int) -> bool:
     those in one deployment carried ``"pid": 2`` — kthreadd, which never
     exits, so those worktrees were immortal under a bare liveness check.
     """
-    if sys.platform == "darwin":
-        # macOS has no /proc. _pid_alive() is checked by the caller; treating
-        # a live PID as unknown/active is safer than deleting its worktree.
+    if sys.platform in ("darwin", "win32", "cygwin", "msys"):
+        # Platforms without Linux /proc: _pid_alive() is checked by the caller;
+        # treating a live PID as active is safer than deleting its worktree.
         return True
     try:
         with open(f"/proc/{pid}/cmdline", "rb") as fh:
@@ -490,15 +492,20 @@ def _write_owner(root: str, name: str) -> None:
     pid cannot inherit a dead agent's claim on a checkout.
     """
     import json
+    import uuid as _uuid
     path = _owner_path(root, name)
     pid = os.getpid()
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
+        tmp = f"{path}.{pid}.{_uuid.uuid4().hex[:8]}.tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
             json.dump({"pid": pid,
                        "started": time.time(),
                        "boot_id": _boot_id(),
                        "starttime": _pid_starttime(pid)}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
     except OSError:
         pass          # ownership is an optimisation; the age gate still applies
 

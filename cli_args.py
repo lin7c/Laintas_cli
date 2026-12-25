@@ -23,7 +23,7 @@ def build_parser():
     parser.add_argument("--model", type=str, default=None, metavar="ID",
                         help="Model to use for this run")
     parser.add_argument("--route", type=str, default=None, metavar="NAME",
-                        help="Direct model route to use for this run (see /model route list)")
+                        help="Direct local provider slug to use for this run (configured via /active)")
     parser.add_argument("--mode", type=str, default=None, metavar="NAME",
                         help="Working mode for this run (see /mode); plan starts in PLAN mode")
     parser.add_argument("--plan", action="store_true", default=False,

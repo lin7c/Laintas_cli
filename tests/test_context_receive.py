@@ -64,6 +64,10 @@ class SendContextTest(unittest.TestCase):
         self.assertEqual(url, "https://x/api/context/envelopes")
         self.assertEqual((body["origin"], body["target"]), ("laintas-cli", "helpwo"))
 
+    def test_storage_is_not_delivery(self):
+        with self.assertRaisesRegex(cr.SendError, "unconfirmed"):
+            self._send(200, {"id": "ctx-1", "notified": False})
+
     def test_a_refusal_is_reported_in_words(self):
         with self.assertRaises(cr.SendError) as caught:
             self._send(413, {"detail": "Delete something."})

@@ -596,7 +596,7 @@ class LaintasAcpAgent(Agent):
 
     def _ask_editor(self, s: _AcpSession, kind: str, title: str, body: str,
                     allow_always: bool) -> bool:
-        if self._conn is None or self._loop is None:
+        if self._conn is None or self._loop is None or s.interrupt.is_set():
             return False
         pending = _PendingApproval()
         s.pending_approvals[id(pending)] = pending
@@ -607,6 +607,11 @@ class LaintasAcpAgent(Agent):
                 self._loop,
             )
             pending.future = future
+            # Re-check interrupt after publishing future so a concurrent cancel()
+            # that ran while future was None cannot leave us hanging 300s.
+            if s.interrupt.is_set():
+                future.cancel()
+                return False
             try:
                 return bool(future.result(timeout=PERMISSION_TIMEOUT_SECONDS))
             except Exception:

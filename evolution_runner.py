@@ -116,8 +116,9 @@ class Fake:
         if not callable(handler): raise TypeError("on() handler must be callable")
         self.registered_observers.append(str(event))
     def register_skills(self, subdirectory="skills"):
+        base = self.directory.resolve()
         target = (self.directory / str(subdirectory)).resolve()
-        if not str(target).startswith(str(self.directory.resolve())) or not target.is_dir():
+        if not target.is_relative_to(base) or not target.is_dir():
             raise ValueError("no skills directory at " + repr(subdirectory))
         self.registered_skills.append(str(subdirectory))
 if kind == "extension":

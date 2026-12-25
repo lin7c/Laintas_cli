@@ -332,6 +332,8 @@ def _reap_stale_temp_dirs(max_age: float = _STALE_TEMP_AGE) -> int:
         root = tempfile.gettempdir()
         now = time.time()
         for name in os.listdir(root):
+            if not name.startswith(_STALE_TEMP_PREFIXES):
+                continue
             path = _owned_temp_child(
                 root, os.path.join(root, name), _STALE_TEMP_PREFIXES)
             if path is None:
@@ -380,33 +382,46 @@ def _write_owner(profile_dir: str, *, detached: bool = False) -> None:
         pass
 
 
-def _procs_using(path: str) -> list[tuple[int, int]]:
-    """(pid, ppid) of every process whose argv mentions `path` — Chrome's main
-    process, zygotes and renderers via --user-data-dir, crashpad via its
-    database dir inside the profile."""
-    needle = path.encode()
-    found = []
+def _proc_snapshot() -> list[tuple[int, int, list]]:
+    """(pid, ppid, argv) for every process, from ONE scan of /proc.
+
+    reap_orphaned_browsers() used to rescan all of /proc for every single
+    hwo-chrome-* profile directory; on a box with many stale profiles that
+    is profiles x processes cmdline reads for a single sweep.
+    """
+    out = []
     try:
         entries = os.listdir("/proc")
     except OSError:
-        return found
+        return out
     for entry in entries:
         if not entry.isdigit():
             continue
         pid = int(entry)
         if pid == os.getpid():
             continue
+        stat = _proc_stat(pid)
+        if stat is None:
+            continue
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as fh:
                 argv = fh.read().split(b"\0")
         except OSError:
             continue
-        if any(arg == needle or arg.endswith(b"=" + needle)
-               or (b"=" + needle + b"/") in arg for arg in argv):
-            stat = _proc_stat(pid)
-            if stat is not None:
-                found.append((pid, stat[0]))
-    return found
+        out.append((pid, stat[0], argv))
+    return out
+
+
+def _procs_using(path: str, snapshot: Optional[list] = None) -> list[tuple[int, int]]:
+    """(pid, ppid) of every process whose argv mentions `path` — Chrome's main
+    process, zygotes and renderers via --user-data-dir, crashpad via its
+    database dir inside the profile."""
+    needle = path.encode()
+    if snapshot is None:
+        snapshot = _proc_snapshot()
+    return [(pid, ppid) for pid, ppid, argv in snapshot
+            if any(arg == needle or arg.endswith(b"=" + needle)
+                   or (b"=" + needle + b"/") in arg for arg in argv)]
 
 
 def _profile_orphaned(path: str, procs: list[tuple[int, int]]) -> bool:
@@ -458,6 +473,7 @@ def reap_orphaned_browsers() -> int:
         return 0
     reaped = 0
     try:
+        snapshot = _proc_snapshot()
         root = tempfile.gettempdir()
         for name in os.listdir(root):
             if not name.startswith("hwo-chrome-"):
@@ -466,7 +482,7 @@ def reap_orphaned_browsers() -> int:
                                      ("hwo-chrome-",))
             if path is None or not os.path.isdir(path):
                 continue
-            procs = _procs_using(path)
+            procs = _procs_using(path, snapshot)
             if not _profile_orphaned(path, procs):
                 continue
             _terminate_pids([pid for pid, _ppid in procs])
@@ -527,9 +543,12 @@ def _port_open(host: str, port: int, timeout: float = 0.5) -> bool:
         return False
 
 
-def _wait_for_port(host: str, port: int, timeout: float = 10.0) -> bool:
+def _wait_for_port(host: str, port: int, timeout: float = 10.0,
+                   proc=None) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return False          # the process we are waiting on is gone
         if _port_open(host, port):
             return True
         time.sleep(0.1)
@@ -1067,30 +1086,30 @@ class BrowserSession:
                     '[role="textbox"]', '[onclick]', '[contenteditable]',
                     'summary', 'label[for]',
                 ];
-                const seen = new Set();
-                const elements = [];
-                for (const sel of selectors) {
-                    for (const el of document.querySelectorAll(sel)) {
-                        if (seen.has(el)) continue;
-                        const rect = el.getBoundingClientRect();
-                        if (rect.width === 0 || rect.height === 0) continue;
-                        const style = window.getComputedStyle(el);
-                        if (style.display === 'none' || style.visibility === 'hidden') continue;
-                        if (style.opacity === '0') continue;
-                        seen.add(el);
-                        elements.push(el);
-                    }
-                }
-                elements.sort((a, b) => {
-                    const ra = a.getBoundingClientRect();
-                    const rb = b.getBoundingClientRect();
-                    return (ra.top - rb.top) || (ra.left - rb.left);
-                });
-                const refs = [];
-                elements.forEach((el, i) => {
-                    const ref = i + 1;
-                    el.setAttribute('data-laintas-ref', String(ref));
+                // One query with the joined selector list (the result is
+                // already duplicate-free and in document order), one rect
+                // measurement per element, and every attribute write batched
+                // after all reads: interleaving setAttribute with
+                // getBoundingClientRect used to force a synchronous layout
+                // per element.
+                const measured = [];
+                for (const el of document.querySelectorAll(selectors.join(','))) {
                     const rect = el.getBoundingClientRect();
+                    if (rect.width === 0 || rect.height === 0) continue;
+                    const style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden') continue;
+                    if (style.opacity === '0') continue;
+                    measured.push({el: el, rect: rect});
+                }
+                measured.sort((a, b) =>
+                    (a.rect.top - b.rect.top) || (a.rect.left - b.rect.left));
+                const refs = [];
+                const writes = [];
+                measured.forEach((m, i) => {
+                    const el = m.el;
+                    const rect = m.rect;
+                    const ref = i + 1;
+                    writes.push([el, String(ref)]);
                     refs.push({
                         ref: ref,
                         tag: el.tagName.toLowerCase(),
@@ -1109,6 +1128,9 @@ class BrowserSession:
                         h: Math.round(rect.height),
                     });
                 });
+                for (const [el, ref] of writes) {
+                    el.setAttribute('data-laintas-ref', ref);
+                }
                 return refs;
             }
         """))
@@ -1513,39 +1535,51 @@ class BrowserSession:
         #
         # Must be listening before Chrome starts — Chrome resolves its proxy at
         # launch and a refused connection surfaces as an unhelpful page error.
-        if self.proxy and self.proxy_credentials:
-            self._relay = ProxyAuthRelay(self.proxy, self.proxy_credentials)
-            self._relay.start()
+        try:
+            if self.proxy and self.proxy_credentials:
+                self._relay = ProxyAuthRelay(self.proxy, self.proxy_credentials)
+                self._relay.start()
 
-        self._start_xvfb()
-        # Chrome needs the display up to attach; Xvfb is -nolisten tcp so we
-        # poll the lock file + unix socket, not a TCP port.
-        if not _wait_for_xserver(self.display_n, timeout=5):
-            raise RuntimeError(f"Xvfb :{self.display_n} did not start "
-                               f"(see {self._log('xvfb')})")
-        self._start_chrome()
-        if not _wait_for_port("127.0.0.1", self.cdp_port, timeout=15):
-            # Sandboxed launch can die at boot on hosts that block unprivileged
-            # user namespaces (Ubuntu 24's apparmor_restrict_unprivileged_userns=1
-            # → FATAL in sandbox/linux/services/credentials.cc). Retry once
-            # without the sandbox — still as the dropped user, Site Isolation on.
-            try:
-                if self._chrome is not None:
-                    self._chrome.kill()
-                    try:
-                        self._chrome.wait(timeout=2)
-                    except subprocess.TimeoutExpired:
-                        pass
-            except OSError:
-                pass
-            self._start_chrome(no_sandbox=True)
-            if not _wait_for_port("127.0.0.1", self.cdp_port, timeout=15):
-                raise RuntimeError(f"Chrome CDP port {self.cdp_port} did not open "
-                                   f"(see {self._log('chrome')})")
-        self._start_x11vnc()
-        if not _wait_for_rfb("127.0.0.1", self.rfb_port, timeout=15):
-            raise RuntimeError(f"x11vnc on RFB port {self.rfb_port} never sent its "
-                               f"banner (see {self._log('x11vnc')})")
+            self._start_xvfb()
+            # Chrome needs the display up to attach; Xvfb is -nolisten tcp so we
+            # poll the lock file + unix socket, not a TCP port.
+            if not _wait_for_xserver(self.display_n, timeout=5):
+                raise RuntimeError(f"Xvfb :{self.display_n} did not start "
+                                   f"(see {self._log('xvfb')})")
+            # x11vnc only needs the display, so start it now and let it come up
+            # while Chrome boots; the RFB banner is still awaited below, after
+            # Chrome, so start() returns only when both are ready.
+            self._start_x11vnc()
+            self._start_chrome()
+            if not _wait_for_port("127.0.0.1", self.cdp_port, timeout=15,
+                                  proc=self._chrome):
+                # Sandboxed launch can die at boot on hosts that block unprivileged
+                # user namespaces (Ubuntu 24's apparmor_restrict_unprivileged_userns=1
+                # → FATAL in sandbox/linux/services/credentials.cc). Retry once
+                # without the sandbox — still as the dropped user, Site Isolation on.
+                try:
+                    if self._chrome is not None:
+                        try:
+                            os.killpg(self._chrome.pid, signal.SIGKILL)
+                        except OSError:
+                            self._chrome.kill()
+                        try:
+                            self._chrome.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            pass
+                except OSError:
+                    pass
+                self._start_chrome(no_sandbox=True)
+                if not _wait_for_port("127.0.0.1", self.cdp_port, timeout=15,
+                                      proc=self._chrome):
+                    raise RuntimeError(f"Chrome CDP port {self.cdp_port} did not open "
+                                       f"(see {self._log('chrome')})")
+            if not _wait_for_rfb("127.0.0.1", self.rfb_port, timeout=15):
+                raise RuntimeError(f"x11vnc on RFB port {self.rfb_port} never sent its "
+                                   f"banner (see {self._log('x11vnc')})")
+        except Exception:
+            self._close_host_stack()
+            raise
 
         # The screen is now served by x11vnc on 127.0.0.1:rfb_port; the live
         # view attaches to it peer-to-peer when a viewer asks (the kernel's
@@ -1639,11 +1673,20 @@ class BrowserSession:
         for proc in (self._x11vnc, self._chrome, self._xvfb):
             if proc is not None and proc.poll() is None:
                 try:
-                    proc.terminate()
+                    # Each daemon runs in its own session (start_new_session=True);
+                    # signalling the process group cleans up Chrome's renderer and
+                    # zygote descendants instead of orphaning them.
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except OSError:
+                        proc.terminate()
                     try:
                         proc.wait(timeout=3)
                     except subprocess.TimeoutExpired:
-                        proc.kill()
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
                         try:
                             proc.wait(timeout=2)
                         except subprocess.TimeoutExpired:
@@ -1677,11 +1720,12 @@ class BrowserSession:
         screen = f"{self.width}x{self.height}x24"
         cmd = ["Xvfb", f":{self.display_n}", "-screen", "0", screen,
                "-nolisten", "tcp", "-ac"]
-        self._xvfb = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL,
-            stderr=open(self._log("xvfb"), "wb"),
-            start_new_session=True,
-        )
+        with open(self._log("xvfb"), "wb") as log_fh:
+            self._xvfb = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+                start_new_session=True,
+            )
 
     def _start_chrome(self, no_sandbox: bool = False) -> None:
         chrome = find_chrome()
@@ -1787,11 +1831,12 @@ class BrowserSession:
         # page, so there is no unwatched window to miss it in.
         args.append("about:blank")
 
-        self._chrome = subprocess.Popen(
-            args, stdout=subprocess.DEVNULL,
-            stderr=open(self._log("chrome"), "wb"),
-            env=run_env, start_new_session=True, preexec_fn=preexec,
-        )
+        with open(self._log("chrome"), "wb") as log_fh:
+            self._chrome = subprocess.Popen(
+                args, stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+                env=run_env, start_new_session=True, preexec_fn=preexec,
+            )
 
     def _start_x11vnc(self) -> None:
         cmd = [
@@ -1805,11 +1850,12 @@ class BrowserSession:
             "-cursor", "arrow",
             "-quiet",
         ]
-        self._x11vnc = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL,
-            stderr=open(self._log("x11vnc"), "wb"),
-            start_new_session=True,
-        )
+        with open(self._log("x11vnc"), "wb") as log_fh:
+            self._x11vnc = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL,
+                stderr=log_fh,
+                start_new_session=True,
+            )
 
     def info(self, name: str) -> BrowserSessionInfo:
         return BrowserSessionInfo(

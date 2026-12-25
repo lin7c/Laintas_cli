@@ -177,6 +177,16 @@ def contrast_ratio(first: str, second: str) -> float:
     return (high + 0.05) / (low + 0.05)
 
 
+#: Built palettes, keyed by (mode, custom file path, custom file mtime).
+#: ``color()`` is called per style per render, and rebuilding meant a
+#: ``stat()`` plus up to 28 brightness scalings for every single lookup.
+#: The custom file's mtime is part of the key, so a /theme edit (which
+#: rewrites the file, and whose save path also resets the load cache)
+#: invalidates naturally. Callers get a copy, so nobody can mutate the
+#: cached palette.
+_palette_cache: dict = {}
+
+
 def palette(mode: str | None = None) -> dict:
     """The full role palette for a mode, with user overrides applied.
 
@@ -185,8 +195,13 @@ def palette(mode: str | None = None) -> dict:
     user picked in the TUI.
     """
     mode = mode or _active
+    custom = load_custom()
+    key = (mode, _custom_cache.get("path"), _custom_cache.get("mtime"))
+    cached = _palette_cache.get(key)
+    if cached is not None:
+        return dict(cached)
     base = PALETTES.get(mode, PALETTES["dark"])
-    entry = load_custom().get(mode) or {}
+    entry = custom.get(mode) or {}
     factor = entry.get("global", 1.0)
     out = {}
     for role, value in base.items():
@@ -196,7 +211,9 @@ def palette(mode: str | None = None) -> dict:
     for role, value in (entry.get("roles") or {}).items():
         if role in out:
             out[role] = value
-    return out
+    _palette_cache.clear()
+    _palette_cache[key] = out
+    return dict(out)
 
 # Standard ANSI color number -> palette role. None means "terminal default".
 _ANSI_ROLES = {
@@ -341,6 +358,11 @@ def detect_background(*, refresh: bool = False, query=_query_terminal) -> str | 
     return _detected
 
 
+def _no_color_requested() -> bool:
+    """Honour the standard NO_COLOR convention (non-empty disables colour)."""
+    return bool(os.environ.get("NO_COLOR"))
+
+
 def resolve(name: str | None, *, refresh: bool = False) -> str:
     """Turn a theme setting into the mode to render: dark, light or mono."""
     normalized = str(name or "auto").strip().lower()
@@ -348,6 +370,8 @@ def resolve(name: str | None, *, refresh: bool = False) -> str:
         return normalized
     if normalized != "auto":
         raise ValueError("theme expects auto, dark, light, or mono")
+    if _no_color_requested():
+        return "mono"
     return detect_background(refresh=refresh) or "dark"
 
 
@@ -356,6 +380,8 @@ def resolve_quietly(name: str | None) -> str:
     normalized = str(name or "auto").strip().lower()
     if normalized in ("dark", "light", "mono"):
         return normalized
+    if _no_color_requested():
+        return "mono"
     return _detected or (_active if _active != "mono" else "dark")
 
 
