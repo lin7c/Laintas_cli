@@ -189,94 +189,22 @@ class PolicyDecision:
 # ── Module-level cache ────────────────────────────────────────────────────
 _config: dict | None = None
 _config_mtime: float = 0.0
-# Version of the organisation policy baked into the cached config. -1 means
-# "not yet resolved", which is distinct from 0 ("resolved: no org policy").
-_config_org_version: int = -1
-
-
-# ── Organisation policy contributors ─────────────────────────────────────
-#
-# Something outside this module — such as an installed policy extension —
-# may tighten the local policy. It registers here rather than assigning to a
-# module global, for two reasons learned the hard way:
-#
-#   1. A single assignable slot silently loses whichever contributor loaded
-#      first. Extensions are plural by design; the tool registry already solved
-#      this with source tags and `unregister_source`, and this is the same shape.
-#   2. A contributor must also report its *version*, because that version is
-#      part of the config cache key. When only the merge function was wired, a
-#      newly published organisation policy did not invalidate anything and took
-#      effect on the next unrelated edit of the member's own config — which is
-#      exactly what the cache key was introduced to prevent.
-#
-# Contract: `apply_fn(cfg) -> cfg` may only make the policy stricter, and
-# `version_fn() -> int` must increase whenever `apply_fn` would produce a
-# different result.
-_org_contributors: "dict[str, tuple]" = {}
-
-
-def register_policy_contributor(source: str, apply_fn, version_fn=None) -> None:
-    """Register (or replace) an organisation policy contributor."""
-    if not callable(apply_fn):
-        raise TypeError("apply_fn must be callable")
-    _org_contributors[str(source)] = (apply_fn, version_fn)
-    reload_config()
-
-
-def unregister_policy_contributor(source: str) -> bool:
-    """Remove a contributor and drop its rules from the active config."""
-    removed = _org_contributors.pop(str(source), None) is not None
-    if removed:
-        reload_config()
-    return removed
-
-
-def policy_contributors() -> list[str]:
-    return sorted(_org_contributors)
-
-
-def _current_org_version() -> int:
-    """Combined version of every contributor; 0 when there are none.
-
-    Summed rather than maxed so that two contributors moving in opposite
-    directions still change the total — the number only has to differ, and a max
-    would hide one contributor rolling back while another moved forward.
-    """
-    total = 0
-    for _apply, version_fn in _org_contributors.values():
-        if version_fn is None:
-            continue
-        try:
-            total += int(version_fn() or 0)
-        except Exception:
-            # A contributor that cannot report its version must not take the
-            # policy engine down with it; treat it as "unknown, assume changed".
-            total += 1
-    return total
-
 
 _audit_lock = threading.Lock()
 _config_lock = threading.Lock()
 def _load_config(force: bool = False) -> dict:
     """Load policy config from disk, with mtime caching. Auto-creates defaults."""
-    global _config, _config_mtime, _config_org_version
-
-    org_version = _current_org_version()
+    global _config, _config_mtime
 
     with _config_lock:
         if not force and CONFIG_PATH.exists():
             try:
                 mtime = CONFIG_PATH.stat().st_mtime
-                # An org policy change must invalidate the cache even when the
-                # local file is untouched — otherwise a tightened company policy
-                # would not take effect until the member edited their own config.
-                if (_config is not None and mtime == _config_mtime
-                        and org_version == _config_org_version):
+                if _config is not None and mtime == _config_mtime:
                     return _config
                 _config_mtime = mtime
             except OSError:
                 pass
-        _config_org_version = org_version
 
         if not CONFIG_PATH.exists():
             _write_default_config()
@@ -284,7 +212,7 @@ def _load_config(force: bool = False) -> dict:
         if not paths.ensure_private_file(CONFIG_PATH):
             fallback = dict(_DEFAULT_CONFIG)
             fallback["mode"] = "enforce"
-            _config = _apply_org_policy(fallback)
+            _config = fallback
             return _config
 
         try:
@@ -300,7 +228,7 @@ def _load_config(force: bool = False) -> dict:
                 cfg["allowedRoots"] = _default_allowed_roots()
             # Migrate old configs: move rules that changed category
             cfg = _migrate_config(cfg)
-            _config = _apply_org_policy(cfg)
+            _config = cfg
             if CONFIG_PATH.exists():
                 _config_mtime = CONFIG_PATH.stat().st_mtime
         except (OSError, json.JSONDecodeError) as e:
@@ -351,24 +279,6 @@ def _command_variants(command: str, analysis=None) -> tuple:
         # A parser failure must not open a hole: fall back to the raw string,
         # which is exactly the pre-existing behaviour.
         return [command], set()
-
-
-def _apply_org_policy(cfg: dict) -> dict:
-    """Run every registered contributor over the local config.
-
-    Order is by source name so the result does not depend on load order. A
-    contributor that raises is skipped rather than allowed to blank the policy:
-    losing one organisation's rules is bad, losing all of them is worse.
-    """
-    for source in sorted(_org_contributors):
-        apply_fn, _version_fn = _org_contributors[source]
-        try:
-            result = apply_fn(cfg)
-        except Exception:
-            continue
-        if isinstance(result, dict):
-            cfg = result
-    return cfg
 
 
 def _default_allowed_roots() -> list:
@@ -583,15 +493,12 @@ def _compile_rules(patterns: list) -> list[re.Pattern]:
 
 # Cache compiled rules keyed by (rule_type, config_mtime) to avoid
 # recompiling regexes on every evaluate() call.
-_compiled_cache: dict[tuple[str, float, int], list[re.Pattern]] = {}
+_compiled_cache: dict[tuple[str, float, tuple], list[re.Pattern]] = {}
 
 
 def _get_compiled_rules(key: str, cfg: dict) -> list[re.Pattern]:
     """Return compiled rules for `key`, cached by config mtime."""
-    # Org policy contributes rules, so its version belongs in the cache key —
-    # otherwise a tightened company policy would keep hitting stale compiles.
-    cache_key = (key, _config_mtime, _config_org_version,
-                 tuple(cfg.get(key, []) or ()))
+    cache_key = (key, _config_mtime, tuple(cfg.get(key, []) or ()))
     cached = _compiled_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -599,8 +506,7 @@ def _get_compiled_rules(key: str, cfg: dict) -> list[re.Pattern]:
     _compiled_cache[cache_key] = compiled
     # Prune stale entries to prevent unbounded growth across config reloads.
     if len(_compiled_cache) > 20:
-        stale = [k for k in _compiled_cache
-                 if k[1] != _config_mtime or k[2] != _config_org_version]
+        stale = [k for k in _compiled_cache if k[1] != _config_mtime]
         for k in stale:
             del _compiled_cache[k]
     return compiled
@@ -610,17 +516,16 @@ def _get_compiled_rules(key: str, cfg: dict) -> list[re.Pattern]:
 # defaults before matching (denyFileWrite, the browser deny lists).
 # evaluate_file_write() and evaluate_browser_action() used to rebuild the
 # merged list and run uncompiled re.search with it on every call.
-_merged_compiled_cache: dict[tuple[str, float, int], list[re.Pattern]] = {}
+_merged_compiled_cache: dict[tuple[str, float, tuple], list[re.Pattern]] = {}
 
 
 def _get_compiled_merged_rules(key: str, cfg: dict) -> list[re.Pattern]:
     """Compiled ``cfg[key]`` + ``_DEFAULT_CONFIG[key]`` patterns, deduped."""
     # The cfg fingerprint belongs in the key: callers may hand in a config
-    # that did not come from the file the mtime/org version describe (tests
-    # patch _load_config; org merges build one in memory). Keying only on
-    # the file globals would serve the previous caller's rules to the next.
-    cache_key = (key, _config_mtime, _config_org_version,
-                 tuple(cfg.get(key, []) or ()))
+    # that did not come from the file the mtime describes (e.g. tests patching
+    # _load_config). Keying only on the file globals would serve the previous
+    # caller's rules to the next.
+    cache_key = (key, _config_mtime, tuple(cfg.get(key, []) or ()))
     cached = _merged_compiled_cache.get(cache_key)
     if cached is not None:
         return cached
@@ -629,8 +534,7 @@ def _get_compiled_merged_rules(key: str, cfg: dict) -> list[re.Pattern]:
     compiled = _compile_rules(patterns)
     _merged_compiled_cache[cache_key] = compiled
     if len(_merged_compiled_cache) > 20:
-        stale = [k for k in _merged_compiled_cache
-                 if k[1] != _config_mtime or k[2] != _config_org_version]
+        stale = [k for k in _merged_compiled_cache if k[1] != _config_mtime]
         for k in stale:
             del _merged_compiled_cache[k]
     return compiled
@@ -2108,27 +2012,13 @@ def set_mode(mode: str) -> tuple[bool, str]:
     """Set the policy mode and persist to disk.
 
     Returns (ok, message). mode must be one of: audit, enforce, disabled.
-
-    S5 (bughunt): two rules here.
-      1. The file written back is the RAW LOCAL config. _load_config()
-         returns the org-merged view; persisting that froze the
-         organisation's rules into the user's local file, so an org
-         policy update later looked unchanged (and the local file
-         betrayed where it came from).
-      2. A request that weakens the effective mode below what the org
-         policy enforces is refused — org policy is a floor, not a
-         suggestion the local file can vote away.
     """
     mode = (mode or "").strip().lower()
     valid = {"audit", "enforce", "disabled"}
     if mode not in valid:
         return False, f"Invalid mode '{mode}'. Valid: {', '.join(sorted(valid))}"
-    strength = {"disabled": 0, "audit": 1, "enforce": 2}
-    cfg = _load_config(force=True)          # effective (org-merged) view
+    cfg = _load_config(force=True)
     old = cfg.get("mode", "audit")
-    # Raw local config, exactly what the file holds. When it cannot be read,
-    # start from the shipped defaults (as _load_config does) — never from the
-    # merged view, which would freeze org rules into the local file.
     local = None
     try:
         if CONFIG_PATH.exists():
@@ -2141,15 +2031,6 @@ def set_mode(mode: str) -> tuple[bool, str]:
     if local is None:
         local = dict(_DEFAULT_CONFIG)
         local["allowedRoots"] = _default_allowed_roots()
-    # Org floor: apply org policy over the proposed mode; if it lifts the
-    # mode stricter than requested, the request is a weakening attempt.
-    probe = dict(local)
-    probe["mode"] = mode
-    effective = _apply_org_policy(dict(probe)).get("mode", mode)
-    if strength.get(effective, 0) > strength.get(mode, 0):
-        return False, (f"Cannot set mode '{mode}': organisation policy "
-                       f"enforces '{effective}'. Org policy is a floor, "
-                       f"not a default.")
     local["mode"] = mode
     cfg = local
     tmp = CONFIG_PATH.with_suffix(".tmp")
@@ -2166,14 +2047,9 @@ def set_mode(mode: str) -> tuple[bool, str]:
         except OSError:
             pass
         return False, f"Failed to write config: {e}"
-    # Update cache so subsequent evaluate() calls see the new mode immediately.
-    # The cache holds the EFFECTIVE config: the file is local-only, but every
-    # evaluate() must still see the org rules. Caching the raw local dict here
-    # (with a matching mtime) silently dropped org policy until the next edit.
-    global _config, _config_mtime, _config_org_version
+    global _config, _config_mtime
     with _config_lock:
-        _config = _apply_org_policy(dict(cfg))
-        _config_org_version = _current_org_version()
+        _config = dict(cfg)
         try:
             _config_mtime = CONFIG_PATH.stat().st_mtime
         except OSError:

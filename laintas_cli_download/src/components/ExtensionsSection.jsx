@@ -7,7 +7,7 @@ import './PluginMarket.css';
 
 const COPY = {
   zh: {
-    summaries: { 'ai-pow': '记录 Git 提交的工作过程与验证日志。', blindpick: '比较两个模型的任务结果，选择后应用。', canvas: '在终端查看和编辑 Excalidraw 白板。', swebench: '生成 SWE-bench 预测结果。', whatsapp: '通过 WhatsApp 提交任务并接收执行结果。' },
+    summaries: { 'ai-acc': '用当前会话模型为代码库生成外部 AI 注释阅读站，不改动源码。', 'ai-pow': '记录 Git 提交的工作过程与验证日志。', canvas: '在终端查看和编辑 Excalidraw 白板。', project: '维护项目注册表与依赖图，可扫描磁盘草拟关系。', ssh: '结合 /vault 密码库连接已保存主机，进入远程 CLI、子终端或 Shell。', whatsapp: '通过 WhatsApp 提交任务并接收执行结果。' },
     title: '插件市场', all: '全部', official: '官方', community: '社区',
     search: '搜索插件、作者或功能', refresh: '刷新', loading: '正在加载…',
     errorOfficial: '官方目录暂不可用。', errorCommunity: '社区目录暂不可用。',
@@ -41,7 +41,7 @@ const COPY = {
     reload: 'Try again',
   },
 es: {
-    summaries: { 'ai-pow': 'Registra el proceso de trabajo y los registros de verificación de los commits de Git.', blindpick: 'Compara los resultados de dos modelos y aplica el elegido.', canvas: 'Ver y editar pizarras Excalidraw en la terminal.', swebench: 'Genera resultados de predicción de SWE-bench.', whatsapp: 'Envía tareas por WhatsApp y recibe los resultados.' },
+    summaries: { 'ai-acc': 'Genera anotaciones externas de IA para un código base y un sitio estático de lectura sin modificar los archivos fuente.', 'ai-pow': 'Registra el proceso de trabajo y los registros de verificación de los commits de Git.', canvas: 'Ver y editar pizarras Excalidraw en la terminal.', project: 'Registro de proyectos y grafo de dependencias con escaneo de directorios.', ssh: 'Conecta a hosts guardados usando /vault para entrar al CLI remoto, adjuntarlo o abrir un shell.', whatsapp: 'Envía tareas por WhatsApp y recibe los resultados.' },
     title: 'Mercado de plugins', all: 'Todo', official: 'Oficial', community: 'Comunidad',
     search: 'Buscar plugins, autores o funciones', refresh: 'Actualizar', loading: 'Cargando…',
     errorOfficial: 'Directorio oficial no disponible.', errorCommunity: 'Directorio de la comunidad no disponible.',
@@ -58,7 +58,7 @@ es: {
     reload: 'Intentar de nuevo',
   },
   ja: {
-    summaries: { 'ai-pow': 'Gitコミットの作業過程と検証ログを記録します。', blindpick: '2つのモデルのタスク結果を比較し、選んだ方を適用します。', canvas: 'ターミナルでExcalidrawホワイトボードを表示・編集します。', swebench: 'SWE-benchの予測結果を生成します。', whatsapp: 'WhatsApp経由でタスクを送り、実行結果を受け取ります。' },
+    summaries: { 'ai-acc': 'ソースファイルを変更せずにコードベースの外部AI注釈リーダーサイトを生成します。', 'ai-pow': 'Gitコミットの作業過程と検証ログを記録します。', canvas: 'ターミナルでExcalidrawホワイトボードを表示・編集します。', project: 'プロジェクト登録と依存関係グラフを管理し、ディスクから自動検出します。', ssh: '/vault のパスワードで保存済みホストへ接続し、リモート CLI・子ターミナル・シェルを開きます。', whatsapp: 'WhatsApp経由でタスクを送り、実行結果を受け取ります。' },
     title: 'プラグインマーケット', all: 'すべて', official: '公式', community: 'コミュニティ',
     search: 'プラグイン、作者、機能を検索', refresh: '更新', loading: '読み込み中…',
     errorOfficial: '公式ディレクトリは利用できません。', errorCommunity: 'コミュニティディレクトリは利用できません。',
@@ -75,7 +75,7 @@ es: {
     reload: '再試行',
   },
   fr: {
-    summaries: { 'ai-pow': 'Enregistre le processus de travail et les journaux de vérification des commits Git.', blindpick: 'Compare les résultats de deux modèles et applique celui choisi.', canvas: 'Affichez et modifiez des tableaux Excalidraw dans le terminal.', swebench: 'Génère des résultats de prédiction SWE-bench.', whatsapp: 'Envoyez des tâches via WhatsApp et recevez les résultats.' },
+    summaries: { 'ai-acc': 'Génère des annotations IA externes pour une base de code sous forme de site lecteur statique sans toucher aux sources.', 'ai-pow': 'Enregistre le processus de travail et les journaux de vérification des commits Git.', canvas: 'Affichez et modifiez des tableaux Excalidraw dans le terminal.', project: 'Registre de projets et graphe de dépendances avec analyse de répertoires.', ssh: 'Connecte aux hôtes enregistrés via /vault pour ouvrir la CLI distante, un terminal enfant ou un shell.', whatsapp: 'Envoyez des tâches via WhatsApp et recevez les résultats.' },
     title: 'Marché de plugins', all: 'Tout', official: 'Officiel', community: 'Communauté',
     search: 'Rechercher des plugins, auteurs ou fonctions', refresh: 'Actualiser', loading: 'Chargement…',
     errorOfficial: 'Répertoire officiel indisponible.', errorCommunity: 'Répertoire communautaire indisponible.',
@@ -92,7 +92,7 @@ es: {
     reload: 'Réessayer',
   },
   de: {
-    summaries: { 'ai-pow': 'Zeichnet den Arbeitsprozess und die Verifizierungsprotokolle von Git-Commits auf.', blindpick: 'Vergleicht Aufgabenergebnisse zweier Modelle und wendet das gewählte an.', canvas: 'Excalidraw-Whiteboards im Terminal ansehen und bearbeiten.', swebench: 'Erzeugt SWE-bench-Vorhersageergebnisse.', whatsapp: 'Aufgaben über WhatsApp einreichen und Ausführungsergebnisse erhalten.' },
+    summaries: { 'ai-acc': 'Erzeugt externe KI-Annotationen für eine Codebasis als statische Leseseite, ohne Quelldateien zu verändern.', 'ai-pow': 'Zeichnet den Arbeitsprozess und die Verifizierungsprotokolle von Git-Commits auf.', canvas: 'Excalidraw-Whiteboards im Terminal ansehen und bearbeiten.', project: 'Projektverzeichnis und Abhängigkeitsgraph mit Verzeichnis-Scanner.', ssh: 'Verbindet gespeicherte Hosts mit /vault für Remote-CLI, Unterterminal oder Shell.', whatsapp: 'Aufgaben über WhatsApp einreichen und Ausführungsergebnisse erhalten.' },
     title: 'Plugin-Markt', all: 'Alle', official: 'Offiziell', community: 'Community',
     search: 'Plugins, Autoren oder Fähigkeiten suchen', refresh: 'Aktualisieren', loading: 'Wird geladen…',
     errorOfficial: 'Offizielles Verzeichnis nicht verfügbar.', errorCommunity: 'Community-Verzeichnis nicht verfügbar.',
@@ -115,8 +115,8 @@ function normalizeEntries(entries, source) {
   for (const entry of entries) {
     if (!entry || typeof entry.id !== 'string' || typeof entry.version !== 'string'
       || !(source === 'official' ? /^laintas\/[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/ : /^@[a-z0-9][a-z0-9-]{1,38}[a-z0-9]\/[a-z0-9][a-z0-9-]{0,62}[a-z0-9]$/).test(entry.id)) continue;
-    // Issues was retired on 2026-12-07; never list its extension again.
-    if (source === 'official' && entry.id.split('/')[1] === 'issues') continue;
+    // Retired official extensions; never list them again.
+    if (source === 'official' && ['issues', 'swebench', 'blindpick'].includes(entry.id.split('/')[1])) continue;
     const name = source === 'official' ? entry.name || entry.id.split('/')[1] : entry.manifest?.displayName || entry.slug || entry.id.split('/')[1];
     const description = source === 'official' ? entry.description || '' : entry.manifest?.summary || entry.manifest?.description || '';
     if (typeof name !== 'string' || !name.trim() || typeof description !== 'string') continue;

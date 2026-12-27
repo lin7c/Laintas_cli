@@ -79,32 +79,48 @@ def iter_wrapped_fragments(fragments, width):
 
 
 def themed_style(base):
-    """Map a full-screen style to the active terminal theme without probing."""
+    """Map a full-screen style to the active terminal theme without probing.
+
+    Translates dark-base hex tokens through ``terminal_theme.palette(mode)``
+    for both dark and light modes, so user customizations saved in ``/theme``
+    apply to ResourceBrowser screens (/tools, /web, /app, /extensions, /debug)
+    as well as light/mono terminals.
+    """
     from prompt_toolkit.styles import Style
     import terminal_theme
     mode = "mono" if "NO_COLOR" in os.environ else terminal_theme.active()
-    if mode == "dark":
-        return base
-    colors = {
-        "#0d1117": "#ffffff", "#161b22": "#f6f8fa", "#21262d": "#d0d7de",
-        "#e6edf3": "#24292f", "#f0f6fc": "#24292f", "#c9d1d9": "#24292f",
-        "#8b949e": "#57606a", "#6b7d6b": "#57606a", "#30363d": "#8c959f",
-        "#6e7681": "#57606a",
-        "#31533a": "#8c959f", "#5b6b7e": "#57606a", "#3f4a56": "#57606a",
-        "#4ade80": "#176f2c", "#3fb950": "#176f2c", "#2ea043": "#176f2c",
-        "#a78bfa": "#6e40a8", "#d2a8ff": "#6e40a8", "#e3b341": "#8a5a00",
-        "#fbbf24": "#8a5a00", "#60a5fa": "#0969da",
-        "#f85149": "#cf222e", "#ff7b72": "#cf222e", "#102619": "#dafbe1",
-        "#2d1518": "#ffebe9", "#3b275f": "#e8d9ff",
-    }
-    rules = []
-    for name, value in base.style_rules:
-        if mode == "mono":
+    if mode == "mono":
+        rules = []
+        for name, value in base.style_rules:
             value = re.sub(r"(?:bg:)?#[0-9a-fA-F]{6}", "", value)
             if name in {"selected", "list.selected", "search.match", "search.match.current"}:
                 value += " bold reverse"
-        else:
-            value = re.sub(r"#[0-9a-fA-F]{6}", lambda match: colors.get(match.group(), match.group()), value)
+            rules.append((name, value))
+        return Style(rules)
+    colors: dict[str, str] = {}
+    if mode == "light":
+        colors.update({
+            "#0d1117": "#ffffff", "#161b22": "#f6f8fa", "#21262d": "#d0d7de",
+            "#e6edf3": "#24292f", "#f0f6fc": "#24292f", "#c9d1d9": "#24292f",
+            "#8b949e": "#57606a", "#6b7d6b": "#57606a", "#30363d": "#8c959f",
+            "#6e7681": "#57606a",
+            "#31533a": "#8c959f", "#5b6b7e": "#57606a", "#3f4a56": "#57606a",
+            "#4ade80": "#176f2c", "#3fb950": "#176f2c", "#2ea043": "#176f2c",
+            "#a78bfa": "#6e40a8", "#d2a8ff": "#6e40a8", "#e3b341": "#8a5a00",
+            "#fbbf24": "#8a5a00", "#60a5fa": "#0969da",
+            "#f85149": "#cf222e", "#ff7b72": "#cf222e", "#102619": "#dafbe1",
+            "#2d1518": "#ffebe9", "#3b275f": "#e8d9ff",
+        })
+    colors.update(terminal_theme.hex_translation_table(mode))
+    if mode == "dark" and not any(k != v.lower() for k, v in colors.items()):
+        return base
+    rules = []
+    for name, value in base.style_rules:
+        value = re.sub(
+            r"#[0-9a-fA-F]{6}",
+            lambda match: colors.get(match.group().lower(), match.group()),
+            value,
+        )
         rules.append((name, value))
     return Style(rules)
 

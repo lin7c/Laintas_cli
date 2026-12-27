@@ -468,15 +468,16 @@ _MARKDOWN_THEMES: dict[str, dict[str, str]] = {
         "code": "", "code_block": "", "link": "",
         "bold": "", "italic": "", "quote": "",
     },
-    # Heading colors come from the role palette (accent_bright / error_strong
-    # of the dark column), so this preset follows /theme like everything else.
+    # Heading colors come from the role palette (accent_bright / accent_dim /
+    # error), and _load_markdown_palette refreshes them dynamically so edits
+    # made in /theme apply to green-red Markdown headings too.
     "green-red": {
         "h1": "bold " + terminal_theme.PALETTES["dark"]["accent_bright"],
-        "h2": "bold " + terminal_theme.PALETTES["dark"]["accent_bright"],
-        "h3": "bold " + terminal_theme.PALETTES["dark"]["error_strong"],
-        "h4": "bold " + terminal_theme.PALETTES["dark"]["error_strong"],
-        "h5": terminal_theme.PALETTES["dark"]["error_strong"],
-        "h6": terminal_theme.PALETTES["dark"]["error_strong"],
+        "h2": "bold " + terminal_theme.PALETTES["dark"]["accent_dim"],
+        "h3": "bold " + terminal_theme.PALETTES["dark"]["error"],
+        "h4": "bold " + terminal_theme.PALETTES["dark"]["error"],
+        "h5": terminal_theme.PALETTES["dark"]["error"],
+        "h6": terminal_theme.PALETTES["dark"]["error"],
         "code": "", "code_block": "", "link": "",
         "bold": "", "italic": "", "quote": "",
     },
@@ -514,6 +515,24 @@ def _load_markdown_palette(name: str) -> dict[str, str]:
     """
     base = dict(_MARKDOWN_THEMES["default"])
     normalized = str(name or "default").strip().lower()
+    if normalized == "green-red":
+        mode = terminal_theme.active()
+        if mode == "mono":
+            base.update({
+                "h1": "bold", "h2": "bold", "h3": "bold",
+                "h4": "bold", "h5": "", "h6": "",
+            })
+        else:
+            p = terminal_theme.palette(mode)
+            base.update({
+                "h1": "bold " + p["accent_bright"],
+                "h2": "bold " + p["accent_dim"],
+                "h3": "bold " + p["error"],
+                "h4": "bold " + p["error"],
+                "h5": p["error"],
+                "h6": p["error"],
+            })
+        return base
     if normalized in _MARKDOWN_THEMES:
         base.update(_MARKDOWN_THEMES[normalized])
         return base
@@ -824,21 +843,25 @@ def _apply_marquee(row_text: str, sel_idx: int,
 def _build_dialog_style() -> Style:
     """Use the same dark, light and monochrome choices as the REPL."""
     mode = _ui_theme_mode()
-    foreground, background, selection = {
-        "dark": ("#c9d1d9", "#161b22", "#21262d"),
-        "light": ("#24292f", "#f6f8fa", "#d0d7de"),
-        "mono": ("", "", ""),
-    }[mode]
+    if mode == "mono":
+        foreground = background = selection = selected_fg = ""
+    else:
+        p = terminal_theme.palette(mode)
+        foreground = p["menu_fg"]
+        background = p["plate_bg"]
+        selection = p["selected_bg"]
+        selected_fg = p["selected_fg"]
     return Style.from_dict({
-        "title": f"bold {foreground}",
-        "selected": (f"bold {foreground} bg:{selection}" if selection else "bold reverse"),
+        "title": f"bold {foreground}" if foreground else "bold",
+        "selected": (f"bold {selected_fg or foreground} bg:{selection}"
+                     if selection else "bold reverse"),
         "option": foreground,
         "muted": terminal_theme.color("muted", mode),
-        "search-label": f"bold {terminal_theme.color('muted', mode)}",
-        "search-input": f"{foreground} bg:{background}" if background else "",
+        "search-label": f"bold {terminal_theme.color('muted', mode)}".strip(),
+        "search-input": f"{foreground} bg:{background}".strip() if background else "",
         "auto-confirm": terminal_theme.color("warning", mode),
         "preview": foreground,
-        "preview-title": f"bold {terminal_theme.color('info', mode)}",
+        "preview-title": f"bold {terminal_theme.color('info', mode)}".strip(),
         "separator": terminal_theme.color("subtle", mode),
     })
 
@@ -5408,9 +5431,9 @@ class MetaCompleter(Completer):
                         seen.add(value)
                         yield self._completion(value, fragment, meta)
                 elif not spec:
-                    # Extension-registered commands (e.g. /org): query
+                    # Extension-registered commands (e.g. /ssh): query
                     # subcommand metadata from extension_runtime, supporting
-                    # multi-level paths like /org policy pub<TAB>.
+                    # multi-level paths like /project graph <TAB>.
                     try:
                         rt = extension_runtime.get_runtime()
                         words = partial.split()
@@ -5551,14 +5574,12 @@ def _build_prompt_style() -> Style:
         logo_red = ""
     else:
         p = terminal_theme.palette(mode)
-        path, muted, subtle, agent = p["menu_fg"], p["menu_meta"], p["chrome_subtle"], p["agent_ui"]
+        path, muted, subtle, agent = p["menu_fg"], p["menu_meta"], p["chrome_subtle"], p["agent"]
         accent = p["accent_dim"] if mode == "dark" else p["accent"]
         success = p["accent_bright"]
         warning = p["warning"] if mode == "dark" else p["warning_deep"]
         menu, selected = p["plate_bg"], p["selected_bg"]
-        # The logo's red has no other job in the chrome; it borrows the
-        # error_strong role so it still follows the palette's mode column.
-        logo_red = p["error_strong"]
+        logo_red = p["logo_accent"]
     menu_bg = f"bg:{menu}" if menu.startswith("#") else menu
     selected_bg = f"bg:{selected}" if selected.startswith("#") else selected
     return Style.from_dict({
@@ -8097,11 +8118,9 @@ def _model_supply_label(provider_id: str) -> str:
     """Collapse routing providers into the user-facing supply groups.
 
     Mirrors Helpwow's modelSupplyGroupId (AIChat.tsx): the person's own
-    keys hosted by Laintas (provider "my-keys") are "Activated", their own
-    Laintas Compute machines ("my-devices") are "Compute" and their
-    organisation's account ("org") is "Organization" and their Laintas
-    Issues presets ("issues") are "Issues" — none of those is third-party
-    supply.
+    keys hosted by Laintas (provider "my-keys") are "Activated", and their
+    own Laintas Compute machines ("my-devices") are "Compute" — neither is
+    third-party supply.
     """
     if provider_id in ("laintas", "laintas-model"):
         # Models Laintas deploys on rented compute (the gateway's own group).
@@ -8112,10 +8131,6 @@ def _model_supply_label(provider_id: str) -> str:
         return "Activated · Local"
     if provider_id == "my-devices":
         return "Compute"
-    if provider_id == "org":
-        return "Organization"
-    if provider_id == "issues":
-        return "Issues"
     return "Third-party Supply"
 
 
@@ -8344,9 +8359,6 @@ def _remember_model_capabilities(payload) -> None:
 # Model id -> billing tier ("T1"…) from the last catalogue fetch, so /model can
 # label the current model even when it was set by id without opening the picker.
 _MODEL_TIERS: dict[str, str] = {}
-# People-only Laintas Issues presets (capability ``issuesManual``): the picker
-# tags them; picked in a chat, the gateway replies with their publish link.
-_MODEL_MANUAL: set[str] = set()
 
 
 def _attach_model_tiers(models: list[dict], payload) -> None:
@@ -8361,10 +8373,6 @@ def _attach_model_tiers(models: list[dict], payload) -> None:
             tier = spec.get("tier") if isinstance(spec, dict) else None
             if tier:
                 _MODEL_TIERS[str(model_id)] = str(tier).strip().upper()
-            if isinstance(spec, dict) and spec.get("issuesManual"):
-                _MODEL_MANUAL.add(str(model_id))
-            else:
-                _MODEL_MANUAL.discard(str(model_id))
     for model in models:
         if not model.get("tier"):
             model["tier"] = _MODEL_TIERS.get(model.get("id", ""), "")
@@ -8473,8 +8481,6 @@ def show_model_selector(models: list[dict], current: str = "") -> Optional[dict]
         model_id = model.get("id", "")
         provider = model.get("supply") or model.get("description") or _model_supply_label(
             str(model.get("provider") or ""))
-        if model_id in _MODEL_MANUAL:
-            provider = f"{provider} · By people"
         mark = " *" if current and model_id == current else "  "
         tier = model.get("tier") or ""
         _rows.append((model_id, provider, mark, tier))
@@ -10973,8 +10979,6 @@ def _call_backend_stream_impl(
     # completion (no tool schemas, no core-tool guide) so the model just writes
     # the requested summary instead of trying to act.
     tool_name_map: dict = {}
-    if tools_enabled and messages is not None and get_runtime_config("use_message_thread"):
-        payload["issuesSync"] = {"version": 2}
     if not tools_enabled:
         payload["injectToolGuide"] = False
     else:
@@ -21063,14 +21067,27 @@ _TASK_CHECKLIST_THEME = Theme({
 
 @contextmanager
 def _beta_v1_colors():
-    """Render task checklists in the beta v1 palette on every terminal.
+    """Render task checklists in the classic beta v1 palette (following /theme overrides).
 
     Plain styles such as ``white`` render as written.
     """
-    if terminal_theme.active() == "mono":
+    mode = terminal_theme.active()
+    if mode == "mono":
         yield
         return
-    with terminal_theme.authored_styles(), console.use_theme(_TASK_CHECKLIST_THEME):
+    # Use the active palette when customized in /theme, otherwise the classic
+    # dark checklist colors so light/dark terminals keep the beta v1 look.
+    custom = terminal_theme.load_custom()
+    source_mode = mode if custom.get(mode) else "dark"
+    p = terminal_theme.palette(source_mode)
+    checklist_theme = Theme({
+        "agent": p["agent"],
+        "error": "bold " + p["error"],
+        "muted": p["menu_meta"],
+        "success": p["accent_bright"],
+        "warning": p["warning"],
+    }, inherit=False)
+    with terminal_theme.authored_styles(), console.use_theme(checklist_theme):
         yield
 
 
@@ -22304,8 +22321,19 @@ def _cmd_theme(parts: list) -> None:
         # (pipes, tests) fall back to printing the current setting.
         if sys.stdin.isatty() and sys.stdout.isatty():
             import theme_tui
+            current_setting = str(get_runtime_config("theme") or "auto")
+            if hasattr(theme_tui, "set_initial_theme_setting"):
+                theme_tui.set_initial_theme_setting(current_setting)
             if theme_tui.run_theme_tui():
-                setting = str(get_runtime_config("theme") or "auto")
+                saved_setting = (
+                    theme_tui.take_saved_theme_setting()
+                    if hasattr(theme_tui, "take_saved_theme_setting")
+                    else None
+                )
+                setting = saved_setting or current_setting
+                if saved_setting and saved_setting in terminal_theme.THEMES and saved_setting != current_setting:
+                    set_runtime_config("theme", saved_setting)
+                    terminal_preferences.set_ui_preference("theme", saved_setting)
                 _apply_ui_theme(setting, refresh=True)
                 _restore_typeahead()
                 if _prompt_session is not None:
@@ -23184,7 +23212,7 @@ def _attach_primary_runtime_view(agent, *, show_result: bool = True):
         _set_run_input_state("running")
         try:
             with _safe_status(
-                    f"[#3fb950]Thinking… {symbols.BULLET} primary runtime[/#3fb950]",
+                    f"[accent]Thinking… {symbols.BULLET} primary runtime[/accent]",
                     spinner="dots"):
                 while worker.is_alive():
                     worker.join(timeout=0.1)
@@ -29369,7 +29397,7 @@ def show_help(command: str = ""):
         command = "/" + command.lstrip("/").lower()
         spec = _find_command_spec(command)
         if spec is None:
-            # Extension-registered commands (e.g. /org) are not in
+            # Extension-registered commands (e.g. /ssh) are not in
             # COMMAND_SPECS; look them up via extension_runtime.
             try:
                 ext_desc = extension_runtime.get_runtime()\
@@ -29464,7 +29492,7 @@ def show_help(command: str = ""):
             rows.append((label, spec.description))
         _print_group(title, rows)
 
-    # Extension-registered commands (e.g. /org) are not in COMMAND_SPECS.
+    # Extension-registered commands (e.g. /ssh) are not in COMMAND_SPECS.
     # Show them in their own group so /help reflects everything the user can
     # actually run.
     try:
@@ -30983,23 +31011,37 @@ def _arrow_approval_prompt(title: str, body_lines: list[str],
     """
     from rich.markup import escape
 
+    _mode = terminal_theme.active()
+    _pal = terminal_theme.palette(_mode) if _mode != "mono" else {}
+
     def _line_markup(ln: str) -> str:
         esc = escape(ln)
+        if _mode == "mono":
+            return esc
         if ln.startswith("+") and not ln.startswith("+++"):
-            return f"[#9ece6a]{esc}[/#9ece6a]"
+            c = _pal["diff_add"]
+            return f"[{c}]{esc}[/{c}]"
         if ln.startswith("-") and not ln.startswith("---"):
-            return f"[#f7768e]{esc}[/#f7768e]"
+            c = _pal["diff_del"]
+            return f"[{c}]{esc}[/{c}]"
         if ln.startswith("@@"):
-            return f"[#7aa2f7]{esc}[/#7aa2f7]"
-        return f"[#c0c0c0]{esc}[/#c0c0c0]"
+            c = _pal["diff_hunk"]
+            return f"[{c}]{esc}[/{c}]"
+        c = _pal["menu_fg"]
+        return f"[{c}]{esc}[/{c}]"
 
     # Split "action — question" back into the action word for the header.
     _action = title.split(" — ")[0] if " — " in title else title
     _target = body_lines[0] if body_lines else ""
-    _header_color = "#f85149" if destructive else "#e3b341"
+    if _mode == "mono":
+        _hdr_open, _hdr_close = "[bold]", "[/bold]"
+    else:
+        _header_color = _pal["error"] if destructive else _pal["warning"]
+        _hdr_open = f"[bold {_header_color}]"
+        _hdr_close = f"[/bold {_header_color}]"
 
     console.print(
-        f"  [bold {_header_color}]{escape(_action)}[/bold {_header_color}]"
+        f"  {_hdr_open}{escape(_action)}{_hdr_close}"
         f"  {escape(_target)}", highlight=False)
     for ln in body_lines[1:]:
         if not ln.strip():
@@ -31138,7 +31180,11 @@ def _compact_parallel_approval_prompt(title: str, body: str, question: str, *,
 
     _cmd = body.split("\n", 1)[0]
     _agent_label = _requesting_agent_label()
-    _color = "#f85149" if destructive else "#e3b341"
+    _mode = terminal_theme.active()
+    _pal = terminal_theme.palette(_mode) if _mode != "mono" else {}
+    _color = ("" if _mode == "mono"
+              else (_pal["error"] if destructive else _pal["warning"]))
+    _body_color = "" if _mode == "mono" else _pal["menu_fg"]
     # Parentheses, not brackets: a literal "[y/a/n]" would be parsed by Rich
     # as an (unrecognized, zero-width) markup tag and silently vanish --
     # the exact same bracket-injection failure mode fixed earlier in the
@@ -31157,8 +31203,9 @@ def _compact_parallel_approval_prompt(title: str, body: str, question: str, *,
             _bg_reader_thread is not None and _bg_reader_thread.is_alive())
         _reader_was_running = _stop_bg_input_reader() and _reader_was_running
         try:
+            _hdr_tag = f"bold {_color}" if _color else "bold"
             console.print(
-                f"  [bold {_color}]⚠ {escape(_action)}[/bold {_color}] "
+                f"  [{_hdr_tag}]⚠ {escape(_action)}[/{_hdr_tag}] "
                 f"[agent]{escape(_agent_label)}[/agent]: "
                 f"[dim]{escape(_cmd_disp)}[/dim]  ({_opts})",
                 highlight=False)
@@ -31169,8 +31216,11 @@ def _compact_parallel_approval_prompt(title: str, body: str, question: str, *,
                 if _shown >= _PARALLEL_APPROVAL_BODY_LINES:
                     console.print("    [muted]…[/muted]", highlight=False)
                     break
-                console.print(f"    [#c0c0c0]{escape(_ln[:160])}[/#c0c0c0]",
-                              highlight=False)
+                if _body_color:
+                    console.print(f"    [{_body_color}]{escape(_ln[:160])}[/{_body_color}]",
+                                  highlight=False)
+                else:
+                    console.print(f"    {escape(_ln[:160])}", highlight=False)
                 _shown += 1
             try:
                 choice = _read_single_key_choice(
@@ -31376,11 +31426,18 @@ def _prompt_for_approval(title: str, body: str, question: str, *,
         # exception escape (which would surface to the model as a tool error
         # and silently drop the user's decision).
         from rich.markup import escape as _esc
+        _m = terminal_theme.active()
+        _warn_c = "" if _m == "mono" else terminal_theme.color("warning", _m)
+        _body_c = "" if _m == "mono" else terminal_theme.color("menu_fg", _m)
+        _wtag = f"bold {_warn_c}" if _warn_c else "bold"
         console.print(
-            f"  [bold #e3b341]{_esc(_action)}[/bold #e3b341]  "
+            f"  [{_wtag}]{_esc(_action)}[/{_wtag}]  "
             f"{_esc(body_lines[0]) if body_lines else ''}", highlight=False)
         for _ln in body_lines[1:]:
-            console.print(f"  [#c0c0c0]{_esc(_ln)}[/#c0c0c0]", highlight=False)
+            if _body_c:
+                console.print(f"  [{_body_c}]{_esc(_ln)}[/{_body_c}]", highlight=False)
+            else:
+                console.print(f"  {_esc(_ln)}", highlight=False)
         console.print(f"  [dim]{question}[/dim] "
                       + ("(y/a/n)" if allow_always else "(y/n)"))
         _key_choice = _read_single_key_choice(

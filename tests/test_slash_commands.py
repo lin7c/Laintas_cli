@@ -1197,8 +1197,8 @@ class SlashRegistryTests(unittest.TestCase):
                 ("custom-model", "custom-account", "Third-party Supply"),
                 ("hosted-model", "my-keys", "Activated"),
                 ("my/desk/qwen", "my-devices", "Compute"),
-                ("org-model", "org", "Organization"),
-                ("preset/claude", "issues", "Issues"),
+                ("org-model", "org", "Third-party Supply"),
+                ("preset/claude", "issues", "Third-party Supply"),
             ],
         )
         # A Laintas Issues preset reads as its name; the id is kept for routing.

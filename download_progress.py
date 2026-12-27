@@ -89,10 +89,28 @@ class DownloadMeter:
 
     @property
     def styles(self):
-        return {
-            "accent": ACCENT, "muted": MUTED, "track": TRACK,
-            "error": "#f85149", "foreground": "#c9d1d9", "value": "bold #e6edf3",
-        }
+        try:
+            import terminal_theme
+            mode = terminal_theme.active()
+            if mode == "mono":
+                return {
+                    "accent": "bold", "muted": "dim", "track": "dim",
+                    "error": "bold", "foreground": "", "value": "bold",
+                }
+            p = terminal_theme.palette(mode)
+            return {
+                "accent": p["accent"],
+                "muted": p["muted"],
+                "track": p["track"],
+                "error": p["error"],
+                "foreground": p["menu_fg"],
+                "value": f"bold {p['plate_fg']}",
+            }
+        except Exception:
+            return {
+                "accent": ACCENT, "muted": MUTED, "track": TRACK,
+                "error": "#f85149", "foreground": "#c9d1d9", "value": "bold #e6edf3",
+            }
 
     def header(self, width: int) -> Text:
         text = Text("  ↓ ", style=self.styles["accent"])

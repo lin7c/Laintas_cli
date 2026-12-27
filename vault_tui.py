@@ -157,17 +157,17 @@ def _theme_style() -> Style:
         })
     p = terminal_theme.palette(mode)
     is_light = (mode == "light")
-    bg_header = "#eef2f6" if is_light else "#161b22"
-    bg_sel = "#dbeafe" if is_light else "#1f3a5f"
-    bg_pill = "#e2e8f0" if is_light else "#21262d"
-    bg_secret = "#f1f5f9" if is_light else "#0d1117"
-    fg = p.get("body") or ("#1f2328" if is_light else "#e6edf3")
+    bg_header = p.get("plate_bg") or ("#eef2f6" if is_light else "#161b22")
+    bg_sel = p.get("selected_bg") or ("#dbeafe" if is_light else "#1f3a5f")
+    bg_pill = p.get("selected_bg") or ("#e2e8f0" if is_light else "#21262d")
+    bg_secret = p.get("tool_bg") or ("#f1f5f9" if is_light else "#0d1117")
+    fg = p.get("body") or p.get("plate_fg") or ("#1f2328" if is_light else "#e6edf3")
     muted = p.get("muted") or ("#57606a" if is_light else "#8b949e")
     accent = p.get("accent") or ("#0969da" if is_light else "#58a6ff")
-    ok = p.get("ok") or ("#1a7f37" if is_light else "#3fb950")
-    warn = p.get("warn") or ("#9a6700" if is_light else "#d29922")
+    ok = p.get("success") or ("#1a7f37" if is_light else "#3fb950")
+    warn = p.get("warning") or ("#9a6700" if is_light else "#d29922")
     err = p.get("error") or ("#cf222e" if is_light else "#f85149")
-    border = p.get("faint") or ("#d0d7de" if is_light else "#30363d")
+    border = p.get("rule") or p.get("faint") or ("#d0d7de" if is_light else "#30363d")
     return Style.from_dict({
         "header": f"bg:{bg_header} {fg}",
         "header.emblem": f"bg:{accent} #ffffff bold",

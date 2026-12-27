@@ -302,20 +302,19 @@ _LIGHT_HEX_EXTRA = {
 def _role_hex_table(target_mode: str) -> dict[str, str]:
     """dark base hex -> target-mode hex, for every role color.
 
-    Built from terminal_theme: the dark column of PALETTES supplies the
-    keys, palette(target_mode) (user overrides included) the values, so
-    both light translation and dark-mode user overrides reach this view
-    through the one role table. ``track`` is skipped: its dark value is
-    shared with ``faint``, and the faint (text-side) mapping is the safe
-    one for the keys that use it here.
+    Built from ``terminal_theme.hex_translation_table`` so both light
+    translation and dark-mode user overrides reach this view consistently,
+    with core UI roles taking precedence over specialized REPL-only roles.
     """
-    table: dict[str, str] = {}
-    target = terminal_theme.palette(target_mode)
-    for role, dark_hex in terminal_theme.PALETTES["dark"].items():
-        if dark_hex and role != "track":
-            table[dark_hex.lower()] = target[role]
+    table = terminal_theme.hex_translation_table(target_mode)
     if target_mode == "light":
-        table.update(_LIGHT_HEX_EXTRA)
+        # Non-role surface/tint extras apply only when no explicit role override
+        # replaced that hex.
+        merged = dict(_LIGHT_HEX_EXTRA)
+        merged.update(table)
+        # Preserve _LIGHT_HEX_EXTRA entries that have no dark role equivalent,
+        # while letting palette-translated role colors (and user overrides) win.
+        table = merged
     return table
 
 _HEX_RE = re.compile(r"#[0-9a-fA-F]{6}")

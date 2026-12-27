@@ -130,7 +130,7 @@ def _positional_arity(func: Callable) -> Optional[int]:
 #: Official extensions that ship inside the CLI and are installed by default
 #: (extension_manager.seed_bundled). Still extensions: listed, removable and
 #: disclosed like any other; removing one is remembered.
-BUNDLED_EXTENSIONS: tuple = ("issues", "project", "ai-acc")
+BUNDLED_EXTENSIONS: tuple = ("project", "ai-acc", "ssh")
 BUNDLED_ROOT = Path(__file__).resolve().parent / "extensions"
 
 
@@ -492,7 +492,7 @@ class ExtensionRuntime:
         self._lock = threading.RLock()
         self._loaded: dict[str, LoadedExtension] = {}
         self._commands: dict[str, tuple[str, Callable]] = {}
-        self._command_meta: dict[str, dict] = {}  # {"/org": {"description": str, "subcommands": [(name, desc), ...]}}
+        self._command_meta: dict[str, dict] = {}  # {"/ssh": {"description": str, "subcommands": [(name, desc), ...]}}
         # {"/canvas": {"": (1, usage), "new": (2, usage)}} — the argument
         # contract an extension declares for its own command.
         self._command_rules: dict[str, dict[str, tuple[int, str]]] = {}
@@ -900,7 +900,7 @@ class ExtensionRuntime:
         With no *path*, returns the top-level subcommands (same as
         :meth:`command_subcommands`).  Each subcommand entry may optionally
         carry a third element -- a list of nested subcommands -- which is what
-        this method descends into so that ``/org policy <TAB>`` can complete
+        this method descends into so that ``/project graph <TAB>`` can complete
         ``publish``.
         """
         meta = self._command_meta.get(str(name).lower())

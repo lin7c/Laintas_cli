@@ -73,6 +73,20 @@ def build_ssh_argv(profile: dict, mode: str, *, ssh_bin: str = "ssh") -> list:
             jump = tp.validate_ssh_target(jump)
         if mode == "enter":
             remote_cli = tp.validate_ssh_remote_cli(remote_cli)
+    else:
+        for label, value in (("target", target), ("jump", jump)):
+            if not value:
+                continue
+            if value.startswith("-") or any(ch.isspace() for ch in value):
+                raise ValueError(f"invalid ssh {label}: {value!r}")
+            _, _, host_part = value.rpartition("@")
+            if not host_part or host_part.startswith("-"):
+                raise ValueError(f"invalid ssh {label}: {value!r}")
+        if port is not None:
+            port_int = int(port)
+            if not (1 <= port_int <= 65535):
+                raise ValueError(f"invalid ssh port: {port!r}")
+            port = port_int
     argv = [ssh_bin, "-tt",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3"]
@@ -107,7 +121,7 @@ def get_vault_secret(credential_id: str, *, vault=None,
         import password_vault as pv
         vault = pv.PasswordVault()
     if not vault.exists():
-        raise SshError("no password vault exists yet -- create one with /password")
+        raise SshError("no password vault exists yet -- create one with /vault")
     if not vault.is_unlocked():
         ask = passphrase_prompt or (
             lambda: getpass.getpass("Vault passphrase: "))

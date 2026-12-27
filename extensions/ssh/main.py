@@ -1,6 +1,6 @@
 """Extension: ssh
 
-Connect to saved hosts, with passwords taken from the /password vault:
+Connect to saved hosts, with passwords taken from /vault:
 
     /ssh                          list profiles (pick one to connect)
     /ssh list                     list profiles

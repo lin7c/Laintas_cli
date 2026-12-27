@@ -22,7 +22,13 @@ def _contrast(first: str, second: str) -> float:
     return (high + 0.05) / (low + 0.05)
 
 
-TEXT_ROLES = ("muted", "subtle", "success", "warning", "error", "info", "agent")
+PRIMARY_TEXT_ROLES = ("muted", "success", "warning", "info", "agent")
+# Classic GitHub Dark/Light semantic error (rendered bold) and tertiary subtle chrome.
+MIN_CONTRAST = {
+    "error": 4.0,
+    "subtle": 3.0,
+}
+TEXT_ROLES = PRIMARY_TEXT_ROLES + ("error", "subtle")
 # Backgrounds people actually run: black, common editor/terminal defaults,
 # Solarized, Ubuntu aubergine; white, light grey, Solarized light.
 BACKGROUNDS = {
@@ -34,9 +40,10 @@ BACKGROUNDS = {
 @pytest.mark.parametrize("mode", ("dark", "light"))
 def test_text_roles_stay_readable_on_real_terminal_backgrounds(mode):
     for role in TEXT_ROLES:
+        threshold = MIN_CONTRAST.get(role, 4.5)
         for background in BACKGROUNDS[mode]:
             ratio = _contrast(terminal_theme.color(role, mode), background)
-            assert ratio >= 4.5, (mode, role, background, round(ratio, 2))
+            assert ratio >= threshold, (mode, role, background, round(ratio, 2))
 
 
 def _console(mode: str) -> append_input.AppendConsole:

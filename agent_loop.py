@@ -387,13 +387,20 @@ def _shimmer_segments(label: str, elapsed: float) -> list[tuple[str, str]]:
     """
     if get_runtime_config("theme") == "mono":
         return [("", label)]
+    import terminal_theme
+    mode = terminal_theme.active()
+    if mode == "mono":
+        return [("", label)]
+    base_color, grad = terminal_theme.shimmer_gradient(mode)
+    if not grad:
+        return [("", label)]
     segments: list[tuple[str, str]] = []
-    span = len(_SHIMMER_GRAD)
+    span = len(grad)
     head = (elapsed * 14.0) % (len(label) + span)
     for index, char in enumerate(label):
         distance = head - index
-        style = (f"bold {_SHIMMER_GRAD[int(distance)]}"
-                 if 0 <= distance < span else _SHIMMER_BASE)
+        style = (f"bold {grad[int(distance)]}"
+                 if 0 <= distance < span else base_color)
         if segments and segments[-1][0] == style:
             old_style, old_text = segments[-1]
             segments[-1] = (old_style, old_text + char)
@@ -544,7 +551,10 @@ class _ActivityStatus:
         from rich.console import Group
         from rich.text import Text
         from rich.spinner import Spinner
-        spinner = Spinner("dots", style="#3fb950")
+        import terminal_theme
+        _spin_style = terminal_theme.color("shimmer") or ""
+        _muted_style = terminal_theme.color("muted") or "dim"
+        spinner = Spinner("dots", style=_spin_style)
         spinner.frames = list(symbols.SPINNER_RELAY)
         spinner.interval = symbols.SPINNER_INTERVAL_MS
         status = self
@@ -556,12 +566,12 @@ class _ActivityStatus:
                     return Text("")
                 width = max(20, (status.console.width or 80) - 1)
                 text = _shimmer_label(status.label, elapsed)
-                text.append(f" {elapsed:.1f}s", style="#8b949e")
+                text.append(f" {elapsed:.1f}s", style=_muted_style)
                 if width >= 72:
                     text.append(
                         f" {symbols.BULLET} {_live_status_model() or '—'}"
                         f" {symbols.BULLET} {_active_mode_label()}",
-                        style="#8b949e")
+                        style=_muted_style)
                 spinner.text = text
                 parts = [spinner]
                 if (status.detail
@@ -14732,7 +14742,11 @@ def run_agent_loop(
 
                 # Create the Spinner ONCE — a fresh Spinner resets start_time
                 # on each draw, freezing the animation on frame 0.
-                _spinner = Spinner("dots", style="#3fb950")
+                import terminal_theme
+                _spin_color = terminal_theme.color("shimmer") or ""
+                _muted_color = terminal_theme.color("muted") or "dim"
+                _tool_color = terminal_theme.color("tool_name") or ""
+                _spinner = Spinner("dots", style=_spin_color)
                 _spinner.frames = list(symbols.SPINNER_RELAY)
                 _spinner.interval = symbols.SPINNER_INTERVAL_MS
 
@@ -14762,11 +14776,11 @@ def run_agent_loop(
                     # region fixed to one line in compact mode. Only glyph
                     # styles change; text width and layout never change.
                     _txt = _shimmer_label(_label, _elapsed)
-                    _txt.append(f" {_elapsed:.1f}s", style="#8b949e")
+                    _txt.append(f" {_elapsed:.1f}s", style=_muted_color)
                     if _detail:
                         _txt.append(
                             f" {symbols.BULLET} {symbols.ARROW_U}{_fmt_tokens(_cur_in_est)} {symbols.ARROW_D}{_fmt_tokens(_cur_out_est)}",
-                            style="#8b949e",
+                            style=_muted_color,
                         )
                     if _cw >= 72:
                         # What was asked for, and what the serving account
@@ -14780,7 +14794,7 @@ def run_agent_loop(
                         else:
                             _gear_label = _spin_effort
                         _gear = f" {symbols.BULLET} {_gear_label}" if _gear_label else ""
-                        _txt.append(f" {symbols.BULLET} {_spin_model}{_gear} {symbols.BULLET} {_spin_mode}", style="#8b949e")
+                        _txt.append(f" {symbols.BULLET} {_spin_model}{_gear} {symbols.BULLET} {_spin_mode}", style=_muted_color)
                     _spinner.text = _txt
                     parts.append(_spinner)
                     # Reserve a constant number of preview rows for the whole
@@ -14814,7 +14828,7 @@ def run_agent_loop(
                         cmd_preview = _preview_cell_line(
                             " ".join(str(stream_state["command"]).splitlines()),
                             max(10, _cw - 4))
-                        parts.append(Text(f"→ {cmd_preview}", style="#2ea043", no_wrap=True))
+                        parts.append(Text(f"→ {cmd_preview}", style=_tool_color or None, no_wrap=True))
                     return Group(*parts)
 
                 # Wrapper that re-computes _render() on every draw so the
@@ -15504,17 +15518,6 @@ def run_agent_loop(
                 display_name = _call["display_name"]
                 call_id = _call["call_id"]
                 salient = _call["salient"]
-                _issue_source = str(_call.get("source_call_id") or "")
-                _issue_journal = None
-                if _issue_source.startswith("ic_"):
-                    from issues_tool_replay import journal
-                    _issue_journal = journal()
-                    cached = _issue_journal.claim(_issue_source,name,arguments)
-                    if cached is not None:
-                        cached = {**cached,"call_id":call_id}
-                        per_call_rows.append(cached)
-                        formatted_outputs.append(str(cached.get("output") or ""))
-                        continue
                 _tool_t0 = time.monotonic()
                 # In-flight marker: lets a supervisor tell "busy inside one long
                 # tool call" apart from "stalled". Without it, a legitimate
@@ -15627,8 +15630,6 @@ def run_agent_loop(
                                 f"`{name} {salient[:60]}` "
                                 f"(failed {result.get('_repeat_count')}× already).[/red]")
                     per_call_rows.append(_row)
-                    if _issue_journal is not None:
-                        _issue_journal.complete(_issue_source,_row)
                     continue
 
 
@@ -15991,8 +15992,6 @@ def run_agent_loop(
                     "call_id": call_id,
                     "elapsed_seconds": round(_tool_elapsed, 3),
                 })
-                if _issue_journal is not None:
-                    _issue_journal.complete(_issue_source,per_call_rows[-1])
                 # Progress is published per CALL, not per turn: a turn with six
                 # tool calls must not look motionless to a supervisor until the
                 # last one lands. The rows only join terminalHistory at the end

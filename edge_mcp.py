@@ -33,6 +33,7 @@ OFFICIAL_MCP_ENDPOINTS: dict[str, str] = {
     "relay": f"{OFFICIAL_MCP_ORIGIN}/relay",
     "media": f"{OFFICIAL_MCP_ORIGIN}/media",
     "vault": f"{OFFICIAL_MCP_ORIGIN}/vault",
+    "showcase": f"{OFFICIAL_MCP_ORIGIN}/showcase",
 }
 
 

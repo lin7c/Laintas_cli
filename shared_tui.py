@@ -617,23 +617,63 @@ def run_shared_tui(
         Window(content=FormattedTextControl(_footer_fragments), height=2, wrap_lines=False, always_hide_cursor=True),
     ])
 
-    default_style = Style.from_dict({
-        "title": "bold ansicyan",
-        "accent": "ansicyan",
-        "folder": "bold ansiblue",
-        "text": "",
-        "muted": "ansibrightblack",
-        "separator": "ansibrightblack",
-        "selected": "reverse bold",
-        "selected-muted": "reverse",
-        "preview-title": "bold",
-        "preview": "",
-        "cursor": "reverse",
-        "ok": "ansigreen",
-        "warn": "ansiyellow",
-        "error": "ansired",
-    })
-    style = style_factory() if style_factory is not None else default_style
+    def _build_default_style() -> Style:
+        try:
+            import terminal_theme
+            mode = terminal_theme.active()
+            if mode == "mono":
+                return Style.from_dict({
+                    "title": "bold",
+                    "accent": "bold",
+                    "folder": "bold",
+                    "text": "",
+                    "muted": "dim",
+                    "separator": "dim",
+                    "selected": "reverse bold",
+                    "selected-muted": "reverse",
+                    "preview-title": "bold",
+                    "preview": "",
+                    "cursor": "reverse",
+                    "ok": "bold",
+                    "warn": "bold",
+                    "error": "bold reverse",
+                })
+            p = terminal_theme.palette(mode)
+            return Style.from_dict({
+                "title": f"bold {p['accent_bright']}",
+                "accent": p["accent"],
+                "folder": f"bold {p['link']}",
+                "text": p["body"] or p["menu_fg"],
+                "muted": p["muted"],
+                "separator": p["rule"],
+                "selected": f"bg:{p['selected_bg']} {p['selected_fg']} bold",
+                "selected-muted": f"bg:{p['selected_bg']} {p['muted']}",
+                "preview-title": f"bold {p['info']}",
+                "preview": p["body"] or p["menu_fg"],
+                "cursor": "reverse",
+                "ok": p["success"],
+                "warn": p["warning"],
+                "error": f"bold {p['error']}",
+            })
+        except Exception:
+            return Style.from_dict({
+                "title": "bold ansicyan",
+                "accent": "ansicyan",
+                "folder": "bold ansiblue",
+                "text": "",
+                "muted": "ansibrightblack",
+                "separator": "ansibrightblack",
+                "selected": "reverse bold",
+                "selected-muted": "reverse",
+                "preview-title": "bold",
+                "preview": "",
+                "cursor": "reverse",
+                "ok": "ansigreen",
+                "warn": "ansiyellow",
+                "error": "ansired",
+            })
+
+    style = style_factory() if style_factory is not None else _build_default_style()
 
     app = Application(
         layout=Layout(root),

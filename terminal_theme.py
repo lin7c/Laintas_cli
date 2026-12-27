@@ -1,23 +1,27 @@
 """The single source of UI colors for the whole CLI.
 
-Every surface (the Rich console theme, the prompt / slash menu / status
-bar, the full-screen Agents view, Markdown) derives its colors from the
-role palettes below instead of carrying its own hex values. ``PALETTES``
-is the base table; per-user overrides written by the ``/theme`` TUI live
-in ``~/.laintas/theme_custom.json`` and are layered on top by
+Every surface (the Rich console theme, tool rows & inline diffs, prompt /
+slash menu / status bar, spinners & thinking shimmer, approval prompts,
+download progress, the full-screen Agents view and resource TUIs, Markdown)
+derives its colors from the role palettes below instead of carrying its own
+hex values. ``PALETTES`` is the base table (restored to the classic Laintas
+green/red/violet palette); per-user overrides written by the ``/theme`` TUI
+live in ``~/.laintas/theme_custom.json`` and are layered on top by
 ``palette()``.
 
 Fixed output spelled the old way (``[dim]``, ``[yellow]``, ``style="cyan"``)
 is rerouted onto the palette by ``adapt`` and ``StyleResolver``: those
 names would otherwise render with the terminal's 16-color palette and the
 faint attribute, which is where washed-out output came from. The CLI
-never repaints the terminal, and the ``body`` / ``heading`` / ``path``
-roles are empty by default, meaning "keep the terminal's own foreground";
-a user override in the TUI can pin them to an explicit hex.
+never repaints the terminal, and the ``body`` / ``heading`` roles are empty
+by default, meaning "keep the terminal's own foreground"; a user override
+in the TUI can pin them to an explicit hex.
 
-Nothing else is recolored: explicit RGB values and styles that paint a
-background pass through ``adapt``, and tool rows, thinking notes and
-model output render inside ``authored_styles``, which skips the resolver.
+``surface`` (used on tool rows and inline diffs) is **background-only**
+(``on <tool_bg>``) so inner semantic markup such as green tool names
+(``[tool.name]``), status dots (``[success]`` / ``[error]``), secondary
+hints (``[muted]``), and diff ``+``/``-`` lines always keep their own
+foreground colors.
 
 This module imports no agent state.
 """
@@ -37,53 +41,236 @@ THEMES = ("auto", "dark", "light", "mono")
 
 # "dark" is text for a dark terminal, "light" is text for a light one.
 # An empty string means "no color of our own" (the terminal's foreground).
+# Defaults match the classic long-used Laintas palette (GitHub Dark/Light
+# green/red/violet family).
 PALETTES = {
     "dark": {
-        "body": "", "heading": "", "path": "",
-        "muted": "#a3adb8", "subtle": "#8e98a4", "faint": "#484f58",
+        # General & Markdown
+        "body": "",
+        "heading": "",
+        "path": "#c9d1d9",
+        "code": "#ffa657",
+        "md_quote": "#8b949e",
+        "muted": "#8b949e",
+        "subtle": "#6e7681",
+        "rule": "#30363d",
+        # Tools & Diffs
+        "tool_name": "#2ea043",
+        "tool_bg": "#161b22",
+        "diff_add": "#4ade80",
+        "diff_del": "#f85149",
+        "diff_hunk": "#7aa2f7",
+        "shimmer": "#3fb950",
+        # Status & Semantics
+        "accent": "#3fb950",
+        "accent_bright": "#4ade80",
+        "accent_dim": "#2ea043",
+        "accent_mid": "#238636",
+        "success": "#4ade80",
+        "warning": "#e3b341",
+        "warning_deep": "#d29922",
+        "error": "#f85149",
+        "error_strong": "#f85149",
+        "info": "#79d8e0",
+        "link": "#58a6ff",
+        "agent": "#a78bfa",
+        "agent_ui": "#a78bfa",
+        "violet": "#d2a8ff",
+        "violet_deep": "#a371f7",
+        # Prompt, Menu & Chrome
+        "logo_accent": "#f85149",
+        "menu_fg": "#c9d1d9",
+        "menu_meta": "#8b949e",
         "chrome_subtle": "#6e7681",
-        "success": "#56d364", "warning": "#e3b341", "error": "#ff7b72",
-        "error_strong": "#f85149", "warning_deep": "#d29922",
-        "info": "#79d8e0", "link": "#58a6ff",
-        "agent": "#b9a3ff", "agent_ui": "#a78bfa",
-        "accent": "#3fb950", "accent_dim": "#2ea043",
-        "accent_bright": "#4ade80", "accent_mid": "#238636",
-        "code": "#ffa657", "violet": "#d2a8ff", "violet_deep": "#a371f7",
-        "rule": "#586069", "track": "#484f58",
-        "plate_fg": "#e6edf3", "plate_bg": "#161b22",
-        "selected_fg": "#f0f6fc", "selected_bg": "#21262d",
-        "menu_fg": "#c9d1d9", "menu_meta": "#8b949e",
+        "faint": "#484f58",
+        "track": "#484f58",
+        # Plates & Selection
+        "plate_bg": "#161b22",
+        "plate_fg": "#e6edf3",
+        "selected_bg": "#21262d",
+        "selected_fg": "#f0f6fc",
     },
     "light": {
-        "body": "", "heading": "", "path": "",
-        "muted": "#57606a", "subtle": "#626a73", "faint": "#818b98",
+        # General & Markdown
+        "body": "",
+        "heading": "",
+        "path": "#24292f",
+        "code": "#953800",
+        "md_quote": "#57606a",
+        "muted": "#57606a",
+        "subtle": "#626a73",
+        "rule": "#d0d7de",
+        # Tools & Diffs
+        "tool_name": "#238636",
+        "tool_bg": "#f6f8fa",
+        "diff_add": "#116329",
+        "diff_del": "#cf222e",
+        "diff_hunk": "#0969da",
+        "shimmer": "#176f2c",
+        # Status & Semantics
+        "accent": "#176f2c",
+        "accent_bright": "#116329",
+        "accent_dim": "#238636",
+        "accent_mid": "#1a7f37",
+        "success": "#116329",
+        "warning": "#8a5a00",
+        "warning_deep": "#9a6700",
+        "error": "#cf222e",
+        "error_strong": "#cf222e",
+        "info": "#0f6f78",
+        "link": "#0969da",
+        "agent": "#7a44d6",
+        "agent_ui": "#7a44d6",
+        "violet": "#8250df",
+        "violet_deep": "#8250df",
+        # Prompt, Menu & Chrome
+        "logo_accent": "#cf222e",
+        "menu_fg": "#24292f",
+        "menu_meta": "#57606a",
         "chrome_subtle": "#6e7781",
-        "success": "#17752f", "warning": "#8a5a00", "error": "#cf222e",
-        "error_strong": "#cf222e", "warning_deep": "#9a6700",
-        "info": "#0f6f78", "link": "#0969da",
-        "agent": "#7a44d6", "agent_ui": "#8250df",
-        "accent": "#176f2c", "accent_dim": "#238636",
-        "accent_bright": "#116329", "accent_mid": "#1a7f37",
-        "code": "#953800", "violet": "#8250df", "violet_deep": "#8250df",
-        "rule": "#afb8c1", "track": "#d0d7de",
-        "plate_fg": "#24292f", "plate_bg": "#f6f8fa",
-        "selected_fg": "#24292f", "selected_bg": "#d0d7de",
-        "menu_fg": "#24292f", "menu_meta": "#57606a",
+        "faint": "#818b98",
+        "track": "#d0d7de",
+        # Plates & Selection
+        "plate_bg": "#f6f8fa",
+        "plate_fg": "#24292f",
+        "selected_bg": "#d0d7de",
+        "selected_fg": "#24292f",
     },
 }
 
-#: Roles the /theme TUI offers, in display order. Paired roles (a painted
-#: background and its text) are edited through their two entries here;
-#: the TUI groups them visually.
-TUI_ROLES = (
-    "body", "heading", "muted", "subtle", "faint",
-    "accent", "accent_bright", "success", "warning", "error",
-    "info", "link", "agent_ui", "code",
-    "plate_bg", "plate_fg", "selected_bg", "selected_fg",
-    "menu_meta",
+# Alias links: when a primary role is customized by the user, its legacy/alias
+# role inherits that override unless the alias itself was explicitly overridden.
+_ROLE_ALIASES = {
+    "agent_ui": "agent",
+    "error_strong": "error",
+    "faint": "track",
+    "warning_deep": "warning",
+}
+
+#: Grouped semantic roles exposed in the /theme TUI, in display order.
+ROLE_GROUPS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("General & Markdown", (
+        "body", "heading", "path", "code", "md_quote", "muted", "subtle", "rule",
+    )),
+    ("Tools & Diffs", (
+        "tool_name", "tool_bg", "diff_add", "diff_del", "diff_hunk", "shimmer",
+    )),
+    ("Status & Semantics", (
+        "accent", "accent_bright", "accent_dim", "success", "warning", "error",
+        "info", "link", "agent",
+    )),
+    ("Prompt & Menu", (
+        "logo_accent", "menu_fg", "menu_meta", "chrome_subtle", "track",
+    )),
+    ("Plates & Selection", (
+        "plate_bg", "plate_fg", "selected_bg", "selected_fg",
+    )),
 )
 
+#: Flat tuple of all roles the /theme TUI offers, in display order.
+TUI_ROLES: tuple[str, ...] = tuple(
+    role for _group, roles in ROLE_GROUPS for role in roles
+)
+
+#: Built-in color presets users can apply from /theme (per dark/light mode).
+#: Empty dict for a mode means "use base PALETTES[mode]".
+PRESETS: dict[str, dict[str, dict[str, str]]] = {
+    "classic": {
+        "dark": {},
+        "light": {},
+    },
+    "high-contrast": {
+        "dark": {
+            "muted": "#a3adb8",
+            "subtle": "#8e98a4",
+            "chrome_subtle": "#8e98a4",
+            "menu_meta": "#a3adb8",
+            "error": "#ff7b72",
+            "error_strong": "#ff7b72",
+            "diff_del": "#ff7b72",
+            "agent": "#b9a3ff",
+            "agent_ui": "#b9a3ff",
+            "tool_name": "#3fb950",
+            "rule": "#586069",
+        },
+        "light": {
+            "muted": "#424a53",
+            "subtle": "#57606a",
+            "chrome_subtle": "#57606a",
+            "menu_meta": "#424a53",
+            "tool_name": "#116329",
+            "rule": "#afb8c1",
+        },
+    },
+    "ocean": {
+        "dark": {
+            "accent": "#38bdf8",
+            "accent_bright": "#7dd3fc",
+            "accent_dim": "#0ea5e9",
+            "tool_name": "#38bdf8",
+            "shimmer": "#38bdf8",
+            "success": "#34d399",
+            "diff_add": "#34d399",
+            "logo_accent": "#fb7185",
+            "plate_bg": "#0f172a",
+            "tool_bg": "#0f172a",
+            "selected_bg": "#1e293b",
+        },
+        "light": {
+            "accent": "#0369a1",
+            "accent_bright": "#0284c7",
+            "accent_dim": "#0369a1",
+            "tool_name": "#0369a1",
+            "shimmer": "#0284c7",
+            "success": "#047857",
+            "diff_add": "#047857",
+            "logo_accent": "#be123c",
+            "plate_bg": "#f0f9ff",
+            "tool_bg": "#f0f9ff",
+            "selected_bg": "#bae6fd",
+        },
+    },
+    "amber": {
+        "dark": {
+            "accent": "#f59e0b",
+            "accent_bright": "#fbbf24",
+            "accent_dim": "#d97706",
+            "tool_name": "#fbbf24",
+            "shimmer": "#f59e0b",
+            "success": "#4ade80",
+            "diff_add": "#4ade80",
+            "logo_accent": "#f85149",
+            "plate_bg": "#1c1917",
+            "tool_bg": "#1c1917",
+            "selected_bg": "#292524",
+        },
+        "light": {
+            "accent": "#b45309",
+            "accent_bright": "#92400e",
+            "accent_dim": "#b45309",
+            "tool_name": "#b45309",
+            "shimmer": "#b45309",
+            "success": "#15803d",
+            "diff_add": "#15803d",
+            "logo_accent": "#b91c1c",
+            "plate_bg": "#fafaf9",
+            "tool_bg": "#fafaf9",
+            "selected_bg": "#e7e5e4",
+        },
+    },
+}
+
+PRESET_NAMES: tuple[str, ...] = tuple(PRESETS.keys())
+
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_HEX3_RE = re.compile(r"^#[0-9a-fA-F]{3}$")
+
+# Classic default shimmer gradient (exact match to historical Laintas CLI).
+_CLASSIC_SHIMMER_BASE = "#1f7a3f"
+_CLASSIC_SHIMMER_GRAD = (
+    "#2ea043", "#3fb950", "#4ade80", "#7ee787",
+    "#b7f7c0", "#7ee787", "#4ade80", "#3fb950",
+)
 
 
 def _custom_home() -> Path:
@@ -97,6 +284,24 @@ def custom_path() -> Path:
 
 
 _custom_cache: dict = {"path": None, "mtime": None, "data": None}
+
+
+def normalize_hex(value: str) -> str | None:
+    """Normalize ``#rgb``, ``rgb``, ``#rrggbb``, or ``rrggbb`` to ``#rrggbb``."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if not text.startswith("#"):
+        text = "#" + text
+    if _HEX_RE.match(text):
+        return text.lower()
+    if _HEX3_RE.match(text):
+        return "#" + "".join(ch * 2 for ch in text[1:]).lower()
+    return None
+
+
+def is_valid_hex(value: str) -> bool:
+    return normalize_hex(value) is not None
 
 
 def load_custom() -> dict:
@@ -125,6 +330,9 @@ def load_custom() -> dict:
                     factor = entry.get("global")
                     if isinstance(factor, (int, float)) and not isinstance(factor, bool):
                         clean["global"] = min(1.6, max(0.4, float(factor)))
+                    preset = entry.get("preset")
+                    if isinstance(preset, str) and preset in PRESETS:
+                        clean["preset"] = preset
                     roles = entry.get("roles")
                     if isinstance(roles, dict):
                         clean["roles"] = {
@@ -147,26 +355,70 @@ def save_custom(data: dict) -> None:
     tmp.write_text(json.dumps(data, indent=1, sort_keys=True), encoding="utf-8")
     tmp.replace(path)
     _custom_cache.update(path=str(path), mtime=None, data=None)
+    _palette_cache.clear()
     load_custom()  # re-read so the cache matches what is on disk
+
+
+def hex_to_hls(hexcode: str) -> tuple[float, float, float]:
+    """Return (hue 0..1, lightness 0..1, saturation 0..1) for #rrggbb."""
+    red, green, blue = (int(hexcode[i:i + 2], 16) / 255 for i in (1, 3, 5))
+    return colorsys.rgb_to_hls(red, green, blue)
+
+
+def hls_to_hex(hue: float, lightness: float, saturation: float) -> str:
+    """Convert HLS (0..1 each) back to #rrggbb."""
+    red, green, blue = colorsys.hls_to_rgb(
+        hue % 1.0, min(1.0, max(0.0, lightness)), min(1.0, max(0.0, saturation)))
+    return "#%02x%02x%02x" % (round(red * 255), round(green * 255), round(blue * 255))
 
 
 def scale_brightness(hexcode: str, factor: float) -> str:
     """Scale a #rrggbb color's lightness by factor, keeping hue/saturation."""
     if not _HEX_RE.match(hexcode or ""):
         return hexcode
-    red, green, blue = (int(hexcode[i:i + 2], 16) / 255 for i in (1, 3, 5))
-    hue, lightness, saturation = colorsys.rgb_to_hls(red, green, blue)
-    lightness = min(1.0, max(0.0, lightness * factor))
-    red, green, blue = colorsys.hls_to_rgb(hue, lightness, saturation)
-    return "#%02x%02x%02x" % (round(red * 255), round(green * 255), round(blue * 255))
+    hue, lightness, saturation = hex_to_hls(hexcode)
+    # Nudge pure black upward slightly when brightening so it does not stay stuck.
+    if lightness == 0.0 and factor > 1.0:
+        lightness = 0.06
+    else:
+        lightness = min(1.0, max(0.0, lightness * factor))
+    return hls_to_hex(hue, lightness, saturation)
+
+
+def shift_hue(hexcode: str, degrees: float) -> str:
+    """Rotate a #rrggbb color's hue by ``degrees`` (-360..+360)."""
+    if not _HEX_RE.match(hexcode or ""):
+        return hexcode
+    hue, lightness, saturation = hex_to_hls(hexcode)
+    # If the color is achromatic (grey/white/black), give it enough chroma and
+    # mid lightness so hue adjustments are immediately visible.
+    if saturation < 0.08:
+        saturation = 0.45
+        if lightness < 0.15:
+            lightness = 0.45
+        elif lightness > 0.92:
+            lightness = 0.72
+    hue = (hue + degrees / 360.0) % 1.0
+    return hls_to_hex(hue, lightness, saturation)
+
+
+def scale_saturation(hexcode: str, delta: float) -> str:
+    """Adjust a #rrggbb color's saturation by ``delta`` (-1.0..+1.0)."""
+    if not _HEX_RE.match(hexcode or ""):
+        return hexcode
+    hue, lightness, saturation = hex_to_hls(hexcode)
+    saturation = min(1.0, max(0.0, saturation + delta))
+    return hls_to_hex(hue, lightness, saturation)
 
 
 def luminance(hexcode: str) -> float:
     """WCAG relative luminance of a #rrggbb color (0 for non-hex input)."""
     if not _HEX_RE.match(hexcode or ""):
         return 0.0
+
     def linear(channel: float) -> float:
         return channel / 12.92 if channel <= 0.03928 else ((channel + 0.055) / 1.055) ** 2.4
+
     red, green, blue = (linear(int(hexcode[i:i + 2], 16) / 255) for i in (1, 3, 5))
     return 0.2126 * red + 0.7152 * green + 0.0722 * blue
 
@@ -177,9 +429,39 @@ def contrast_ratio(first: str, second: str) -> float:
     return (high + 0.05) / (low + 0.05)
 
 
+def shimmer_gradient(mode: str | None = None, base_hex: str | None = None) -> tuple[str, tuple[str, ...]]:
+    """Return ``(dim_base, 8-step wave)`` for the thinking/streaming shimmer.
+
+    Returns the exact classic green wave when ``shimmer`` is at its default
+    dark value (``#3fb950``), and derives a smooth HLS highlight wave from
+    whatever ``shimmer`` color is active otherwise.
+    """
+    mode = mode or _active
+    if mode == "mono":
+        return "", ()
+    seed = base_hex if base_hex is not None else color("shimmer", mode)
+    if not _HEX_RE.match(seed or ""):
+        return _CLASSIC_SHIMMER_BASE, _CLASSIC_SHIMMER_GRAD
+    if seed.lower() == "#3fb950":
+        return _CLASSIC_SHIMMER_BASE, _CLASSIC_SHIMMER_GRAD
+    hue, lightness, saturation = hex_to_hls(seed)
+    if mode == "light":
+        # On a light background, sweep darker -> brighter -> darker around seed.
+        dim_base = hls_to_hex(hue, min(0.75, lightness + 0.14), max(0.15, saturation * 0.75))
+        steps = (0.04, 0.0, -0.06, -0.12, -0.18, -0.12, -0.06, 0.0)
+    else:
+        dim_base = hls_to_hex(hue, max(0.16, lightness * 0.62), saturation)
+        steps = (-0.07, 0.0, 0.09, 0.20, 0.34, 0.20, 0.09, 0.0)
+    grad = tuple(
+        hls_to_hex(hue, min(0.95, max(0.12, lightness + delta)), saturation)
+        for delta in steps
+    )
+    return dim_base, grad
+
+
 #: Built palettes, keyed by (mode, custom file path, custom file mtime).
 #: ``color()`` is called per style per render, and rebuilding meant a
-#: ``stat()`` plus up to 28 brightness scalings for every single lookup.
+#: ``stat()`` plus brightness scalings for every single lookup.
 #: The custom file's mtime is part of the key, so a /theme edit (which
 #: rewrites the file, and whose save path also resets the load cache)
 #: invalidates naturally. Callers get a copy, so nobody can mutate the
@@ -187,12 +469,22 @@ def contrast_ratio(first: str, second: str) -> float:
 _palette_cache: dict = {}
 
 
+def custom_roles(mode: str | None = None) -> dict[str, str]:
+    """Return the user's explicit per-role overrides for ``mode``."""
+    mode = mode or _active
+    entry = load_custom().get(mode) or {}
+    return dict(entry.get("roles") or {})
+
+
 def palette(mode: str | None = None) -> dict:
     """The full role palette for a mode, with user overrides applied.
 
-    The per-mode "global" factor scales every hex role's brightness;
-    per-role overrides then pin individual roles to the exact hex the
-    user picked in the TUI.
+    Layering order:
+    1. ``PALETTES[mode]`` (classic defaults)
+    2. Optional saved preset (``entry["preset"]``)
+    3. Per-mode global brightness factor (``entry["global"]``)
+    4. Explicit per-role overrides (``entry["roles"]``), propagated to any
+       un-overridden alias roles (e.g. ``agent`` -> ``agent_ui``).
     """
     mode = mode or _active
     custom = load_custom()
@@ -200,20 +492,73 @@ def palette(mode: str | None = None) -> dict:
     cached = _palette_cache.get(key)
     if cached is not None:
         return dict(cached)
-    base = PALETTES.get(mode, PALETTES["dark"])
+    base = dict(PALETTES.get(mode, PALETTES["dark"]))
     entry = custom.get(mode) or {}
+    preset_name = entry.get("preset")
+    if preset_name in PRESETS:
+        base.update(PRESETS[preset_name].get(mode) or {})
     factor = entry.get("global", 1.0)
     out = {}
     for role, value in base.items():
         if value and factor != 1.0:
             value = scale_brightness(value, factor)
         out[role] = value
-    for role, value in (entry.get("roles") or {}).items():
+    explicit = entry.get("roles") or {}
+    for role, value in explicit.items():
         if role in out:
             out[role] = value
+    for alias, primary in _ROLE_ALIASES.items():
+        if alias not in explicit and primary in explicit and alias in out:
+            out[alias] = explicit[primary]
     _palette_cache.clear()
     _palette_cache[key] = out
     return dict(out)
+
+
+# Specialized REPL-only roles that share a default dark hex with a core UI
+# role. Full-screen TUI hex translation (Agents mode, ResourceBrowser) applies
+# these BEFORE core UI roles so customizing e.g. `accent` or `plate_bg` wins
+# over `shimmer` or `tool_bg` when both are explicitly overridden.
+_SPECIALIZED_HEX_ROLES = frozenset({
+    "track", "shimmer", "tool_bg", "tool_name",
+    "diff_add", "diff_del", "logo_accent", "md_quote",
+    "agent_ui", "error_strong", "warning_deep", "chrome_subtle", "menu_meta",
+})
+
+
+def hex_translation_table(target_mode: str) -> dict[str, str]:
+    """Map dark-base hexes to ``target_mode`` hexes for full-screen TUI themes.
+
+    Core UI roles take precedence over specialized REPL-only roles when two
+    roles share the same default dark hex, and explicit user overrides always
+    beat un-overridden defaults.
+    """
+    table: dict[str, str] = {}
+    dark_base = PALETTES["dark"]
+    target = palette(target_mode)
+    explicit = custom_roles(target_mode)
+    # 1. Non-explicit specialized roles
+    for role, dark_hex in dark_base.items():
+        if dark_hex and role in _SPECIALIZED_HEX_ROLES and role not in explicit and role != "track":
+            table[dark_hex.lower()] = target[role]
+    # 2. Non-explicit core roles
+    for role, dark_hex in dark_base.items():
+        if dark_hex and role not in _SPECIALIZED_HEX_ROLES and role not in explicit:
+            table[dark_hex.lower()] = target[role]
+    # 3. Explicit specialized roles (if user edited only a specialized role)
+    for role, value in explicit.items():
+        if role in _SPECIALIZED_HEX_ROLES and value:
+            dark_hex = dark_base.get(role)
+            if dark_hex:
+                table[dark_hex.lower()] = value
+    # 4. Explicit core roles (highest precedence)
+    for role, value in explicit.items():
+        if role not in _SPECIALIZED_HEX_ROLES and value:
+            dark_hex = dark_base.get(role)
+            if dark_hex:
+                table[dark_hex.lower()] = value
+    return table
+
 
 # Standard ANSI color number -> palette role. None means "terminal default".
 _ANSI_ROLES = {
@@ -428,6 +773,8 @@ def rich_styles(mode: str) -> dict:
 
     Semantic names resolve through the palette. In color modes, keep Rich's
     ANSI defaults for authored output. StyleResolver recolors command markup.
+    ``surface`` is background-only (``on <tool_bg>``) so tool names, status
+    dots, muted arguments, and diff +/- lines preserve their own colors.
     """
     from rich.default_styles import DEFAULT_STYLES
     styles = (dict(DEFAULT_STYLES) if mode != "mono"
@@ -447,22 +794,44 @@ def rich_styles(mode: str) -> dict:
             "error": "bold reverse", "warning": "bold", "info": "", "foreground": "",
             "muted": "dim", "subtle": "dim", "surface": "", "selected": "reverse",
             "agent": "bold", "path": "", "glyph": "bold", "rule": "dim", "track": "dim",
+            "tool.name": "bold", "diff.add": "bold", "diff.del": "bold reverse",
+            "diff.hunk": "bold",
             "markdown.code": "", "markdown.code_block": "",
         })
         return styles
+    explicit = custom_roles(mode)
+    # Keep default inline code clean (follows body/terminal foreground), while
+    # allowing an explicit /theme override on `code` to recolor inline code.
+    inline_code_style = p["code"] if "code" in explicit else p["body"]
     styles.update({
-        "foreground": p["body"], "path": p["path"],
-        "muted": p["muted"], "subtle": p["subtle"],
-        "success": p["success"], "warning": p["warning"],
+        "foreground": p["body"],
+        "path": p["path"],
+        "muted": p["muted"],
+        "subtle": p["subtle"],
+        "success": p["success"],
+        "warning": p["warning"],
         "error": "bold " + p["error"],
-        "info": p["info"], "agent": p["agent"],
-        "accent": p["accent"], "accent.dim": p["accent_dim"], "glyph": p["accent"],
-        "rule": p["rule"], "track": p["track"],
-        "surface": f"{p['plate_fg']} on {p['plate_bg']}",
+        "info": p["info"],
+        "agent": p["agent"],
+        "accent": p["accent"],
+        "accent.dim": p["accent_dim"],
+        "glyph": p["accent"],
+        "rule": p["rule"],
+        "track": p["track"],
+        # Background-only surface: never overwrite foreground spans on tool
+        # rows or inline diffs.
+        "surface": f"on {p['tool_bg']}",
         "selected": f"bold {p['selected_fg']} on {p['selected_bg']}",
-        "markdown.code": p["body"], "markdown.code_block": p["body"],
+        "tool.name": p["tool_name"],
+        "diff.add": p["diff_add"],
+        "diff.del": p["diff_del"],
+        "diff.hunk": p["diff_hunk"],
+        "markdown.code": inline_code_style,
+        "markdown.code_block": p["body"],
         # Rich quotes in magenta, which here is the agent identity color.
-        "markdown.block_quote": "italic " + p["muted"],
+        "markdown.block_quote": "italic " + p["md_quote"],
+        "markdown.link": p["link"],
+        "markdown.link_url": p["link"],
     })
     return styles
 

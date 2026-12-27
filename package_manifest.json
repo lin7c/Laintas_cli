@@ -8,7 +8,6 @@
     "agent_loop",
     "context_kernel",
     "context_receive",
-    "issues_tool_replay",
     "append_input",
     "progress_report",
     "account_store",
@@ -183,9 +182,9 @@
     "bundled_apps",
     "docs",
     "shell_probe",
-    "extensions/issues",
     "extensions/project",
-    "extensions/ai-acc"
+    "extensions/ai-acc",
+    "extensions/ssh"
   ],
   "extra_files": [
     "LICENSE",

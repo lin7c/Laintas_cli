@@ -11,10 +11,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import paths  # noqa: E402
+paths.configure_account("")
+
 from extension_manager import create_publication_archive, read_manifest  # noqa: E402
 
 
-OFFICIAL_NAMES = ("ai-pow", "ai-acc", "blindpick", "canvas", "issues", "project", "swebench", "whatsapp")
+OFFICIAL_NAMES = ("ai-pow", "ai-acc", "canvas", "project", "ssh", "whatsapp")
 
 
 def main() -> None:

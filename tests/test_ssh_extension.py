@@ -281,5 +281,26 @@ class RegistrationTests(unittest.TestCase):
         MAIN.teardown()
 
 
+class PackagingTests(unittest.TestCase):
+    def test_ssh_is_bundled_official_and_shipped(self):
+        import paths
+        try:
+            paths.require_account_selected()
+        except paths.AccountSelectionError:
+            paths.configure_account("")
+        import extension_runtime
+        from scripts import build_official_extensions
+
+        self.assertIn("ssh", extension_runtime.BUNDLED_EXTENSIONS)
+        self.assertIn("ssh", build_official_extensions.OFFICIAL_NAMES)
+        manifest = json.loads((ROOT / "package_manifest.json").read_text(encoding="utf-8"))
+        self.assertIn("extensions/ssh", manifest["data_dirs"])
+
+        for retired in ("issues", "swebench", "blindpick"):
+            self.assertNotIn(retired, extension_runtime.BUNDLED_EXTENSIONS)
+            self.assertNotIn(retired, build_official_extensions.OFFICIAL_NAMES)
+            self.assertNotIn(f"extensions/{retired}", manifest["data_dirs"])
+
+
 if __name__ == "__main__":
     unittest.main()

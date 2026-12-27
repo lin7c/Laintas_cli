@@ -112,7 +112,7 @@ class AppendInput:
         self._paused = False
         self._live = None
         self._batch_depth = 0
-        self._spinner = Spinner("dots", style="#3fb950")
+        self._spinner = Spinner("dots", style=terminal_theme.color("shimmer") or "")
         self._spinner.frames = list(symbols.SPINNER_RELAY)
         self._spinner.interval = symbols.SPINNER_INTERVAL_MS
 
@@ -153,9 +153,11 @@ class AppendInput:
             t0 = thinking_t0
         connector = "─╮ " if entries else ""
         elapsed = time.monotonic() - t0
+        self._spinner.style = terminal_theme.color("shimmer") or ""
+        muted_style = terminal_theme.color("muted") or "dim"
         header = f"{connector}{label} {elapsed:.1f}s · {model or '—'} · {mode}"
         text = Text(
-            transcript_view.crop_cells(header, max(1, width - 3)), style="#8b949e")
+            transcript_view.crop_cells(header, max(1, width - 3)), style=muted_style)
         if self._shimmer is not None:
             start = len(connector)
             for style, part in self._shimmer(label, elapsed):
@@ -187,7 +189,7 @@ class AppendInput:
             row += transcript_view.crop_cells(preview, max(0, width - len(prefix)), middle=True)
             rows.append(row)
         return Group(self._spinner, *(
-            Text(transcript_view.crop_cells(row, width), style="#8b949e", no_wrap=True)
+            Text(transcript_view.crop_cells(row, width), style=muted_style, no_wrap=True)
             for row in rows))
 
     def set_draft(self, text):

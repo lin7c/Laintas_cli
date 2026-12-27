@@ -352,7 +352,7 @@ def tool_row(event: dict, width: int) -> str:
         hint_plain, tool_meta(event), width,
         hint_middle=(tool_name != "shell.exec"))
     row = (f"  {status_dot(bool(event.get('ok')))} "
-           f"[accent.dim]{escape(name)}[/accent.dim]"
+           f"[tool.name]{escape(name)}[/tool.name]"
            f"  [muted]{escape(hint)}[/muted]")
     if meta:
         row += f"  [muted]{escape(meta)}[/muted]"
@@ -398,7 +398,7 @@ def read_group_row(hints: list) -> str:
     if query_text:
         label = f'{label} "{query_text}"'
     noun = singular if len(unique_reads) == 1 else plural
-    return (f"  [success]{symbols.DOT}[/success] [accent.dim]{label}[/accent.dim]  "
+    return (f"  [success]{symbols.DOT}[/success] [tool.name]{label}[/tool.name]  "
             f"[muted]{len(unique_reads)} {noun} {symbols.BULLET} {read_tail}[/muted]")
 
 
@@ -412,7 +412,7 @@ def bg_print(console, markup_text: str, width: int = 0) -> None:
     except Exception:
         text = Text(markup_text)
     text.set_length(width)
-    text.stylize("surface")
+    text.stylize_before("surface")
     with terminal_theme.authored_styles():
         console.print(text, highlight=False)
 
@@ -434,7 +434,7 @@ def _bg_print_group(console, markup_lines: list) -> None:
         except Exception:
             text = Text(markup_text)
         text.set_length(width)
-        text.stylize("surface")
+        text.stylize_before("surface")
         texts.append(text)
     with terminal_theme.authored_styles():
         console.print(Group(*texts), highlight=False)
@@ -480,11 +480,11 @@ def emit_simple_diff(console, diff_text: str, depth: int = 0, cap: int = 30) -> 
             continue
         if line.startswith("+") and not line.startswith("+++"):
             adds += 1
-            changed.append(("success", "┃+", new_no, line[1:]))
+            changed.append(("diff.add", "┃+", new_no, line[1:]))
             new_no += 1
         elif line.startswith("-") and not line.startswith("---"):
             dels += 1
-            changed.append(("error", "┃-", old_no, line[1:]))
+            changed.append(("diff.del", "┃-", old_no, line[1:]))
             old_no += 1
         elif line.startswith(" "):
             old_no += 1
@@ -500,8 +500,8 @@ def emit_simple_diff(console, diff_text: str, depth: int = 0, cap: int = 30) -> 
         return (f"{inner}[muted]{no:>4}[/muted] "
                 f"[{style}]{mark}{escape(text)}[/{style}]")
 
-    lines = [f"{inner}[accent]▍[/accent] [success]+{adds}[/success] "
-             f"[error]−{dels}[/error]"]
+    lines = [f"{inner}[accent]▍[/accent] [diff.add]+{adds}[/diff.add] "
+             f"[diff.del]−{dels}[/diff.del]"]
     if total <= cap:
         shown = changed
         hidden = 0

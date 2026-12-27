@@ -18,28 +18,12 @@
       "sha256": "1bcd1308b6311d58d248d701de65f45285c4ed14b212e60bc1aec00c7ccfe350"
     },
     {
-      "id": "laintas/blindpick",
-      "name": "blindpick",
-      "version": "3.2.0",
-      "description": "Run the same task with two models, compare them blind, and apply only the selected result",
-      "url": "https://cli.laintas.com/extensions/official/blindpick-3.2.0.lext",
-      "sha256": "f1a0f747ebc8bc0ceb308ac48a6552b992ca3df7ccb9671e47bcedbc78d6b8d0"
-    },
-    {
       "id": "laintas/canvas",
       "name": "canvas",
       "version": "1.0.0",
       "description": "Whiteboards in the terminal: view and draw .excalidraw boards, and let the agent draw on them",
       "url": "https://cli.laintas.com/extensions/official/canvas-1.0.0.lext",
       "sha256": "7b7287a6ba64c1a5a811c8b64a12710d41b9b264fcbb98efd586a924885b8a5e"
-    },
-    {
-      "id": "laintas/issues",
-      "name": "issues",
-      "version": "0.2.4",
-      "description": "Issues answers and personal tasks: choose applicants, accept delivery and chat privately in the CLI",
-      "url": "https://cli.laintas.com/extensions/official/issues-0.2.4.lext",
-      "sha256": "a4cd5ca4c18b50bdf8e6092aad08c8b4e0079baf6e6272488d970707fbc26282"
     },
     {
       "id": "laintas/project",
@@ -50,12 +34,12 @@
       "sha256": "7c32563a5dcc08b434ab2d8270d71d66433d3828d901cb16f47eab50c9ddc751"
     },
     {
-      "id": "laintas/swebench",
-      "name": "swebench",
-      "version": "1.0.0",
-      "description": "Generate SWE-bench predictions with laintas-cli; scoring stays with the official harness",
-      "url": "https://cli.laintas.com/extensions/official/swebench-1.0.0.lext",
-      "sha256": "29315187eb19a4a5a5f0a5863025dde23e7db76b038a414e1b68a7a863f386d3"
+      "id": "laintas/ssh",
+      "name": "ssh",
+      "version": "0.1.0",
+      "description": "SSH: connect to saved hosts with passwords from /vault -- enter a remote laintas-cli, attach it as a child terminal, or open a plain shell",
+      "url": "https://cli.laintas.com/extensions/official/ssh-0.1.0.lext",
+      "sha256": "835ae2bf9025a37748eaaf80f2471bfaa1c4f4a62dcc3115947e7eedae1f5b2c"
     },
     {
       "id": "laintas/whatsapp",
