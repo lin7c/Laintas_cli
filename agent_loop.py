@@ -1495,6 +1495,14 @@ class TerminalInfo:
     ssh_port: Optional[int] = None
     ssh_identity: Optional[str] = None
     ssh_remote_cli: Optional[str] = None
+    # Endloom VM/sandbox + seat metadata when kind == "endloom".
+    endloom_node: Optional[str] = None
+    endloom_env: Optional[str] = None
+    endloom_driver: Optional[str] = None
+    endloom_image: Optional[str] = None
+    endloom_role: Optional[str] = None
+    endloom_access: Optional[str] = None
+    endloom_ttl: Optional[int] = None
 
     @property
     def stationed_agent_ids(self) -> list:
@@ -1927,7 +1935,14 @@ def register_terminal(session, command: str, depth: int, name: str = None,
                       ssh_target: str = None,
                       ssh_port: int = None,
                       ssh_identity: str = None,
-                      ssh_remote_cli: str = None) -> str:
+                      ssh_remote_cli: str = None,
+                      endloom_node: str = None,
+                      endloom_env: str = None,
+                      endloom_driver: str = None,
+                      endloom_image: str = None,
+                      endloom_role: str = None,
+                      endloom_access: str = None,
+                      endloom_ttl: int = None) -> str:
     """Register a terminal under one parent; names are never replaced implicitly."""
     global _terminal_registry, _terminal_counter
     if name != "term0":
@@ -1982,11 +1997,19 @@ def register_terminal(session, command: str, depth: int, name: str = None,
             ssh_port=int(ssh_port) if ssh_port is not None else None,
             ssh_identity=ssh_identity or None,
             ssh_remote_cli=ssh_remote_cli or None,
+            endloom_node=endloom_node or None,
+            endloom_env=endloom_env or None,
+            endloom_driver=endloom_driver or None,
+            endloom_image=endloom_image or None,
+            endloom_role=endloom_role or None,
+            endloom_access=endloom_access or None,
+            endloom_ttl=int(endloom_ttl) if endloom_ttl else None,
         )
         import terminal_persistence
         inferred_ssh = terminal_persistence.infer_ssh_target(command, ssh_target or "")
         info.ssh_target = inferred_ssh or None
-        info.kind = kind or terminal_persistence.infer_kind(command, app_name or "", inferred_ssh)
+        info.kind = kind or terminal_persistence.infer_kind(
+            command, app_name or "", inferred_ssh, endloom_env or "", endloom_node or "")
         info.app_name = terminal_persistence.infer_app_name(command, app_name or "") or None
         if name == "term0":
             primaries = [
@@ -2114,6 +2137,12 @@ def unregister_terminal(name: str, *, forget_persisted: bool = True) -> bool:
     # Close subprocess/PTY outside _registry_lock so slow teardown never
     # stalls agent/terminal registry lookups across threads.
     if _session_to_close is not None:
+        if hasattr(_session_to_close, "destroy_on_close"):
+            seat_role = str((getattr(_session_to_close, "seat_info", None) or {}).get("role") or "")
+            if forget_persisted and seat_role != "guest":
+                _session_to_close.destroy_on_close = True
+            elif not forget_persisted:
+                _session_to_close.destroy_on_close = False
         try:
             _session_to_close.close()
         except Exception:

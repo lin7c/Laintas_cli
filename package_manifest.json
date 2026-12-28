@@ -20,6 +20,8 @@
     "station_service",
     "terminal_link",
     "terminal_link_runtime",
+    "terminal_backend",
+    "endloom_bridge",
     "station_ui",
     "detail_trace",
     "git_attribution",

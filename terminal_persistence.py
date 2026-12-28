@@ -38,11 +38,17 @@ KIND_NESTED_CLI = "nested_cli"
 KIND_APP = "app"
 KIND_SSH = "ssh"
 KIND_SSH_CLI = "ssh_cli"
-KNOWN_KINDS = (KIND_SHELL, KIND_NESTED_CLI, KIND_APP, KIND_SSH, KIND_SSH_CLI)
+KIND_ENDLOOM = "endloom"
+KNOWN_KINDS = (KIND_SHELL, KIND_NESTED_CLI, KIND_APP, KIND_SSH, KIND_SSH_CLI, KIND_ENDLOOM)
 APP_COMMAND_PREFIX = "laintas-cli app:"
 SSH_COMMAND_PREFIX = "ssh:"
 SSH_CLI_COMMAND_PREFIX = "ssh-cli:"
+ENDLOOM_COMMAND_PREFIX = "endloom:"
 _SSH_TARGET_RE = re.compile(r"^[A-Za-z0-9._@:\[\]-]{1,253}$")
+_ENDLOOM_IDENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+_ENDLOOM_DRIVERS = ("native", "docker", "microvm")
+_ENDLOOM_ROLES = ("owner", "guest", "operator")
+_ENDLOOM_ACCESS = ("", "rw", "ro")
 _REMOTE_CLI_FORBIDDEN = frozenset(";&|`$<>\n\r\x00")
 
 
@@ -350,8 +356,65 @@ def deliver_ssh_bootstrap(sub, launch: dict) -> None:
         raise
 
 
-def infer_kind(command: str = "", app_name: str = "", ssh_target: str = "") -> str:
+def validate_endloom_node(node) -> Optional[str]:
+    if node is None:
+        return None
+    raw = str(node).strip()
+    if not raw:
+        return None
+    if raw.startswith("remote:"):
+        raw = raw[len("remote:"):]
+    if not _ENDLOOM_IDENT_RE.fullmatch(raw):
+        raise ValueError("Invalid Endloom node name (use 1-64 letters, digits, '.', '_', or '-').")
+    return raw
+
+
+def validate_endloom_driver(driver) -> str:
+    raw = str(driver or "native").strip().lower() or "native"
+    if raw not in _ENDLOOM_DRIVERS:
+        raise ValueError(f"Invalid Endloom driver {raw!r}; choose from {', '.join(_ENDLOOM_DRIVERS)}.")
+    return raw
+
+
+def validate_endloom_role(role) -> str:
+    raw = str(role or "owner").strip().lower() or "owner"
+    if raw not in _ENDLOOM_ROLES:
+        raise ValueError(f"Invalid Endloom seat role {raw!r}; choose from {', '.join(_ENDLOOM_ROLES)}.")
+    return raw
+
+
+def validate_endloom_access(access) -> str:
+    raw = str(access or "").strip().lower()
+    if raw not in _ENDLOOM_ACCESS:
+        raise ValueError("Invalid Endloom seat access; choose 'rw' or 'ro'.")
+    return raw
+
+
+def validate_endloom_ttl(ttl) -> int:
+    if ttl is None or ttl == "":
+        return 0
+    if isinstance(ttl, bool):
+        raise ValueError("Endloom TTL must be a non-negative integer (seconds).")
+    try:
+        num = int(ttl)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Endloom TTL must be a non-negative integer (seconds).") from exc
+    if num < 0 or num > 30 * 86400:
+        raise ValueError("Endloom TTL must be between 0 and 2592000 seconds.")
+    return num
+
+
+def format_endloom_command(env_name: str, *, node: Optional[str] = None,
+                           driver: str = "native", role: str = "owner") -> str:
+    loc = f"{node}/{env_name}" if node else env_name
+    return f"{ENDLOOM_COMMAND_PREFIX}{loc} ({driver},{role})"
+
+
+def infer_kind(command: str = "", app_name: str = "", ssh_target: str = "",
+               endloom_env: str = "", endloom_node: str = "") -> str:
     command = str(command or "")
+    if endloom_env or endloom_node or command.startswith(ENDLOOM_COMMAND_PREFIX):
+        return KIND_ENDLOOM
     if command.startswith(SSH_CLI_COMMAND_PREFIX):
         return KIND_SSH_CLI
     if ssh_target or command.startswith(SSH_COMMAND_PREFIX):
@@ -392,10 +455,12 @@ def serialize_terminal(info) -> Optional[dict]:
         return None
     command = str(getattr(info, "command", "") or "")
     ssh_target = infer_ssh_target(command, getattr(info, "ssh_target", "") or "")
+    endloom_env = str(getattr(info, "endloom_env", "") or "")
+    endloom_node = str(getattr(info, "endloom_node", "") or "")
     kind = str(getattr(info, "kind", "") or infer_kind(
-        command, getattr(info, "app_name", "") or "", ssh_target))
+        command, getattr(info, "app_name", "") or "", ssh_target, endloom_env, endloom_node))
     if kind not in KNOWN_KINDS:
-        kind = infer_kind(command, "", ssh_target)
+        kind = infer_kind(command, "", ssh_target, endloom_env, endloom_node)
     last_cwd = getattr(info, "last_cwd", None)
     if not last_cwd:
         session = getattr(info, "session", None)
@@ -433,6 +498,26 @@ def serialize_terminal(info) -> Optional[dict]:
     ssh_remote_cli = getattr(info, "ssh_remote_cli", None)
     if ssh_remote_cli:
         record["ssh_remote_cli"] = str(ssh_remote_cli)
+    if kind == KIND_ENDLOOM or endloom_env or endloom_node:
+        if endloom_env:
+            record["endloom_env"] = endloom_env
+        if endloom_node:
+            record["endloom_node"] = endloom_node
+        endloom_driver = getattr(info, "endloom_driver", None)
+        if endloom_driver:
+            record["endloom_driver"] = str(endloom_driver)
+        endloom_image = getattr(info, "endloom_image", None)
+        if endloom_image:
+            record["endloom_image"] = str(endloom_image)
+        endloom_role = getattr(info, "endloom_role", None)
+        if endloom_role:
+            record["endloom_role"] = str(endloom_role)
+        endloom_access = getattr(info, "endloom_access", None)
+        if endloom_access:
+            record["endloom_access"] = str(endloom_access)
+        endloom_ttl = getattr(info, "endloom_ttl", None)
+        if endloom_ttl:
+            record["endloom_ttl"] = int(endloom_ttl)
     return record
 
 

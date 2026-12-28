@@ -426,6 +426,13 @@ def start_service(runtime, session, deps, notice, registry=None):
         transport.close()
         raise
     atexit.register(link.stop_service)
+    if os.environ.get("LAINTAS_ENDLOOM_LINK", "").strip().lower() in ("1", "true", "yes"):
+        try:
+            import endloom_bridge
+            bridge = endloom_bridge.attach_endloom_mesh(service)
+            atexit.register(bridge.close)
+        except Exception as exc:
+            notice(f"Endloom mesh link inactive: {exc}")
     raw = os.environ.pop("LAINTAS_TERM_INVITE", "")
     if raw:
         invite = json.loads(raw)

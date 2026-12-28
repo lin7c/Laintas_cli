@@ -484,8 +484,27 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         requested = "ssh_cli"
     elif requested == "ssh":
         requested = "ssh_cli" if bool((body or {}).get("ssh_cli")) else "ssh"
+    elif requested == "endloom":
+        requested = "endloom"
     else:
-        return 400, {"error": "kind must be 'cli' (a nested laintas-cli terminal), 'shell', 'ssh', or 'ssh_cli'"}
+        return 400, {"error": "kind must be 'cli' (a nested laintas-cli terminal), 'shell', 'ssh', 'ssh_cli', or 'endloom'"}
+    endloom_node = None
+    endloom_driver = "native"
+    endloom_image = ""
+    endloom_role = "owner"
+    endloom_access = ""
+    endloom_ttl = 0
+    if requested == "endloom":
+        import terminal_persistence as _tp
+        try:
+            endloom_node = _tp.validate_endloom_node((body or {}).get("endloom_node") or (body or {}).get("node"))
+            endloom_driver = _tp.validate_endloom_driver((body or {}).get("endloom_driver") or (body or {}).get("driver"))
+            endloom_image = str((body or {}).get("endloom_image") or (body or {}).get("image") or "").strip()
+            endloom_role = _tp.validate_endloom_role((body or {}).get("endloom_role") or (body or {}).get("role"))
+            endloom_access = _tp.validate_endloom_access((body or {}).get("endloom_access") or (body or {}).get("access"))
+            endloom_ttl = _tp.validate_endloom_ttl((body or {}).get("endloom_ttl") or (body or {}).get("ttl"))
+        except ValueError as exc:
+            return 400, {"error": str(exc)}
     ssh_target = None
     ssh_port = None
     ssh_identity = None
@@ -599,6 +618,64 @@ def create_host_terminal(body: dict) -> tuple[int, dict]:
         lain_cmd = ssh_cmd
         command = f"ssh:{ssh_target}"
         kind = "ssh"
+    elif requested == "endloom":
+        import terminal_backend as _tb
+        import terminal_persistence as _tp
+        owner = runtime.get_current_agent() or runtime.get_agent("primary")
+        sub = None
+        try:
+            backend = _tb.EndloomTerminalBackend()
+            sub = backend.spawn_terminal(_tb.TerminalSpawnSpec(
+                name=name,
+                principal=owner.id if owner else "primary",
+                role=endloom_role,
+                access=endloom_access,
+                ttl_seconds=endloom_ttl,
+                workdir="" if endloom_node else os.getcwd(),
+                driver=endloom_driver,
+                image=endloom_image,
+                node=endloom_node,
+                destroy_env_on_close=False,
+            ))
+            if not sub.is_alive():
+                raise RuntimeError("Endloom terminal did not start")
+            display_cmd = _tp.format_endloom_command(
+                name, node=endloom_node, driver=endloom_driver, role=endloom_role)
+            runtime.register_terminal(
+                sub,
+                display_cmd,
+                0,
+                name=name,
+                parent_terminal="term0",
+                kind=_tp.KIND_ENDLOOM,
+                endloom_node=endloom_node,
+                endloom_env=name,
+                endloom_driver=endloom_driver,
+                endloom_image=endloom_image or None,
+                endloom_role=endloom_role,
+                endloom_access=endloom_access or None,
+                endloom_ttl=endloom_ttl or None,
+            )
+        except Exception as exc:
+            if sub is not None:
+                try:
+                    sub.close()
+                except Exception:
+                    pass
+            return 500, {"error": f"Could not create Endloom terminal '{name}': {exc}"}
+        return 200, {
+            "ok": True,
+            "terminal": {
+                "name": name,
+                "kind": _tp.KIND_ENDLOOM,
+                "command": display_cmd,
+                "endloom_node": endloom_node,
+                "endloom_env": name,
+                "endloom_driver": endloom_driver,
+                "endloom_role": endloom_role,
+                "seat_id": sub.seat_id,
+            },
+        }
     else:
         lain_cmd = cli.DEFAULT_SHELL
         command = cli.DEFAULT_SHELL

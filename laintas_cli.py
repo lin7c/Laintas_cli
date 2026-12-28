@@ -24586,6 +24586,34 @@ def _create_restored_terminal_session(record: dict, agent_registry=None):
     last_cwd = str(record.get("last_cwd") or "") or None
     if last_cwd and not os.path.isdir(last_cwd):
         last_cwd = os.getcwd()
+    if kind == terminal_persistence.KIND_ENDLOOM:
+        import terminal_backend as _tb
+        env_name = str(record.get("endloom_env") or record.get("name") or "").strip()
+        node = terminal_persistence.validate_endloom_node(record.get("endloom_node"))
+        driver = terminal_persistence.validate_endloom_driver(record.get("endloom_driver"))
+        image = str(record.get("endloom_image") or "").strip()
+        role = terminal_persistence.validate_endloom_role(record.get("endloom_role"))
+        access = terminal_persistence.validate_endloom_access(record.get("endloom_access"))
+        ttl = terminal_persistence.validate_endloom_ttl(record.get("endloom_ttl"))
+        owner = get_current_agent() or get_agent("primary")
+        principal = str(record.get("stationed_agent_id") or (owner.id if owner else "primary"))
+        backend = _tb.EndloomTerminalBackend()
+        sub = backend.spawn_terminal(_tb.TerminalSpawnSpec(
+            name=env_name,
+            principal=principal,
+            role=role,
+            access=access,
+            ttl_seconds=ttl,
+            workdir=last_cwd or "",
+            driver=driver,
+            image=image,
+            node=node,
+            destroy_env_on_close=False,
+        ))
+        if not sub.is_alive():
+            sub.close()
+            raise RuntimeError(f"Endloom terminal '{record.get('name')}' exited during restore")
+        return sub
     if kind == terminal_persistence.KIND_SSH_CLI:
         ssh_target = terminal_persistence.infer_ssh_target(
             record.get("command") or "", record.get("ssh_target") or "")
@@ -25640,6 +25668,24 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 console.print(escape("This terminal: " + service.transport.ref))
                 for peer in service.transport.peers(all_accounts=True):
                     console.print(escape(f"{peer['ref']} · account {peer.get('user_id') or 'local'} · pid {peer['pid']}"))
+                try:
+                    import endloom_bridge as _eb
+                    el_cli = _eb.EndloomClient()
+                    if el_cli.available():
+                        el_st = el_cli.status()
+                        local_node = el_st.get("node") or ""
+                        console.print(escape(
+                            f"Endloom mesh: node {local_node} ({el_st.get('mesh_ip') or 'local'})"
+                            + (" [connected]" if el_st.get("connected") else " [local-only]")
+                        ))
+                        for ep in el_st.get("peers") or []:
+                            envs = ", ".join(ep.get("envs") or []) or "no envs"
+                            console.print(escape(
+                                f"  remote:{ep.get('node')} · {ep.get('mesh_ip') or '-'} · "
+                                f"{ep.get('mesh_dns') or ''} · [{envs}]"
+                            ))
+                except Exception:
+                    pass
             elif action == "adopt" and len(parts) == 5 and parts[3] == "--name":
                 owner = get_current_agent()
                 invitation = service.adopt(parts[2], parts[4], owner.id if owner else "")
@@ -25680,13 +25726,28 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
     elif (len(parts) >= 2
           and parts[1].lower() not in {"rename", "peers", "adopt", "accept", "release"}
           and not parts[1].startswith("--")):
-        # /t <name> [--cli|--shell|--ssh <target> [--cli] [--remote-cli <cmd>] [-p <port>] [-i <key>]]
+        # /t <name> [--cli|--shell|--ssh <target> [--cli] ...|--endloom [--on <node>] [--driver ...] [--image ...] [--role ...] [--access ...] [--ttl <sec>]]
         # --cli (default) starts a nested laintas-cli. --shell starts a plain shell.
         # --ssh <target> starts a first-class remote SSH shell sub-terminal.
         # --ssh <target> --cli (or --ssh-cli <target>) starts a remote laintas-cli over SSH tunnels.
+        # --endloom starts an Endloom isolated VM/sandbox seat terminal (local or remote mesh node).
         name = parts[1]
         want_shell = False
         explicit_cli = False
+        want_endloom = False
+        endloom_node_raw = None
+        endloom_driver_raw = None
+        endloom_image_raw = None
+        endloom_role_raw = None
+        endloom_access_raw = None
+        endloom_ttl_raw = None
+        # Shorthand: `/term gpu-box/dev` -> Endloom remote node "gpu-box", env "dev"
+        if "/" in name and name.count("/") == 1:
+            sh_node, sh_env = name.split("/", 1)
+            if sh_node and sh_env:
+                want_endloom = True
+                endloom_node_raw = sh_node
+                name = sh_env
         ssh_target_raw = None
         ssh_cli_target_raw = None
         ssh_port_raw = None
@@ -25701,6 +25762,75 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 idx += 1
             elif low == "--shell":
                 want_shell = True
+                idx += 1
+            elif low == "--endloom":
+                want_endloom = True
+                idx += 1
+            elif low in {"--on", "--node"}:
+                if idx + 1 >= len(parts):
+                    console.print("[red]--on requires an Endloom node name.[/red]")
+                    return False
+                want_endloom = True
+                endloom_node_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--on=") or low.startswith("--node="):
+                want_endloom = True
+                endloom_node_raw = tok.split("=", 1)[1]
+                idx += 1
+            elif low == "--driver":
+                if idx + 1 >= len(parts):
+                    console.print("[red]--driver requires native, docker, or microvm.[/red]")
+                    return False
+                want_endloom = True
+                endloom_driver_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--driver="):
+                want_endloom = True
+                endloom_driver_raw = tok.split("=", 1)[1]
+                idx += 1
+            elif low == "--image":
+                if idx + 1 >= len(parts):
+                    console.print("[red]--image requires an image name.[/red]")
+                    return False
+                want_endloom = True
+                endloom_image_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--image="):
+                want_endloom = True
+                endloom_image_raw = tok.split("=", 1)[1]
+                idx += 1
+            elif low == "--role":
+                if idx + 1 >= len(parts):
+                    console.print("[red]--role requires owner, guest, or operator.[/red]")
+                    return False
+                want_endloom = True
+                endloom_role_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--role="):
+                want_endloom = True
+                endloom_role_raw = tok.split("=", 1)[1]
+                idx += 1
+            elif low == "--access":
+                if idx + 1 >= len(parts):
+                    console.print("[red]--access requires rw or ro.[/red]")
+                    return False
+                want_endloom = True
+                endloom_access_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--access="):
+                want_endloom = True
+                endloom_access_raw = tok.split("=", 1)[1]
+                idx += 1
+            elif low == "--ttl":
+                if idx + 1 >= len(parts):
+                    console.print("[red]--ttl requires lease seconds.[/red]")
+                    return False
+                want_endloom = True
+                endloom_ttl_raw = parts[idx + 1]
+                idx += 2
+            elif low.startswith("--ttl="):
+                want_endloom = True
+                endloom_ttl_raw = tok.split("=", 1)[1]
                 idx += 1
             elif low == "--ssh":
                 if idx + 1 >= len(parts):
@@ -25759,6 +25889,9 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
             or (ssh_target_raw is not None and explicit_cli)
         )
         want_ssh = bool(ssh_target_raw is not None and not want_ssh_cli)
+        if want_endloom and (explicit_cli or want_ssh or want_ssh_cli):
+            console.print("[red]Choose only one of --cli, --shell, --ssh, or --endloom.[/red]")
+            return False
         if want_shell and (explicit_cli or want_ssh or want_ssh_cli):
             console.print("[red]Choose only one of --cli, --shell, or --ssh.[/red]")
             return False
@@ -25773,6 +25906,29 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 "[red]Invalid terminal name. Use letters, numbers, dot, "
                 "underscore, or hyphen; term0 is reserved.[/red]")
             return False
+        # Transparently route plain --shell to Endloom when LAINTAS_TERMINAL_BACKEND=endloom.
+        if (want_shell and not want_endloom
+                and os.environ.get("LAINTAS_TERMINAL_BACKEND", "").strip().lower() == "endloom"):
+            want_endloom = True
+            want_shell = False
+        endloom_node = None
+        endloom_driver = "native"
+        endloom_image = ""
+        endloom_role = "owner"
+        endloom_access = ""
+        endloom_ttl = 0
+        if want_endloom:
+            import terminal_persistence as _tp
+            try:
+                endloom_node = _tp.validate_endloom_node(endloom_node_raw)
+                endloom_driver = _tp.validate_endloom_driver(endloom_driver_raw)
+                endloom_image = str(endloom_image_raw or "").strip()
+                endloom_role = _tp.validate_endloom_role(endloom_role_raw)
+                endloom_access = _tp.validate_endloom_access(endloom_access_raw)
+                endloom_ttl = _tp.validate_endloom_ttl(endloom_ttl_raw)
+            except ValueError as exc:
+                console.print(f"[red]{escape(str(exc))}[/red]")
+                return False
         ssh_target = None
         ssh_port = None
         ssh_identity = None
@@ -25815,7 +25971,9 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
             ) or _LOCAL_TERMINAL_NAME
             try:
                 terminal_link.check_terminal_creation()
-                if want_ssh_cli:
+                if want_endloom:
+                    pass
+                elif want_ssh_cli:
                     import terminal_persistence as _tp
                     try:
                         service = terminal_link.get_service()
@@ -25865,7 +26023,9 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
             except Exception as exc:
                 console.print(escape(str(exc)))
                 return False
-            if want_ssh or want_ssh_cli:
+            if want_endloom:
+                lain_cmd = ""
+            elif want_ssh or want_ssh_cli:
                 lain_cmd = ssh_cmd
             elif want_shell:
                 lain_cmd = DEFAULT_SHELL
@@ -25879,46 +26039,83 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 )
             sub = None
             try:
-                sub = SubTerminalSession(lain_cmd, use_tmux=False)
-                sub.start()
-                if want_ssh_cli:
-                    _tp.deliver_ssh_bootstrap(sub, launch)
-                time.sleep(0.1)
-                if not sub.is_alive():
-                    raise RuntimeError("Terminal did not start")
-                sub.read_output(timeout=0.1)
-                use_cli = (not want_shell) and (not want_ssh) and (not want_ssh_cli) and service is not None
-                reg_kwargs = {
-                    "name": name,
-                    # Registry keys are local to this CLI; parent_identity
-                    # is the public name passed to the nested process.
-                    "parent_terminal": "term0",
-                    "kind": (
-                        "ssh_cli" if want_ssh_cli
-                        else "ssh" if want_ssh
-                        else ("nested_cli" if use_cli else "shell")
-                    ),
-                }
-                if want_ssh or want_ssh_cli:
-                    reg_kwargs["ssh_target"] = ssh_target
-                    if ssh_port is not None:
-                        reg_kwargs["ssh_port"] = ssh_port
-                    if ssh_identity:
-                        reg_kwargs["ssh_identity"] = ssh_identity
-                if want_ssh_cli and ssh_remote_cli:
-                    reg_kwargs["ssh_remote_cli"] = ssh_remote_cli
-                if invitation is not None:
-                    reg_kwargs["link_creation_id"] = invitation["id"]
-                display_cmd = (
-                    f"ssh-cli:{ssh_target}" if want_ssh_cli
-                    else f"ssh:{ssh_target}" if want_ssh
-                    else ("laintas-cli" if use_cli else DEFAULT_SHELL)
-                )
-                register_terminal(sub, display_cmd, 0, **reg_kwargs)
-                if invitation is not None:
-                    term_info = get_terminal(name)
-                    if term_info is not None:
-                        term_info.link_creation_id = invitation["id"]
+                if want_endloom:
+                    import terminal_backend as _tb
+                    import terminal_persistence as _tp
+                    owner = get_current_agent() or get_agent("primary")
+                    backend = _tb.EndloomTerminalBackend()
+                    sub = backend.spawn_terminal(_tb.TerminalSpawnSpec(
+                        name=name,
+                        principal=owner.id if owner else "primary",
+                        role=endloom_role,
+                        access=endloom_access,
+                        ttl_seconds=endloom_ttl,
+                        workdir="" if endloom_node else os.getcwd(),
+                        driver=endloom_driver,
+                        image=endloom_image,
+                        node=endloom_node,
+                        destroy_env_on_close=False,
+                    ))
+                    if not sub.is_alive():
+                        raise RuntimeError("Endloom terminal did not start")
+                    display_cmd = _tp.format_endloom_command(
+                        name, node=endloom_node, driver=endloom_driver, role=endloom_role)
+                    register_terminal(
+                        sub,
+                        display_cmd,
+                        0,
+                        name=name,
+                        parent_terminal="term0",
+                        kind=_tp.KIND_ENDLOOM,
+                        endloom_node=endloom_node,
+                        endloom_env=name,
+                        endloom_driver=endloom_driver,
+                        endloom_image=endloom_image or None,
+                        endloom_role=endloom_role,
+                        endloom_access=endloom_access or None,
+                        endloom_ttl=endloom_ttl or None,
+                    )
+                else:
+                    sub = SubTerminalSession(lain_cmd, use_tmux=False)
+                    sub.start()
+                    if want_ssh_cli:
+                        _tp.deliver_ssh_bootstrap(sub, launch)
+                    time.sleep(0.1)
+                    if not sub.is_alive():
+                        raise RuntimeError("Terminal did not start")
+                    sub.read_output(timeout=0.1)
+                    use_cli = (not want_shell) and (not want_ssh) and (not want_ssh_cli) and service is not None
+                    reg_kwargs = {
+                        "name": name,
+                        # Registry keys are local to this CLI; parent_identity
+                        # is the public name passed to the nested process.
+                        "parent_terminal": "term0",
+                        "kind": (
+                            "ssh_cli" if want_ssh_cli
+                            else "ssh" if want_ssh
+                            else ("nested_cli" if use_cli else "shell")
+                        ),
+                    }
+                    if want_ssh or want_ssh_cli:
+                        reg_kwargs["ssh_target"] = ssh_target
+                        if ssh_port is not None:
+                            reg_kwargs["ssh_port"] = ssh_port
+                        if ssh_identity:
+                            reg_kwargs["ssh_identity"] = ssh_identity
+                    if want_ssh_cli and ssh_remote_cli:
+                        reg_kwargs["ssh_remote_cli"] = ssh_remote_cli
+                    if invitation is not None:
+                        reg_kwargs["link_creation_id"] = invitation["id"]
+                    display_cmd = (
+                        f"ssh-cli:{ssh_target}" if want_ssh_cli
+                        else f"ssh:{ssh_target}" if want_ssh
+                        else ("laintas-cli" if use_cli else DEFAULT_SHELL)
+                    )
+                    register_terminal(sub, display_cmd, 0, **reg_kwargs)
+                    if invitation is not None:
+                        term_info = get_terminal(name)
+                        if term_info is not None:
+                            term_info.link_creation_id = invitation["id"]
             except BaseException as exc:
                 if sub is not None:
                     try:
@@ -25935,7 +26132,13 @@ def _cmd_term(parts: list, agent_registry: AgentRegistry, interactive_session) -
                 console.print(
                     f"[red]Could not create terminal '{name}': {exc}[/red]")
                 return False
-            if want_ssh_cli:
+            if want_endloom:
+                loc = f"{endloom_node}/{name}" if endloom_node else name
+                console.print(
+                    f"[green]Created Endloom terminal [bold]{escape(name)}[/bold] → "
+                    f"[bold]{escape(loc)}[/bold] ({escape(endloom_driver)}, seat={escape(endloom_role)}). "
+                    "Use /t to enter or /send to run commands.[/green]")
+            elif want_ssh_cli:
                 port_note = f" (port {ssh_port})" if ssh_port else ""
                 console.print(
                     f"[green]Created remote CLI terminal [bold]{escape(name)}[/bold] → "

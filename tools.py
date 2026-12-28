@@ -5099,19 +5099,71 @@ def _bi_agent_station(params: dict, ctx: ToolCtx) -> dict:
             ctx.unregister_terminal(name)
 
         shell_cmd = os.environ.get("SHELL", "/bin/bash")
-        sub = ctx.deps.SubTerminalSession(shell_cmd)
-        sub.start()
-        time.sleep(0.1)
-        if not sub.is_alive():
-            return {"ok": False, "error": f"failed to start terminal '{name}'"}
-        sub.read_output(timeout=0.1)
-        try:
-            ctx.register_terminal(
-                sub, shell_cmd, ctx.depth, name=name,
-                parent_terminal=current_terminal)
-        except Exception as exc:
-            sub.close()
-            return {"ok": False, "error": f"could not register terminal '{name}': {exc}"}
+        use_endloom = (
+            bool(params.get("endloom"))
+            or bool(params.get("endloom_node"))
+            or os.environ.get("LAINTAS_TERMINAL_BACKEND", "").strip().lower() == "endloom"
+        )
+        if use_endloom:
+            import terminal_backend as _tb
+            import terminal_persistence as _tp
+            try:
+                el_node = _tp.validate_endloom_node(params.get("endloom_node"))
+                el_driver = _tp.validate_endloom_driver(params.get("endloom_driver"))
+                el_image = str(params.get("endloom_image") or "").strip()
+                el_role = _tp.validate_endloom_role(params.get("endloom_role") or "owner")
+                el_access = _tp.validate_endloom_access(params.get("endloom_access"))
+                el_ttl = _tp.validate_endloom_ttl(params.get("endloom_ttl"))
+                backend = _tb.EndloomTerminalBackend()
+                sub = backend.spawn_terminal(_tb.TerminalSpawnSpec(
+                    name=name,
+                    principal=target_agent.id,
+                    role=el_role,
+                    access=el_access,
+                    ttl_seconds=el_ttl,
+                    workdir="" if el_node else (ctx.cwd or os.getcwd()),
+                    driver=el_driver,
+                    image=el_image,
+                    node=el_node,
+                    destroy_env_on_close=False,
+                ))
+            except Exception as exc:
+                return {"ok": False, "error": f"failed to start Endloom terminal '{name}': {exc}"}
+            if not sub.is_alive():
+                sub.close()
+                return {"ok": False, "error": f"failed to start Endloom terminal '{name}'"}
+            display_cmd = _tp.format_endloom_command(
+                name, node=el_node, driver=el_driver, role=el_role)
+            try:
+                ctx.register_terminal(
+                    sub, display_cmd, ctx.depth, name=name,
+                    parent_terminal=current_terminal,
+                    kind=_tp.KIND_ENDLOOM,
+                    endloom_node=el_node,
+                    endloom_env=name,
+                    endloom_driver=el_driver,
+                    endloom_image=el_image or None,
+                    endloom_role=el_role,
+                    endloom_access=el_access or None,
+                    endloom_ttl=el_ttl or None,
+                )
+            except Exception as exc:
+                sub.close()
+                return {"ok": False, "error": f"could not register Endloom terminal '{name}': {exc}"}
+        else:
+            sub = ctx.deps.SubTerminalSession(shell_cmd)
+            sub.start()
+            time.sleep(0.1)
+            if not sub.is_alive():
+                return {"ok": False, "error": f"failed to start terminal '{name}'"}
+            sub.read_output(timeout=0.1)
+            try:
+                ctx.register_terminal(
+                    sub, shell_cmd, ctx.depth, name=name,
+                    parent_terminal=current_terminal)
+            except Exception as exc:
+                sub.close()
+                return {"ok": False, "error": f"could not register terminal '{name}': {exc}"}
     if ctx.station_agent is not None:
         if not ctx.station_agent(target_agent.id, name):
             if ctx.unregister_terminal is not None:
@@ -6367,7 +6419,83 @@ def _bi_terminal_create(params: dict, ctx: ToolCtx) -> dict:
     owner = ctx.get_agent(ctx.agent_id) if ctx.get_agent and ctx.agent_id else None
     import agent_loop as _al
     parent_terminal = _al.agent_deployment_terminal(owner) or "term0"
+    want_endloom = bool(
+        params.get("endloom")
+        or params.get("endloom_node")
+        or params.get("endloom_driver")
+        or str(params.get("kind") or "").strip().lower() == "endloom"
+    )
     ssh_raw = (params.get("ssh") or params.get("ssh_target") or "").strip()
+    if want_endloom and ssh_raw:
+        return {"ok": False, "error": "choose either 'endloom' or 'ssh', not both"}
+    if want_endloom:
+        import terminal_backend as _tb
+        import terminal_persistence as _tp
+        try:
+            el_node = _tp.validate_endloom_node(params.get("endloom_node"))
+            el_driver = _tp.validate_endloom_driver(params.get("endloom_driver"))
+            el_image = str(params.get("endloom_image") or "").strip()
+            el_role = _tp.validate_endloom_role(params.get("endloom_role") or "owner")
+            el_access = _tp.validate_endloom_access(params.get("endloom_access"))
+            el_ttl = _tp.validate_endloom_ttl(params.get("endloom_ttl"))
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        sub = None
+        phase = "start"
+        try:
+            backend = _tb.EndloomTerminalBackend()
+            sub = backend.spawn_terminal(_tb.TerminalSpawnSpec(
+                name=name,
+                principal=owner.id if owner else (ctx.agent_id or "primary"),
+                role=el_role,
+                access=el_access,
+                ttl_seconds=el_ttl,
+                workdir="" if el_node else (ctx.cwd or os.getcwd()),
+                driver=el_driver,
+                image=el_image,
+                node=el_node,
+                destroy_env_on_close=False,
+            ))
+            if not sub.is_alive():
+                raise RuntimeError("Endloom seat PTY exited")
+            display_cmd = _tp.format_endloom_command(
+                name, node=el_node, driver=el_driver, role=el_role)
+            phase = "register"
+            ctx.register_terminal(
+                sub,
+                display_cmd,
+                ctx.depth,
+                name=name,
+                parent_terminal=parent_terminal,
+                kind=_tp.KIND_ENDLOOM,
+                endloom_node=el_node,
+                endloom_env=name,
+                endloom_driver=el_driver,
+                endloom_image=el_image or None,
+                endloom_role=el_role,
+                endloom_access=el_access or None,
+                endloom_ttl=el_ttl or None,
+            )
+        except BaseException as exc:
+            if sub is not None:
+                try:
+                    sub.close()
+                except Exception:
+                    pass
+            if not isinstance(exc, Exception):
+                raise
+            return {"ok": False, "error": f"could not {phase} Endloom terminal '{name}': {exc}"}
+        loc = f"{el_node}/{name}" if el_node else name
+        return {
+            "ok": True,
+            "result": f"Created Endloom sub-terminal {name} -> {loc} ({el_driver}, role={el_role})",
+            "terminal": name,
+            "kind": _tp.KIND_ENDLOOM,
+            "endloom_node": el_node,
+            "endloom_env": name,
+            "endloom_driver": el_driver,
+            "seat_id": sub.seat_id,
+        }
     want_ssh_cli = bool(
         params.get("ssh_cli")
         or str(params.get("kind") or "").strip().lower() in {"ssh_cli", "ssh-cli"}
@@ -6546,7 +6674,14 @@ def _bi_terminal_list(params: dict, ctx: ToolCtx) -> dict:
         stationed = f" [stationed: {', '.join(t.stationed_agent_ids)}]" if t.stationed_agent_ids else ""
         trigger = f" [trigger: {t.trigger_pattern!r}]" if t.trigger_pattern else ""
         parent = f" [parent: {t.parent_terminal}]" if t.parent_terminal else " [root]"
-        if getattr(t, "kind", "") == "ssh_cli" and getattr(t, "ssh_target", None):
+        if getattr(t, "kind", "") == "endloom":
+            loc = (f"{t.endloom_node}/{t.endloom_env or t.name}"
+                   if getattr(t, "endloom_node", None)
+                   else (getattr(t, "endloom_env", None) or t.name))
+            drv = getattr(t, "endloom_driver", None) or "native"
+            role = getattr(t, "endloom_role", None) or "owner"
+            ssh_tag = f" [endloom: {loc} ({drv},{role})]"
+        elif getattr(t, "kind", "") == "ssh_cli" and getattr(t, "ssh_target", None):
             ssh_tag = f" [ssh-cli: {t.ssh_target}]"
         elif getattr(t, "ssh_target", None):
             ssh_tag = f" [ssh: {t.ssh_target}]"
@@ -6578,11 +6713,26 @@ def _bi_terminal_exec(params: dict, ctx: ToolCtx) -> dict:
             return {"ok": False, "error": f"terminal '{name}' already exists and is alive; terminate it first"}
         if existing and ctx.unregister_terminal:
             ctx.unregister_terminal(name)
-    sub = ctx.deps.SubTerminalSession(command)
-    sub.start()
-    time.sleep(0.2)
-    if sub.is_alive():
-        sub.read_output(timeout=0.1)
+    if os.environ.get("LAINTAS_TERMINAL_BACKEND", "").strip().lower() == "endloom":
+        import terminal_backend as _tb
+        try:
+            backend = _tb.EndloomTerminalBackend()
+            sub = backend.spawn_terminal(_tb.TerminalSpawnSpec(
+                name=name,
+                command=command,
+                principal=ctx.agent_id or "primary",
+                role="owner",
+                workdir=ctx.cwd or os.getcwd(),
+                destroy_env_on_close=True,
+            ))
+        except Exception as exc:
+            return {"ok": False, "error": f"Endloom terminal.exec failed: {exc}"}
+    else:
+        sub = ctx.deps.SubTerminalSession(command)
+        sub.start()
+        time.sleep(0.2)
+        if sub.is_alive():
+            sub.read_output(timeout=0.1)
     owner = ctx.get_agent(ctx.agent_id) if ctx.get_agent and ctx.agent_id else None
     import agent_loop as _al
     parent_terminal = _al.agent_deployment_terminal(owner) or "term0"
@@ -11811,6 +11961,37 @@ def register_builtin_tools() -> None:
                     "ssh_remote_cli": {
                         "type": "string",
                         "description": "Optional remote laintas-cli executable or command when ssh_cli is true (default: laintas-cli)",
+                    },
+                    "endloom": {
+                        "type": "boolean",
+                        "description": "When true, provision an isolated Endloom VM/sandbox seat terminal instead of a local nested CLI",
+                    },
+                    "endloom_node": {
+                        "type": "string",
+                        "description": "Optional remote Endloom mesh node name (e.g. 'gpu-box'); omit for local Endloom node",
+                    },
+                    "endloom_driver": {
+                        "type": "string",
+                        "enum": ["native", "docker", "microvm"],
+                        "description": "Endloom isolation driver (default: native)",
+                    },
+                    "endloom_image": {
+                        "type": "string",
+                        "description": "Optional container image when endloom_driver is 'docker'",
+                    },
+                    "endloom_role": {
+                        "type": "string",
+                        "enum": ["owner", "guest", "operator"],
+                        "description": "Endloom VM seat role aligned with agent stationing (default: owner)",
+                    },
+                    "endloom_access": {
+                        "type": "string",
+                        "enum": ["rw", "ro"],
+                        "description": "Optional Endloom seat access mode (defaults to rw for owner, ro for guest)",
+                    },
+                    "endloom_ttl": {
+                        "type": "integer",
+                        "description": "Optional Endloom seat lease TTL in seconds (0 = no auto-expiry)",
                     },
                 },
                 "required": ["name"],
